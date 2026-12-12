@@ -35,7 +35,7 @@ dependencies = []
 
 [project.urls]
 Homepage = "https://handoff-verify.harlo.dev"
-Documentation = "https://github.com/1solomonwakhungu/handoff-verify#readme"
+Documentation = "https://handoff-verify.harlo.dev"
 Repository = "https://github.com/1solomonwakhungu/handoff-verify"
 Issues = "https://github.com/1solomonwakhungu/handoff-verify/issues"
 

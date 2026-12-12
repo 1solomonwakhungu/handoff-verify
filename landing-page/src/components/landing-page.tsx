@@ -1,6 +1,7 @@
 "use client";
 
 import * as React from "react";
+import Link from "next/link";
 import {
   AlertTriangle,
   ArrowUpRight,
@@ -39,8 +40,10 @@ import {
   REAL_SESSION_FIXES,
   REPO_URL,
   SCALING_ROWS,
+  SIBLING_TOOLS,
   TONAL_URL,
   TRANSCRIPT_FORMATS,
+  UPDATED_LABEL,
   VERIFICATION_PILLARS,
   type DemoScenarioId,
   type FindingSeverity,
@@ -53,6 +56,8 @@ const NAV_LINKS = [
   { href: "#checks", label: "Checks" },
   { href: "#demo", label: "Demo" },
   { href: "#hooks", label: "Hooks" },
+  { href: "#specs", label: "Specs" },
+  { href: "#compare", label: "Compare" },
   { href: "#benchmarks", label: "Benchmarks" },
   { href: "#faq", label: "FAQ" },
 ] as const;
@@ -90,7 +95,13 @@ function SeverityChip({ severity }: { severity: FindingSeverity }) {
   );
 }
 
-export function LandingPage() {
+export function LandingPage({
+  specsSlot,
+  comparisonSlot,
+}: {
+  specsSlot?: React.ReactNode;
+  comparisonSlot?: React.ReactNode;
+}) {
   const [theme, setTheme] = React.useState<"light" | "dark">("light");
   const [installMethod, setInstallMethod] =
     React.useState<InstallMethodId>("uvx");
@@ -237,26 +248,27 @@ export function LandingPage() {
                 aria-hidden="true"
                 className="h-1.5 w-1.5 rounded-full bg-[var(--t-success)]"
               />
-              v0.1.1 · Zero-LLM · Python 3.11+ stdlib
+              v0.1.1 · $0 Open Source · Zero LLM calls · {UPDATED_LABEL}
             </TonalChip>
 
             <div className="flex flex-col gap-4">
               <h1 className="t-display text-[36px] sm:text-[50px] lg:text-[54px]">
-                Verify AI agent handoffs against their transcripts.
+                Verify AI agent claims against their transcripts.
               </h1>
               <p className="t-body text-[16px] sm:text-[17.5px] text-[var(--t-ink-secondary)] max-w-2xl">
-                AI coding agents and subagents routinely cite{" "}
-                <code className="font-mono text-[0.9em] rounded px-1.5 py-0.5 bg-[var(--t-surface-muted)] text-[var(--t-ink)]">
-                  path:line
-                </code>{" "}
-                ranges they never read, alter quoted snippets, or claim{" "}
-                <em>&ldquo;no other callers&rdquo;</em> after a truncated grep.{" "}
                 <strong className="font-medium text-[var(--t-ink)]">
                   handoff-verify
                 </strong>{" "}
-                checks every claim deterministically against the local JSONL
-                tool-call transcript — zero LLM calls, zero third-party runtime
-                dependencies.
+                is a deterministic transcript verifier that catches hallucinated
+                file line numbers (
+                <code className="font-mono text-[0.9em] rounded px-1.5 py-0.5 bg-[var(--t-surface-muted)] text-[var(--t-ink)]">
+                  path:line
+                </code>
+                ), altered code quotes, and unbacked{" "}
+                <em>&ldquo;no other callers&rdquo;</em> claims. Run it as a
+                Claude Code Stop hook or CLI to audit subagent handoff reports
+                and Codex CLI transcripts locally — zero LLM calls, zero
+                third-party runtime dependencies, no API key.
               </p>
             </div>
 
@@ -807,6 +819,12 @@ export function LandingPage() {
           </div>
         </section>
 
+        {/* Server-Rendered Spec & Pricing Table */}
+        {specsSlot}
+
+        {/* Server-Rendered Honest Incumbent Comparison */}
+        {comparisonSlot}
+
         {/* Measured Benchmarks & Real-Session Calibration */}
         <section id="benchmarks" className="flex flex-col gap-6">
           <div className="max-w-2xl">
@@ -1055,11 +1073,17 @@ export function LandingPage() {
             <BrandMark className="h-5 w-5" />
             <span>handoff-verify</span>
             <span className="text-[var(--t-ink-muted)] font-normal">
-              · MIT License
+              · MIT License · {UPDATED_LABEL}
             </span>
           </div>
 
           <div className="flex flex-wrap items-center justify-center gap-5">
+            <Link
+              href="/compare"
+              className="hover:text-[var(--t-ink)] transition-colors"
+            >
+              Compare
+            </Link>
             <a
               href={REPO_URL}
               target="_blank"
@@ -1076,6 +1100,18 @@ export function LandingPage() {
             >
               PyPI
             </a>
+            {SIBLING_TOOLS.map((tool) => (
+              <a
+                key={tool.name}
+                href={tool.url}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="inline-flex items-center gap-0.5 hover:text-[var(--t-ink)] transition-colors"
+              >
+                <span>{tool.name}</span>
+                <ArrowUpRight className="h-3 w-3" aria-hidden="true" />
+              </a>
+            ))}
             <a
               href={HARLO_URL}
               className="hover:text-[var(--t-ink)] transition-colors"

@@ -6,19 +6,40 @@
 
 # handoff-verify
 
-**Deterministic, zero-LLM claim & scope verification for AI coding agents and subagents.**
+**Deterministic, zero-LLM claim and scope verifier for AI coding agents and subagents.**
 
-Website: [handoff-verify.harlo.dev](https://handoff-verify.harlo.dev) · PyPI: [`handoff-verify`](https://pypi.org/project/handoff-verify/)
+Website: [handoff-verify.harlo.dev](https://handoff-verify.harlo.dev) · Compare: [handoff-verify.harlo.dev/compare](https://handoff-verify.harlo.dev/compare) · PyPI: [`handoff-verify`](https://pypi.org/project/handoff-verify/) · Author: [harlo.dev](https://harlo.dev)
 
 AI coding agents and subagents frequently hand back confident reports containing subtle ungrounded claims: citing `path:line` pointers they never read (or read before a line-shifting edit), altering quoted code snippets, or claiming *"no other callers anywhere in the codebase"* after a truncated or subdirectory-scoped grep — or *"reviewed all pages"* while leaving a pagination cursor unread.
 
-`handoff-verify` parses an agent's tool-call transcript and deterministically checks every claim in its final handoff against what the agent actually observed:
+`handoff-verify` parses an agent's local JSONL tool-call transcript (`transcript.jsonl`) and deterministically checks every claim in its final handoff against what the agent actually observed:
 
 - **File pointers (`path:line`, `path:start-end`, `#L10-L20`):** Was the file actually read? Were the cited lines inside the read window (`offset`/`limit`)? Was the file edited afterward without re-reading (or changed on disk when `--repo` is supplied)?
 - **Verbatim quotes (inline & fenced):** Does the quoted snippet actually appear in what the agent read, wrote, or observed in command output (exact or whitespace/operator-normalized)?
 - **Absence & completeness scope receipts:** When an agent claims *"no other callers"*, *"no matches"*, *"not used anywhere"*, or *"reviewed all pages"*, did it actually run an untruncated search across the claimed scope, and were all pagination cursors followed?
 
-**Zero LLM calls. Zero third-party runtime dependencies (Python 3.11+ stdlib only). Fast linear-time verification (sub-millisecond on small transcripts; tens of milliseconds on multi-megabyte transcripts). Silent on clean passes (`--quiet-on-pass` or hook mode) with actionable findings on ungrounded claims.**
+### Key Constraints & Specs (`v0.1.1` · Updated 2026)
+
+- **Pricing & License:** `$0 / Free / Open Source` (MIT License)
+- **Execution Model:** `Zero LLM calls` · `Deterministic & Read-only` · `No network / No API key`
+- **Runtime:** Python `>=3.11` standard library only (`0` third-party runtime dependencies; macOS, Linux, Windows)
+- **Harnesses & Hooks:** Claude Code `Stop` & `SubagentStop` hooks, Codex CLI transcript auditing, and Generic JSONL
+- **Latency:** `0.60 ms` median verify on the bundled 32-case eval suite (`~56.8 ms` end-to-end CLI wall time; up to `94.7 MB/s` on multi-megabyte transcripts)
+- **Noise Discipline:** Silent on clean passes (`--quiet-on-pass` or hook mode) with actionable findings on ungrounded claims
+- **Honest Scope Boundary:** Verifies transcript grounding only — does **not** judge code correctness, architecture, or security, and does **not** run unit tests
+
+### 60-Second `uvx` Quickstart
+
+```bash
+# Audit your newest Claude Code session with zero install
+uvx handoff-verify check --latest
+
+# Audit a subagent handoff or Codex CLI rollout transcript
+uvx handoff-verify check <transcript.jsonl> --repo . --format markdown --quiet-on-pass
+
+# Install globally and wire Claude Code Stop + SubagentStop hooks
+uv tool install handoff-verify && handoff-verify init --write
+```
 
 ---
 
@@ -477,6 +498,30 @@ with tempfile.TemporaryDirectory() as td:
 ```
 
 Supported generic record types: `meta`, `file_read`, `file_edit`, `search`, `command`, `pagination`, `tool_call` / `tool_result`, and `assistant`.
+
+---
+
+## Comparison vs. Alternatives
+
+`handoff-verify` does not replace unit tests or semantic code review — it automates mechanical transcript grounding before you trust or repeat an agent's handoff. See the full head-to-head breakdown at [handoff-verify.harlo.dev/compare](https://handoff-verify.harlo.dev/compare).
+
+| Approach | Cost | Latency | Zero-LLM & Deterministic | What It Catches | Honest Limitations | Setup Time |
+| --- | --- | --- | --- | --- | --- | --- |
+| **`handoff-verify`** | `$0` / Free / Open Source (MIT, 0 API tokens) | `0.60 ms` verify (`~57 ms` CLI wall time) | Yes — zero LLM calls, read-only, offline, no API key | Hallucinated `path:line` pointers, out-of-window / stale post-edit reads, altered or misattributed code quotes, unbacked *"no other callers"*, truncated grep, unread pagination cursors | Does **not** judge code correctness, architecture, or run unit tests; inline scripts slicing files may not map back to exact line numbers | `< 60s` (`uvx handoff-verify check --latest` or `init --write`) |
+| **LLM-as-a-judge / critic subagents** | Per-token API cost on every handoff | Seconds to tens of seconds | No — probabilistic verdicts vary across runs and models | Semantic reasoning gaps, architectural trade-offs, code quality, rubric adherence | Expensive on every Stop hook; can hallucinate or miss `offset`/`limit` boundaries, post-edit line shifts, or `head_limit=5` truncation | Minutes to hours |
+| **Ragas / DeepEval / Braintrust** | OSS SDK + LLM judge API fees (or hosted SaaS tiers) | Seconds per eval batch | Mostly LLM-scored metrics; requires external deps / keys | Offline RAG faithfulness, prompt regression suites, dataset scoring, hosted eval dashboards | Built for dataset/CI evaluation rather than parsing Claude Code or Codex CLI `transcript.jsonl` inside a sub-100ms local Stop hook | 15–60+ minutes |
+| **Manual code review of agent reports** | Human engineering time | Minutes to hours | Human judgment (high nuance, fatigue-prone on line numbers) | Business logic correctness, product intent, maintainability, nuanced edge cases | Tedious and error-prone to verify every `path:line`, quote, and grep truncation flag by hand | Immediate (does not scale) |
+| **Linters & unit tests (`pytest`, `ruff`, `tsc`)** | `$0` local compute (or CI minutes) | Milliseconds to minutes | Yes — deterministic static analysis & execution | Syntax errors, type mismatches, lint violations, runtime bugs | Verify code on disk, not agent prose reports — cannot catch an audit agent that edited nothing yet cited unread lines or claimed *"not used anywhere"* | Minutes to hours |
+
+---
+
+## Related Tools
+
+Deterministic, zero-LLM local utilities for AI coding agents by Solomon Wakhungu ([harlo.dev](https://harlo.dev)):
+
+- **[handoff-verify](https://handoff-verify.harlo.dev)** ([GitHub](https://github.com/1solomonwakhungu/handoff-verify) · [PyPI](https://pypi.org/project/handoff-verify/)) — Deterministic transcript verifier for AI agent claims, `path:line` pointers, verbatim quotes, and search/pagination scope receipts.
+- **[sidefx](https://sidefx.harlo.dev)** ([GitHub](https://github.com/1solomonwakhungu/sidefx)) — Outbound effects journal, transparent MCP proxy, crash reconciler, and session side-effects receipt for AI agents.
+- **[compact-ledger](https://compact-ledger.harlo.dev)** ([GitHub](https://github.com/1solomonwakhungu/compact-ledger)) — Deterministic `PreCompact` and `SessionStart` user-pin and test-attempt ledger for AI coding agents.
 
 ---
 
