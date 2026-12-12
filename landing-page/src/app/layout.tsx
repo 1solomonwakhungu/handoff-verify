@@ -6,19 +6,22 @@ const SITE_URL = "https://handoff-verify.harlo.dev";
 export const metadata: Metadata = {
   metadataBase: new URL(SITE_URL),
   title: {
-    default: "handoff-verify — Deterministic Claim & Scope Verification for AI Agents",
+    default:
+      "handoff-verify — Deterministic Transcript Verifier for AI Agent Claims",
     template: "%s — handoff-verify",
   },
   description:
-    "Deterministic, zero-LLM CLI and Claude Code hook that verifies file pointers, verbatim code quotes, and search/pagination scope receipts against AI agent transcripts.",
+    "Free, open-source ($0), zero-LLM deterministic transcript verifier to verify AI agent claims, catch hallucinated file line numbers, audit subagent handoffs, and run Claude Code Stop/SubagentStop hooks & Codex CLI transcript auditing.",
   keywords: [
     "handoff-verify",
-    "Claude Code hooks",
+    "verify AI agent claims",
+    "catch hallucinated file line numbers",
+    "Claude Code Stop hook",
     "SubagentStop",
-    "Codex CLI",
-    "AI coding agents",
-    "transcript verification",
-    "deterministic verification",
+    "audit subagent handoff",
+    "deterministic transcript verifier",
+    "Codex CLI transcript auditing",
+    "zero LLM calls",
     "Python CLI",
   ],
   alternates: {

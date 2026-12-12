@@ -2,10 +2,227 @@ import type { AccordionItemData } from "@/components/tonal/accordion";
 import type { KpiMetric } from "@/components/tonal/kpi-grid";
 import type { SurfaceTone } from "@/components/tonal/surface-tile";
 
+export const SITE_URL = "https://handoff-verify.harlo.dev";
+export const COMPARE_URL = `${SITE_URL}/compare`;
 export const REPO_URL = "https://github.com/1solomonwakhungu/handoff-verify";
 export const PYPI_URL = "https://pypi.org/project/handoff-verify/";
 export const HARLO_URL = "https://harlo.dev";
 export const TONAL_URL = "https://tonal.harlo.dev";
+export const SIDEFX_URL = "https://sidefx.harlo.dev";
+export const SIDEFX_REPO_URL = "https://github.com/1solomonwakhungu/sidefx";
+export const COMPACT_LEDGER_URL = "https://compact-ledger.harlo.dev";
+export const COMPACT_LEDGER_REPO_URL =
+  "https://github.com/1solomonwakhungu/compact-ledger";
+export const APP_VERSION = "0.1.1";
+export const UPDATED_DATE = "2026-12-12";
+export const UPDATED_LABEL = "Updated 2026";
+
+export interface SpecRow {
+  category: string;
+  specification: string;
+  details: string;
+}
+
+export const SPEC_TABLE_ROWS: SpecRow[] = [
+  {
+    category: "Pricing & License",
+    specification: "$0 / Free / Open Source",
+    details: "MIT License. No paid tiers, no telemetry, no usage limits.",
+  },
+  {
+    category: "LLM & Network Usage",
+    specification: "Zero LLM calls · No network / No API key",
+    details:
+      "Deterministic & Read-only local execution against transcript.jsonl on disk. Works fully offline.",
+  },
+  {
+    category: "Core Purpose",
+    specification: "Deterministic transcript verifier",
+    details:
+      "Verify AI agent claims, catch hallucinated file line numbers, check verbatim code quotes, and audit subagent handoff scope receipts.",
+  },
+  {
+    category: "Harnesses & Hooks",
+    specification:
+      "Claude Code Stop & SubagentStop hooks · Codex CLI transcript auditing",
+    details:
+      "Auto-wires Claude Code Stop hook and SubagentStop hook via handoff-verify init --write; parses Claude Code JSONL, Codex CLI rollouts, and Generic JSONL (or stdin '-').",
+  },
+  {
+    category: "Runtime & Dependencies",
+    specification: "Python >= 3.11 stdlib only · 0 runtime deps",
+    details:
+      "Zero third-party runtime dependencies. Runs on macOS, Linux, and Windows (including Windows drive-letter paths).",
+  },
+  {
+    category: "60-Second Quickstart",
+    specification: "uvx handoff-verify check --latest",
+    details:
+      "Zero-install trial via uvx, global install via uv tool install handoff-verify or pip install handoff-verify, Claude Code plugin, or npx skills add.",
+  },
+  {
+    category: "Measured Verification Latency",
+    specification: "0.60 ms median verify · 56.8 ms CLI wall time",
+    details:
+      "Bundled 32-case eval suite on macOS arm64 / Python 3.13.14 (P95 1.38 ms, max 1.56 ms). Linear scaling: 2.50 ms (115 KB), 12.74 ms (1.14 MB), 60.77 ms (5.76 MB, 94.7 MB/s).",
+  },
+  {
+    category: "Eval & Calibration Coverage",
+    specification: "100.0% precision / recall on 32-case seeded suite",
+    details:
+      "16 TP, 0 FP, 0.0% FPR, 100.0% expected code match across 12 stable finding codes. Calibrated against 1,571 real Claude Code sessions (972 main, 599 subagents).",
+  },
+  {
+    category: "Honest Scope Boundary",
+    specification: "Transcript grounding only (read-only)",
+    details:
+      "Does not judge code correctness, security, or architecture, and does not run unit tests. Treat any finding as 'the transcript does not show this'.",
+  },
+  {
+    category: "Release & Freshness",
+    specification: "v0.1.1 · Updated 2026",
+    details:
+      "Published on PyPI (handoff-verify) and GitHub (1solomonwakhungu/handoff-verify) with versioned JSON output schema_version 1.0.",
+  },
+];
+
+export interface ComparisonRow {
+  tool: string;
+  isSelf?: boolean;
+  cost: string;
+  latency: string;
+  deterministic: string;
+  catches: string;
+  limitations: string;
+  setup: string;
+}
+
+export const COMPARISON_ROWS: ComparisonRow[] = [
+  {
+    tool: "handoff-verify",
+    isSelf: true,
+    cost: "$0 / Free / Open Source (MIT, 0 API tokens)",
+    latency: "0.60 ms verify (~57 ms CLI wall time)",
+    deterministic: "Yes — Zero LLM calls, read-only, offline, no API key",
+    catches:
+      "Hallucinated path:line numbers, out-of-window or stale post-edit reads, altered/misattributed code quotes, unbacked 'no other callers', truncated grep, unread pagination cursors",
+    limitations:
+      "Does not judge code correctness, architecture, or run unit tests; inline scripts that slice files may not map back to exact line numbers",
+    setup: "< 60 seconds (uvx handoff-verify check --latest or init --write)",
+  },
+  {
+    tool: "LLM-as-a-judge / critic subagents",
+    cost: "Per-token API cost on every handoff",
+    latency: "Seconds to tens of seconds per review",
+    deterministic: "No — probabilistic verdicts vary across runs and models",
+    catches:
+      "Semantic reasoning gaps, architectural trade-offs, code quality, rubric adherence, prose clarity",
+    limitations:
+      "Expensive to run on every Stop hook; can hallucinate or miss subtle offset/limit read windows, post-edit line shifts, or head_limit=5 search truncation",
+    setup: "Minutes to hours (judge prompt, rubric, API keys, retry loop guards)",
+  },
+  {
+    tool: "Ragas / DeepEval / Braintrust",
+    cost: "OSS SDK + LLM judge API fees (or hosted SaaS tiers)",
+    latency: "Seconds per eval batch (network + model calls)",
+    deterministic: "Mostly LLM-scored faithfulness metrics; requires external deps / keys",
+    catches:
+      "Offline RAG faithfulness, prompt regression suites, dataset scoring, experiment tracking, hosted eval dashboards",
+    limitations:
+      "Designed for offline/CI dataset evaluation rather than parsing Claude Code or Codex CLI transcript.jsonl tool calls inside a sub-100ms local Stop hook",
+    setup: "15–60+ minutes (SDK install, dataset schema, judge model or workspace config)",
+  },
+  {
+    tool: "Manual code review of agent reports",
+    cost: "Human engineering time & attention",
+    latency: "Minutes to hours per handoff or PR",
+    deterministic: "Human judgment (high nuance, fatigue-prone on line numbers)",
+    catches:
+      "Business logic correctness, product intent, maintainability, edge cases, design judgment",
+    limitations:
+      "Slow and error-prone to manually verify every path:line, quoted snippet, and whether a subagent's grep was truncated or scoped to one subdirectory",
+    setup: "Immediate (no tooling), does not scale to automated subagent handoffs",
+  },
+  {
+    tool: "Linters & unit tests (pytest, ruff, tsc)",
+    cost: "$0 local compute (or CI minutes)",
+    latency: "Milliseconds to minutes depending on suite size",
+    deterministic: "Yes — deterministic static analysis & execution",
+    catches:
+      "Syntax errors, type mismatches, lint violations, runtime bugs, broken code behavior",
+    limitations:
+      "Verify code on disk, not agent prose reports — cannot catch a code-review or research subagent that edited nothing yet cited unread lines or claimed 'not used anywhere'",
+    setup: "Minutes to hours (test authoring & CI wiring)",
+  },
+];
+
+export interface ComparisonDeepDive {
+  alternative: string;
+  verdict: string;
+  whenToUseAlternative: string;
+  howTheyPair: string;
+}
+
+export const COMPARISON_DEEP_DIVES: ComparisonDeepDive[] = [
+  {
+    alternative: "vs. LLM-as-a-judge & critic subagents",
+    verdict:
+      "Use handoff-verify for mechanical transcript grounding; keep LLM critics for semantic reasoning.",
+    whenToUseAlternative:
+      "Choose an LLM critic when you need judgment on architecture, security reasoning, edge-case coverage, or whether a proposed fix actually solves the product requirement.",
+    howTheyPair:
+      "Wire handoff-verify into Claude Code Stop / SubagentStop hooks first at $0 and ~57 ms. Fix hallucinated path:line citations and truncated greps before paying tokens for a critic model to review the handoff.",
+  },
+  {
+    alternative: "vs. Ragas, DeepEval & Braintrust",
+    verdict:
+      "Different layers: offline LLM eval frameworks vs. a zero-dependency local transcript hook.",
+    whenToUseAlternative:
+      "Choose Ragas, DeepEval, or Braintrust when benchmarking RAG pipelines, tracking prompt regressions over datasets, or scoring production LLM traces in CI dashboards.",
+    howTheyPair:
+      "Use handoff-verify in your local coding harness (Claude Code, Codex CLI) to enforce tool-call receipts per turn, and export its JSON schema_version 1.0 findings into CI or evaluation logs if you track grounding rates over time.",
+  },
+  {
+    alternative: "vs. Manual code review of agent reports",
+    verdict:
+      "Automate mechanical citation checks so human reviewers focus on design and correctness.",
+    whenToUseAlternative:
+      "Always rely on human review for product decisions, subtle business invariants, and final merge sign-off on high-risk changes.",
+    howTheyPair:
+      "Run uvx handoff-verify check <subagent.jsonl> --repo . --format markdown before reading a long subagent audit so you know every cited line, quote, and 'no other callers' claim is backed by actual reads and untruncated searches.",
+  },
+  {
+    alternative: "vs. Linters & unit tests (pytest, ruff, tsc)",
+    verdict:
+      "Tests verify code behavior; handoff-verify verifies what the agent claims in its report.",
+    whenToUseAlternative:
+      "Always run pytest, ruff, type checkers, and builds to verify that code compiles, conforms to style, and behaves correctly at runtime.",
+    howTheyPair:
+      "Tests cannot catch a read-only audit subagent claiming 'no callers in the repo' after a head_limit=5 grep. Run both: tests prove the code works, handoff-verify proves the handoff prose matches the transcript.",
+  },
+];
+
+export interface SiblingTool {
+  name: string;
+  tagline: string;
+  url: string;
+  repoUrl: string;
+}
+
+export const SIBLING_TOOLS: SiblingTool[] = [
+  {
+    name: "sidefx",
+    tagline: "Outbound effects journal, MCP proxy & crash reconciler for AI agents",
+    url: SIDEFX_URL,
+    repoUrl: SIDEFX_REPO_URL,
+  },
+  {
+    name: "compact-ledger",
+    tagline: "PreCompact & SessionStart constraint and test-attempt ledger",
+    url: COMPACT_LEDGER_URL,
+    repoUrl: COMPACT_LEDGER_REPO_URL,
+  },
+];
 
 export type InstallMethodId = "uvx" | "install" | "plugin" | "skill";
 
@@ -567,19 +784,31 @@ export const REAL_SESSION_FIXES: string[] = [
 
 export const FAQ_ITEMS: AccordionItemData[] = [
   {
-    question: "Why deterministic verification instead of an LLM judge?",
+    question:
+      "Why deterministic verification instead of an LLM judge?",
     answer:
-      "All of the ground truth — every file read window, edit, grep output, shell command, and pagination cursor — is already stored locally in the agent's JSONL transcript. Checking claims deterministically in pure Python stdlib runs in sub-millisecond time (0.60 ms median on the 32-case suite), incurs zero token cost, works offline, and produces reproducible findings with exact evidence pointers.",
+      "All of the ground truth — every Read offset/limit window, file edit, grep/rg search root, truncation flag, shell command output, and MCP pagination cursor — is already written locally in the agent's JSONL transcript. handoff-verify is a deterministic transcript verifier built on Python 3.11+ standard library only (zero LLM calls, zero network, no API key). It extracts path:line pointers, verbatim code quotes, and absence/completeness claims from the final message and cross-checks them against observed tool events in 0.60 ms median on the 32-case suite.",
+  },
+  {
+    question:
+      "How does handoff-verify compare to LLM-as-a-judge, Ragas, DeepEval, or Braintrust?",
+    answer:
+      "LLM-as-a-judge critics and evaluation frameworks like Ragas, DeepEval, and Braintrust are designed for semantic grading, RAG dataset evaluation, and hosted experiment tracking — typically requiring external SDKs, API keys, per-token spend, and seconds per run. handoff-verify is a $0 open-source local CLI and Claude Code Stop hook that deterministically parses transcript.jsonl tool calls in milliseconds to catch mechanical grounding failures (unread path:line citations, altered quotes, truncated greps, unread pagination cursors). They pair well: run handoff-verify first as a free deterministic pre-check before spending tokens on semantic review.",
   },
   {
     question: "Does handoff-verify check whether the code or tests are correct?",
     answer:
-      "No. handoff-verify checks grounding against the transcript — whether cited files, line windows, verbatim quotes, and search/pagination completeness claims are actually backed by observed tool outputs. It does not judge code quality, architecture, or test correctness. Treat any finding as 'the transcript does not show this', not 'this is false'.",
+      "No. handoff-verify is strictly read-only and checks grounding against the transcript — whether cited files, line windows, verbatim quotes, and search/pagination completeness claims are actually backed by observed tool outputs. It does not judge code correctness, security, or architecture, and it does not run unit tests. Treat any finding as 'the transcript does not show this', not 'this is false'.",
   },
   {
-    question: "Should I start with advise mode or block mode in Claude Code hooks?",
+    question: "What does handoff-verify cost, and does it require an API key or network access?",
     answer:
-      "Start with the default --mode advise (installed by handoff-verify init --write). On error-level findings, advise mode exits 0 and emits structured JSON (systemMessage + hookSpecificOutput.additionalContext), which continues the turn once so the agent can correct its report while remaining loop-guarded by stop_hook_active. Once you have observed how it behaves on your workflows — especially if your agents read files via custom inline scripts — you can opt into --mode block (exit 2 on findings).",
+      "handoff-verify is $0 / Free / Open Source under the MIT License. It makes zero LLM calls, requires no API key, performs no network requests, and has zero third-party runtime dependencies (Python 3.11+ standard library only). Everything runs locally and read-only on your machine.",
+  },
+  {
+    question: "Should I start with advise mode or block mode in Claude Code Stop and SubagentStop hooks?",
+    answer:
+      "Start with the default --mode advise (installed in under 60 seconds via handoff-verify init --write). On error-level findings, advise mode exits 0 and emits structured JSON (systemMessage + hookSpecificOutput.additionalContext), which lets the agent fix ungrounded claims while staying loop-guarded by stop_hook_active. Once you have observed how it behaves on your workflows — especially if your agents read files via custom inline scripts — you can opt into --mode block (exit 2 on findings).",
   },
   {
     question: "Can a Stop or SubagentStop hook cause an infinite retry loop?",
@@ -587,9 +816,9 @@ export const FAQ_ITEMS: AccordionItemData[] = [
       "No. When Claude Code triggers a second stop pass and sets stop_hook_active: true in the hook payload, handoff-verify never exits 2 and never emits hookSpecificOutput.additionalContext. It emits systemMessage only and exits 0, guaranteeing the agent can always stop after at most one verification retry.",
   },
   {
-    question: "How does it work with Codex CLI or custom agent harnesses?",
+    question: "How does it work for Codex CLI transcript auditing or custom agent harnesses?",
     answer:
-      "handoff-verify auto-detects Claude Code JSONL, Codex CLI rollout JSONL (~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl), and a documented Generic JSONL schema (meta, file_read, file_edit, search, command, pagination, tool_call/tool_result, assistant). Note that --latest currently discovers Claude Code session directories; for Codex CLI or custom transcripts, pass the file path (or '-' for stdin) explicitly.",
+      "handoff-verify auto-detects Claude Code JSONL, Codex CLI rollout JSONL (~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl), and a documented Generic JSONL schema (meta, file_read, file_edit, search, command, pagination, tool_call/tool_result, assistant). Note that --latest currently discovers Claude Code main session directories; for Codex CLI rollouts, Claude Code subagent transcripts, or custom harnesses, pass the file path (or '-' for stdin) explicitly.",
   },
   {
     question: "What exit codes does the CLI return?",
@@ -597,3 +826,16 @@ export const FAQ_ITEMS: AccordionItemData[] = [
       "For check: exit 0 means verification passed (no error-level findings; pass --strict to fail on warnings too), exit 1 means one or more findings were detected, and exit 2 means a usage error, unreadable transcript, or internal error. For eval: exit 0 when all targets pass, exit 1 if targets are missed, and exit 2 on a missing or invalid manifest. For hook claude-code: exit 0 when clean or in advise mode, exit 2 on findings in block mode, and exit 1 (fail-open with one stderr diagnostic) on parse/I/O errors unless --fail-closed is set.",
   },
 ];
+
+const COMPARE_FAQ_QUESTIONS = new Set([
+  "How does handoff-verify compare to LLM-as-a-judge, Ragas, DeepEval, or Braintrust?",
+  "Why deterministic verification instead of an LLM judge?",
+  "Does handoff-verify check whether the code or tests are correct?",
+  "What does handoff-verify cost, and does it require an API key or network access?",
+  "Should I start with advise mode or block mode in Claude Code Stop and SubagentStop hooks?",
+  "How does it work for Codex CLI transcript auditing or custom agent harnesses?",
+]);
+
+export const COMPARE_FAQ_ITEMS: AccordionItemData[] = FAQ_ITEMS.filter((item) =>
+  COMPARE_FAQ_QUESTIONS.has(item.question)
+);
