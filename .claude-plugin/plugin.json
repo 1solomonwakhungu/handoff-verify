@@ -1,14 +1,25 @@
 {
+  "$schema": "https://json.schemastore.org/claude-code-plugin-manifest.json",
   "name": "handoff-verify",
   "version": "0.1.1",
-  "description": "Deterministic, zero-LLM claim and scope verification for AI coding agents and subagents. Verifies file pointers, verbatim code quotes, and search/pagination scope receipts on Stop and SubagentStop.",
+  "icon": "./docs/brand/handoff-verify-icon-512.png",
+  "description": "Deterministic, zero-LLM claim and scope verification for AI coding agents and subagents. Verifies file pointers, verbatim code quotes, and search/pagination scope receipts against tool-call transcripts.",
   "author": {
     "name": "Solomon Wakhungu",
     "url": "https://github.com/1solomonwakhungu"
   },
-  "homepage": "https://github.com/1solomonwakhungu/handoff-verify",
+  "homepage": "https://handoff-verify.harlo.dev",
   "repository": "https://github.com/1solomonwakhungu/handoff-verify",
   "license": "MIT",
-  "keywords": ["verification", "transcripts", "subagents", "hooks", "claims", "hallucination", "agents", "agent-skills"],
+  "keywords": [
+    "verification",
+    "transcripts",
+    "subagents",
+    "hooks",
+    "claims",
+    "hallucination",
+    "agents",
+    "agent-skills"
+  ],
   "skills": "./skills/"
 }

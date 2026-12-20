@@ -16,8 +16,8 @@ jobs:
       matrix:
         python-version: ["3.11", "3.12", "3.13"]
     steps:
-      - uses: actions/checkout@v7
-      - uses: astral-sh/setup-uv@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7
         with:
           python-version: ${{ matrix.python-version }}
       - name: Install dev dependencies
@@ -34,8 +34,8 @@ jobs:
   package:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
-      - uses: astral-sh/setup-uv@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7
         with:
           python-version: "3.13"
       - name: Build sdist and wheel
@@ -56,16 +56,23 @@ jobs:
 
           with tarfile.open(sdists[0], "r:gz") as tf:
               sdist_names = tf.getnames()
-              assert not any("/landing-page/" in n or n.endswith("/landing-page") for n in sdist_names), sdist_names
+              rel = {n.split("/", 1)[1] for n in sdist_names if "/" in n}
+              assert not any(r == "landing-page" or r.startswith("landing-page/") for r in rel), rel
               for required in (
-                  "/evals/manifest.json",
-                  "/skills/handoff-verify/SKILL.md",
-                  "/hooks/hooks.json",
-                  "/bin/handoff-verify",
-                  "/.claude-plugin/plugin.json",
-                  "/tests/",
+                  "evals/manifest.json",
+                  "skills/handoff-verify/SKILL.md",
+                  "hooks/hooks.json",
+                  "bin/handoff-verify",
+                  "plugin.json",
+                  ".agents/plugins/marketplace.json",
+                  ".claude-plugin/plugin.json",
+                  "SECURITY.md",
+                  "tests/",
               ):
-                  assert any(required in n for n in sdist_names), f"Missing {required} in sdist"
+                  if required.endswith("/"):
+                      assert any(r.startswith(required) for r in rel), f"Missing {required} in sdist"
+                  else:
+                      assert required in rel, f"Missing {required} in sdist"
 
           with zipfile.ZipFile(wheels[0]) as zf:
               names = set(zf.namelist())
@@ -91,8 +98,8 @@ jobs:
       run:
         working-directory: landing-page
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-node@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: "22"
           cache: "npm"

@@ -1,8 +1,10 @@
 {
+  "$schema": "https://json.schemastore.org/claude-code-marketplace.json",
   "name": "handoff-verify",
   "description": "handoff-verify: deterministic claim and scope verification for Claude Code agents and subagents.",
   "owner": {
-    "name": "Solomon Wakhungu"
+    "name": "Solomon Wakhungu",
+    "url": "https://github.com/1solomonwakhungu"
   },
   "plugins": [
     {
