@@ -876,8 +876,8 @@ def test_nb1_no_redos_on_huge_unbroken_tokens() -> None:
 def test_nb8_live_repo_check_confined_inside_repo_root(tmp_path: Path) -> None:
     repo = tmp_path / "repo"
     repo.mkdir()
-    outside = tmp_path / "secret.py"
-    outside.write_text("SECRET = 'top-secret'\n" * 10, encoding="utf-8")
+    outside = tmp_path / "outside.py"
+    outside.write_text("OUTSIDE_VAL = 'outside-repo-line'\n" * 10, encoding="utf-8")
 
     tr = ParsedTranscript(
         cwd=str(repo),
@@ -885,14 +885,14 @@ def test_nb8_live_repo_check_confined_inside_repo_root(tmp_path: Path) -> None:
             FileReadEvent(
                 event_index=0,
                 tool_name="Read",
-                file_path="../secret.py",
+                file_path="../outside.py",
                 start_line=1,
                 end_line=10,
                 line_count=10,
             )
         ],
         assistant_messages=[
-            AssistantMessage(index=0, text="Checked `../secret.py:5`.", is_final=True)
+            AssistantMessage(index=0, text="Checked `../outside.py:5`.", is_final=True)
         ],
     )
     # Must NOT leak existence or line count of files outside repo_root

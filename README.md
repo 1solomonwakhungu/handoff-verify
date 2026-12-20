@@ -63,6 +63,15 @@ Install into Claude Code, Codex, Cursor, Antigravity, OpenCode, and other skill-
 npx skills add 1solomonwakhungu/handoff-verify
 ```
 
+### As a Codex CLI plugin (bundled skill)
+
+```bash
+codex plugin marketplace add 1solomonwakhungu/handoff-verify
+codex plugin add handoff-verify@handoff-verify
+```
+
+The Codex plugin installs the skill only. The `Stop` and `SubagentStop` hooks stay Claude Code only, so ask Codex to run `handoff-verify check` or run it yourself.
+
 ### As a Claude Code plugin (bundled hooks + skill)
 
 ```bash
