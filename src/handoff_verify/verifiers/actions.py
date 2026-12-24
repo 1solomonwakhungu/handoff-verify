@@ -76,6 +76,7 @@ _NON_ACTION_TOOLS: frozenset[str] = frozenset(
         "webfetch",
         "websearch",
         "askuserquestion",
+        "tasknotification",
     }
 )
 
@@ -115,13 +116,20 @@ _LOCKFILE_BASENAMES: frozenset[str] = frozenset(
 _SECRET_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (
         re.compile(
-            r"(?i)(authorization\s*:\s*(?:(?:bearer|basic|token|apikey|key)\s+)?)"
-            r"(?:'[^'\n]{1,120}'?|\"[^\"\n]{1,120}\"?|[^\s'\"&;,]+)"
+            r"(?i)(authorization\s*:\s*(?:(?:bearer|basic|token|digest|apikey|key)\s+)?)"
+            r"[^'\"\r\n]{1,200}"
         ),
         r"\1[REDACTED]",
     ),
     (
         re.compile(r"(?i)((?:x-api-key|cookie)\s*:\s*)[^'\"\r\n]{1,200}"),
+        r"\1[REDACTED]",
+    ),
+    (
+        re.compile(
+            r"(?i)(\bcurl\b[^\n;]{0,80}(?:-b|--cookie)\s+)"
+            r"(?:'[^'\n]{1,200}'?|\"[^\"\n]{1,200}\"?|[^\s'\"&;,]+)"
+        ),
         r"\1[REDACTED]",
     ),
     (re.compile(r"(?i)\b(bearer\s+)[A-Za-z0-9._\-+/=]{8,}"), r"\1[REDACTED]"),
@@ -151,24 +159,40 @@ _SECRET_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
         r"\1[REDACTED]",
     ),
     (
-        re.compile(r"(?i)(\bsshpass\s+-p\s+)(?:'[^'\n]{1,120}'?|\"[^\"\n]{1,120}\"?|[^\s'\"&;,]+)"),
+        re.compile(
+            r"(?i)(\b(?:sshpass|docker\s+login)\b[^\n;]{0,40}-p\s+)"
+            r"(?:'[^'\n]{1,120}'?|\"[^\"\n]{1,120}\"?|[^\s'\"&;,]+)"
+        ),
         r"\1[REDACTED]",
     ),
     (
         re.compile(
-            r"(?i)([A-Za-z0-9_-]{0,30}"
+            r"(?i)(\bredis-cli\b[^\n;]{0,40}-a\s+)"
+            r"(?:'[^'\n]{1,120}'?|\"[^\"\n]{1,120}\"?|[^\s'\"&;,]+)"
+        ),
+        r"\1[REDACTED]",
+    ),
+    (
+        re.compile(
+            r"(?i)((?:--user=|--user\s+|-u\s*|--auth(?:=|\s+)))"
+            r"([^\s:'\"]*):([^\s'\"&;,]+)"
+        ),
+        r"\1***:[REDACTED]",
+    ),
+    (
+        re.compile(
+            r"(?i)(?<![/A-Za-z0-9_-])([A-Za-z0-9_-]{0,30}"
             r"(?:api[_-]?key|access[_-]?key|private[_-]?key|client[_-]?secret|"
             r"access[_-]?token|auth[_-]?token|refresh[_-]?token|authtoken|token|secret|"
-            r"password|passwd|pwd|npm_auth)[\"']?\s*[:=]\s*)"
+            r"password|passwd|db_pass|pass|pwd|npm_auth)[\"']?\s*[:=]\s*)"
             r"(?:'[^'\n]{1,120}'?|\"[^\"\n]{1,120}\"?|[^\s'\"&;,}]+)"
         ),
         r"\1[REDACTED]",
     ),
     (
-        re.compile(r"([a-zA-Z][a-zA-Z0-9+.-]{1,15}://)([^:@/\s]+):([^@/\s'\"]+)@"),
+        re.compile(r"([a-zA-Z][a-zA-Z0-9+.-]{1,15}://)([^:@/\s'\"]*):([^/\s'\"]+)@"),
         r"\1***:[REDACTED]@",
     ),
-    (re.compile(r"((?:-u|--user)\s+)[^\s:]+:[^\s]+"), r"\1***:[REDACTED]"),
 )
 
 
@@ -211,6 +235,7 @@ _TEST_FAILURE_OUTPUT_RE = re.compile(
     r"(?:"
     r"(?:^|(?<=[\s|,;(>]))[1-9]\d*\s+failed(?:\s*[,|;]|\s+in\b|\s*\)|\s*$)|"
     r"^[ \t]*[1-9]\d*\s+failing\b|"
+    r"^[ \t]*#[ \t]*fail[ \t]+[1-9]\d*\b|"
     r"\b[1-9]\d*\s+errors?\s+in\s+\d|"
     r"\berror\s+during\s+collection\b|"
     r"\bno\s+tests\s+ran\b|"
@@ -597,9 +622,13 @@ class _ActionExecution:
     file_path: str | None = None
     command: str | None = None
     target_key: str = ""  # Normalized runner/target key for like-with-like comparison (B2/R3-B1)
-    scope: str = "*"  # "*" = broad/unscoped, path/dir/nodeid, or "filtered:<expr>"
+    scope: str = "*"  # Legacy summary scope ("*" = broad, or first target / filter)
+    targets: frozenset[str] = frozenset()  # Normalized target path set (empty = broad/unscoped)
+    is_filtered: bool = False  # True when narrowed by -k/-m/-run/-t/--lf/cargo -p
+    filter_expr: str = ""  # Normalized filter expression (e.g. "-m:not slow")
+    cwd_sub: str | None = None  # Active subdirectory for monorepo isolation
     is_mutation_check: bool = False  # `git stash && pytest ...; git stash pop`
-    is_invocation_error: bool = False  # exit 127 / missing module / typo path (R3-B1)
+    is_invocation_error: bool = False  # exit 127 / 4 / 5 or non-test missing-tool error
 
 
 @dataclass(frozen=True)
@@ -724,14 +753,16 @@ _RUNNER_VALUE_FLAGS: dict[str, frozenset[str]] = {
             "--ignore",
             "--deselect",
             "--durations",
-            "-W",
+            "-w",
             "--log-cli-level",
             "-b",
             "--basetemp",
             "--confcutdir",
+            "--timeout",
+            "-r",
         }
     ),
-    "py.test": frozenset({"-k", "-m", "--tb", "-n", "--maxfail", "-o", "-c"}),
+    "py.test": frozenset({"-k", "-m", "--tb", "-n", "--maxfail", "-o", "-c", "-p", "--timeout"}),
     "cargo": frozenset(
         {
             "-p",
@@ -742,27 +773,128 @@ _RUNNER_VALUE_FLAGS: dict[str, frozenset[str]] = {
             "--features",
             "--target",
             "--manifest-path",
+            "--test-threads",
         }
     ),
     "go": frozenset({"-run", "-count", "-timeout", "-tags", "-cpu", "-bench", "-coverprofile"}),
-    "vitest": frozenset({"-t", "--testnamepattern", "-c", "--config", "--reporter", "--pool"}),
-    "jest": frozenset({"-t", "--testnamepattern", "-c", "--config", "--reporters", "--maxworkers"}),
+    "vitest": frozenset(
+        {"-t", "--testnamepattern", "-c", "--config", "--reporter", "--pool", "--coverage.enabled"}
+    ),
+    "jest": frozenset(
+        {
+            "-t",
+            "--testnamepattern",
+            "-c",
+            "--config",
+            "--reporters",
+            "--maxworkers",
+            "--testtimeout",
+        }
+    ),
     "mocha": frozenset({"-g", "--grep", "-r", "--require", "-t", "--timeout", "--reporter"}),
+    "ruff": frozenset(
+        {"--output-format", "--config", "--target-version", "--select", "--ignore", "--line-length"}
+    ),
+    "eslint": frozenset({"--max-warnings", "--ext", "--config", "-c", "--format", "-f"}),
+    "playwright": frozenset(
+        {"--reporter", "--project", "--workers", "--config", "-c", "-g", "--grep"}
+    ),
+    "tox": frozenset({"-e", "-c"}),
+    "nox": frozenset({"-s", "-e", "-f"}),
 }
 
-_RUNNER_FILTER_FLAGS: frozenset[str] = frozenset(
-    {"-k", "-m", "-p", "--package", "-run", "-t", "--testnamepattern", "-g", "--grep"}
+_RUNNER_FILTER_FLAGS_BY_PROG: dict[str, frozenset[str]] = {
+    "pytest": frozenset({"-k", "-m"}),
+    "py.test": frozenset({"-k", "-m"}),
+    "cargo": frozenset({"-p", "--package", "--test", "--bin"}),
+    "go": frozenset({"-run"}),
+    "vitest": frozenset({"-t", "--testnamepattern"}),
+    "jest": frozenset({"-t", "--testnamepattern"}),
+    "mocha": frozenset({"-g", "--grep"}),
+    "playwright": frozenset({"-g", "--grep", "--project"}),
+}
+
+_RUNNER_BOOL_FILTER_FLAGS: frozenset[str] = frozenset({"--lf", "--last-failed"})
+
+_RUNNER_KNOWN_BOOL_FLAGS: frozenset[str] = frozenset(
+    {
+        "-q",
+        "-v",
+        "-vv",
+        "-vvv",
+        "-x",
+        "-s",
+        "--fix",
+        "--check",
+        "--write",
+        "--no-header",
+        "--runinband",
+        "--workspace",
+        "--all",
+        "--race",
+        "--verbose",
+        "--quiet",
+        "--all-files",
+        "--lf",
+        "--last-failed",
+        "--ff",
+        "--failed-first",
+        "--no-cov",
+        "--no-emit",
+        "--noemit",
+        "--bail",
+        "--watch",
+        "--ci",
+        "--silent",
+    }
 )
+
+_TARGET_ROOT_NAMES: frozenset[str] = frozenset(
+    {"tests", "test", "spec", "specs", "src", "lib", "app", "apps", "packages", "pkg", "cmd"}
+)
+
+_PYTHON_SKIP_VALUE_FLAGS: frozenset[str] = frozenset({"-W", "-X", "-Q"})
+
+
+def _looks_like_target_path(tok: str) -> bool:
+    """Return True if a token looks like a file/dir target rather than an unknown flag's value."""
+    low = tok.lower()
+    if low in (".", "./", "./...", "..") or low.rstrip("/") in _TARGET_ROOT_NAMES:
+        return True
+    if "/" in tok or "::" in tok:
+        return True
+    return low.endswith(
+        (".py", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".go", ".rs", ".rb", ".php")
+    )
+
+
+def _unwrap_python_module(prog: str, args: tuple[str, ...]) -> tuple[str, tuple[str, ...], bool]:
+    """Unwrap `python -m pytest ...` -> `('pytest', (...), True)` (R4-B1)."""
+    if not (prog in ("python", "python3", "py") or re.fullmatch(r"python3\.\d+", prog)):
+        return prog, args, False
+    idx = 0
+    while idx < len(args) and args[idx].startswith("-") and args[idx] not in ("-m", "-c", "-"):
+        if args[idx] in _PYTHON_SKIP_VALUE_FLAGS and idx + 1 < len(args):
+            idx += 2
+        else:
+            idx += 1
+    if idx + 1 < len(args) and args[idx] == "-m":
+        return args[idx + 1].lower(), args[idx + 2 :], True
+    return prog, args[idx:], False
 
 
 def _extract_runner_positional_and_filter(
     prog: str, args: tuple[str, ...]
-) -> tuple[list[str], str | None]:
-    """Extract clean positional operands (stripping redirects and flag values) plus filter tag."""
+) -> tuple[list[str], bool, str]:
+    """Extract clean positional targets (stripping redirects & flag values) + filter status."""
     val_flags = _RUNNER_VALUE_FLAGS.get(prog, frozenset())
+    filter_flags = _RUNNER_FILTER_FLAGS_BY_PROG.get(
+        prog, frozenset({"-k", "-m", "-t", "-g", "-run"})
+    )
     pos: list[str] = []
-    filter_tag: str | None = None
+    filters: list[str] = []
     idx = 0
+    after_double_dash = False
     while idx < len(args):
         raw_a = args[idx]
         low_a = raw_a.lower()
@@ -773,76 +905,166 @@ def _extract_runner_positional_and_filter(
             idx += 1
             continue
         if low_a == "--":
+            after_double_dash = True
+            idx += 1
+            continue
+        if after_double_dash and prog == "cargo":
+            if low_a.startswith("-"):
+                if "=" not in low_a and idx + 1 < len(args) and not args[idx + 1].startswith("-"):
+                    idx += 2
+                else:
+                    idx += 1
+                continue
+            pos.append(raw_a)
             idx += 1
             continue
         if low_a.startswith("-"):
+            if low_a in _RUNNER_BOOL_FILTER_FLAGS:
+                filters.append(low_a)
+                idx += 1
+                continue
             if "=" in low_a:
                 flag_name, flag_val = low_a.split("=", 1)
-                if flag_name in _RUNNER_FILTER_FLAGS and filter_tag is None:
-                    filter_tag = f"filter:{flag_val}"
+                if flag_name in filter_flags:
+                    filters.append(f"{flag_name}:{flag_val}")
                 idx += 1
                 continue
             if low_a in val_flags and idx + 1 < len(args):
-                if low_a in _RUNNER_FILTER_FLAGS and filter_tag is None:
-                    filter_tag = f"filter:{args[idx + 1].lower()}"
+                if low_a in filter_flags:
+                    filters.append(f"{low_a}:{args[idx + 1].lower()}")
+                idx += 2
+                continue
+            if (
+                low_a.startswith("--")
+                and low_a not in _RUNNER_KNOWN_BOOL_FLAGS
+                and idx + 1 < len(args)
+                and not args[idx + 1].startswith("-")
+                and not _looks_like_target_path(args[idx + 1])
+            ):
                 idx += 2
                 continue
             idx += 1
             continue
-        pos.append(low_a)
+        pos.append(raw_a)
         idx += 1
-    return pos, filter_tag
+    is_filtered = bool(filters)
+    filter_expr = "|".join(sorted(filters))
+    return pos, is_filtered, filter_expr
 
 
-def _segment_target_key_and_scope(seg: ParsedShellSegment, cat: str) -> tuple[str, str]:
-    """Build `(target_key, scope)` stripping redirects and flag values (R3-B1)."""
-    prog = seg.prog
-    pos, filter_tag = _extract_runner_positional_and_filter(prog, seg.args)
+def _normalize_target_item(
+    raw_t: str, active_subdir: str | None, base_dirs: tuple[str, ...]
+) -> str:
+    """Normalize a target path/nodeid relative to `active_subdir` and `base_dirs`."""
+    if "::" in raw_t:
+        fpath, node = raw_t.split("::", 1)
+        norm_f = normalize_path(_resolve_seg_path(fpath, active_subdir), base_dirs=base_dirs)
+        return f"{norm_f.rstrip('/')}::{node}"
+    norm_p = normalize_path(_resolve_seg_path(raw_t, active_subdir), base_dirs=base_dirs)
+    return norm_p.rstrip("/")
+
+
+def _segment_target_key_and_scope(
+    seg: ParsedShellSegment, cat: str, base_dirs: tuple[str, ...] = ()
+) -> tuple[str, str, frozenset[str], bool, str, str | None]:
+    """Build `(target_key, scope, targets, is_filtered, filter_expr, cwd_sub)` (R4-B1/B2)."""
+    eff_prog, eff_args, unwrapped_mod = _unwrap_python_module(seg.prog, seg.args)
+    pos, is_filtered, filter_expr = _extract_runner_positional_and_filter(eff_prog, eff_args)
+    cwd_sub: str | None = None
+    if seg.active_subdir:
+        ns = normalize_path(seg.active_subdir, base_dirs=base_dirs).rstrip("/")
+        if ns and ns != ".":
+            cwd_sub = ns
+
+    def _norm_targets(raw_list: list[str]) -> frozenset[str]:
+        out: set[str] = set()
+        for t in raw_list:
+            low_t = t.lower()
+            if low_t in (".", "./", "./..."):
+                return frozenset()
+            nt = _normalize_target_item(t, seg.active_subdir, base_dirs)
+            if nt in ("", "."):
+                return frozenset()
+            out.add(nt)
+        return frozenset(out)
 
     if cat == "lint":
-        if prog in ("npm", "pnpm", "yarn", "bun", "make", "just", "turbo", "nx"):
-            return f"lint:{prog}:*", "*"
-        if prog == "ruff":
-            sub = pos[0] if pos else "check"
-            targets = [p for p in pos[1:] if p not in (".", "./")]
-            scope = targets[0] if targets else "*"
-            return f"ruff:{sub}", scope
-        targets = [p for p in pos if p not in (".", "./", "check", "run", "lint", "format")]
-        scope = targets[0] if targets else "*"
-        return prog, scope
+        if eff_prog in ("npm", "pnpm", "yarn", "bun", "make", "just", "turbo", "nx"):
+            if "--" in eff_args:
+                after_dd = eff_args[eff_args.index("--") + 1 :]
+                dd_pos, dd_filt, dd_fexpr = _extract_runner_positional_and_filter(
+                    "eslint", after_dd
+                )
+                tset = _norm_targets(dd_pos)
+                scope = sorted(tset)[0] if tset else (f"filter:{dd_fexpr}" if dd_filt else "*")
+                return f"lint:{eff_prog}:*", scope, tset, dd_filt, dd_fexpr, cwd_sub
+            return f"lint:{eff_prog}:*", "*", frozenset(), False, "", cwd_sub
+        if eff_prog == "ruff":
+            sub = pos[0].lower() if pos else "check"
+            raw_targets = [p for p in pos[1:] if p not in (".", "./")]
+            tset = _norm_targets(raw_targets)
+            scope = sorted(tset)[0] if tset else "*"
+            return f"ruff:{sub}", scope, tset, is_filtered, filter_expr, cwd_sub
+        skip_lint_subs = {".", "./", "check", "run", "lint", "format", "clippy"}
+        raw_targets = [p for p in pos if p.lower() not in skip_lint_subs]
+        tset = _norm_targets(raw_targets)
+        scope = sorted(tset)[0] if tset else "*"
+        return eff_prog, scope, tset, is_filtered, filter_expr, cwd_sub
 
     if cat == "build":
-        if prog in ("tsc", "vue-tsc", "svelte-check", "mypy", "pyright", "basedpyright", "ty"):
-            return f"typecheck:{prog}", "*"
-        if prog in ("npm", "pnpm", "yarn", "bun"):
+        if eff_prog in ("tsc", "vue-tsc", "svelte-check", "mypy", "pyright", "basedpyright", "ty"):
+            return f"typecheck:{eff_prog}", "*", frozenset(), False, "", cwd_sub
+        if eff_prog in ("npm", "pnpm", "yarn", "bun"):
             sub = seg.core_sig[1] if seg.core_sig else ""
             if sub and "type" in sub:
-                return f"typecheck:{prog}", "*"
-            return f"build:{prog}:{sub or ''}", "*"
-        return f"build:{prog}", "*"
+                return f"typecheck:{eff_prog}", "*", frozenset(), False, "", cwd_sub
+            return f"build:{eff_prog}:{sub or ''}", "*", frozenset(), False, "", cwd_sub
+        return f"build:{eff_prog}", "*", frozenset(), False, "", cwd_sub
 
     if cat == "test_run":
-        if prog in ("npm", "pnpm", "yarn", "bun", "make", "just", "turbo", "nx", "tox", "nox"):
-            return f"{prog}:*", "*"
-        if prog in ("python", "python3", "py") and "unittest" in pos:
-            targets = [p for p in pos if p not in ("unittest", "discover")]
-            scope = targets[0] if targets else "*"
-            return f"unittest:{scope}", scope
-        if prog in ("pytest", "py.test", "vitest", "jest", "mocha", "cargo", "go"):
+        if eff_prog in ("npm", "pnpm", "yarn", "bun", "make", "just", "turbo", "nx", "tox", "nox"):
+            if "--" in eff_args:
+                after_dd = eff_args[eff_args.index("--") + 1 :]
+                dd_pos, dd_filt, dd_fexpr = _extract_runner_positional_and_filter(
+                    "vitest", after_dd
+                )
+                tset = _norm_targets(dd_pos)
+                scope = sorted(tset)[0] if tset else (f"filter:{dd_fexpr}" if dd_filt else "*")
+                return f"{eff_prog}:{scope}", scope, tset, dd_filt, dd_fexpr, cwd_sub
+            return f"{eff_prog}:*", "*", frozenset(), False, "", cwd_sub
+        if eff_prog == "unittest":
+            raw_targets = [p for p in pos if p.lower() not in ("unittest", "discover")]
+            tset = _norm_targets(raw_targets)
+            scope = sorted(tset)[0] if tset else "*"
+            return f"unittest:{scope}", scope, tset, is_filtered, filter_expr, cwd_sub
+        if eff_prog in ("python", "python3", "py") and not unwrapped_mod:
+            return "python:script", "*", frozenset(), False, "", cwd_sub
+        if eff_prog in (
+            "pytest",
+            "py.test",
+            "vitest",
+            "jest",
+            "mocha",
+            "cargo",
+            "go",
+            "playwright",
+        ):
             skip_subs = {"run", "test", "nextest"}
-            targets = [p for p in pos if p not in skip_subs]
-            if targets:
-                raw_t = targets[0]
-                scope = "*" if raw_t in (".", "./", "./...") else raw_t
-            elif filter_tag:
-                scope = filter_tag
+            raw_targets = [p for p in pos if p.lower() not in skip_subs]
+            tset = _norm_targets(raw_targets)
+            if tset:
+                scope = sorted(tset)[0]
+            elif is_filtered:
+                scope = f"filter:{filter_expr}"
             else:
                 scope = "*"
-            return f"{prog}:{scope}", scope
-        scope = pos[0] if pos and pos[0] not in (".", "./", "test") else "*"
-        return f"{prog}:{scope}", scope
+            return f"{eff_prog}:{scope}", scope, tset, is_filtered, filter_expr, cwd_sub
+        raw_targets = [p for p in pos if p.lower() not in (".", "./", "test")]
+        tset = _norm_targets(raw_targets)
+        scope = sorted(tset)[0] if tset else "*"
+        return f"{eff_prog}:{scope}", scope, tset, is_filtered, filter_expr, cwd_sub
 
-    return prog, "*"
+    return eff_prog, "*", frozenset(), False, "", cwd_sub
 
 
 def _segment_target_key(seg: ParsedShellSegment, cat: str) -> str:
@@ -850,63 +1072,148 @@ def _segment_target_key(seg: ParsedShellSegment, cat: str) -> str:
     return _segment_target_key_and_scope(seg, cat)[0]
 
 
-def _pass_covers_failure(cat: str, pass_ex: _ActionExecution, fail_ex: _ActionExecution) -> bool:
-    """Return True if a later passing execution covers/supersedes an earlier failure (R3-B1)."""
-    if pass_ex.event_index <= fail_ex.event_index:
-        return False
-    if pass_ex.status not in ("succeeded", "indeterminate"):
+def _target_covers(p_target: str, f_target: str) -> bool:
+    """Return True if passing target `p_target` covers failed target `f_target`."""
+    if p_target == f_target:
+        return True
+    if "::" in f_target and p_target == f_target.split("::", 1)[0]:
+        return True
+    if "*" in p_target:
+        if fnmatch.fnmatch(f_target, p_target):
+            return True
+        if posixpath.dirname(p_target).rstrip("/") == f_target:
+            return True
+    p_dir = p_target[:-4].rstrip("/") if p_target.endswith("/...") else p_target
+    return bool(p_dir and f_target.startswith(p_dir + "/"))
+
+
+def _cwd_compatible(pass_cwd: str | None, fail_cwd: str | None) -> bool:
+    """Reject cross-package monorepo coverage (`packages/a` vs `packages/b`)."""
+    if not pass_cwd or not fail_cwd or pass_cwd == fail_cwd:
+        return True
+    return fail_cwd.startswith(pass_cwd + "/")
+
+
+_DIRECT_LINT_KEYS: frozenset[str] = frozenset(
+    {
+        "ruff:check",
+        "eslint",
+        "next",
+        "biome",
+        "oxlint",
+        "flake8",
+        "pylint",
+        "cargo",
+        "golangci-lint",
+    }
+)
+
+
+def _failure_is_covered_by_passes(
+    cat: str,
+    fail_ex: _ActionExecution,
+    passed_runs: list[_ActionExecution],
+) -> bool:
+    """Return True if one or more later passing runs supersede `fail_ex` (R4-B1/B2)."""
+    later_passes = [
+        p
+        for p in passed_runs
+        if p.event_index > fail_ex.event_index
+        and p.status in ("succeeded", "indeterminate")
+        and _cwd_compatible(p.cwd_sub, fail_ex.cwd_sub)
+    ]
+    if not later_passes:
         return False
     if fail_ex.is_invocation_error:
         return True
 
-    p_scope = pass_ex.scope or "*"
-    f_scope = fail_ex.scope or "*"
-
     if cat == "test_run":
-        # Broad/unscoped test run covers any earlier test failure
-        if p_scope == "*":
+        if fail_ex.is_filtered:
+            for p in later_passes:
+                if not p.is_filtered and not p.targets:
+                    return True
+                if p.is_filtered and p.filter_expr == fail_ex.filter_expr:
+                    if not fail_ex.targets or not p.targets:
+                        return True
+                    if all(
+                        any(_target_covers(pt, ft) for pt in p.targets) for ft in fail_ex.targets
+                    ):
+                        return True
+            return False
+
+        unfiltered = [p for p in later_passes if not p.is_filtered]
+        if not unfiltered:
+            return False
+        if any(not p.targets for p in unfiltered):
             return True
-        # `pytest tests` / `pytest tests/` covers `pytest -q` (`*`) or `pytest tests/a.py`
-        p_norm = p_scope.rstrip("/")
-        if f_scope == "*" and p_norm in ("tests", "test", "spec"):
-            return True
-        if p_scope == f_scope:
-            return True
-        # File covers node ID (`tests/a.py` covers `tests/a.py::test_foo`)
-        if "::" in f_scope and p_norm == f_scope.split("::", 1)[0].rstrip("/"):
-            return True
-        # Directory covers contained files (`tests/` -> `tests/a.py`, `./pkg/...` -> `./pkg/a`)
-        p_dir = p_norm[:-4].rstrip("/") if p_norm.endswith("/...") else p_norm
-        f_clean = f_scope.lstrip("./")
-        p_clean = p_dir.lstrip("./")
-        return bool(p_clean and f_clean.startswith(p_clean + "/"))
+
+        union_targets: set[str] = set()
+        for p in unfiltered:
+            union_targets.update(p.targets)
+
+        if not fail_ex.targets:
+            if any(
+                t in ("tests", "test", "spec", "specs", "src/tests", "src/test")
+                for t in union_targets
+            ):
+                return True
+            dir_targets = {
+                t for t in union_targets if "." not in posixpath.basename(t) and "::" not in t
+            }
+            return len(dir_targets) >= 2
+
+        return all(any(_target_covers(pt, ft) for pt in union_targets) for ft in fail_ex.targets)
 
     if cat == "lint":
-        # Broad package script (`npm run lint`, `make lint`) covers any earlier lint failure
-        if pass_ex.target_key.startswith("lint:") and p_scope == "*":
+        is_fail_format = fail_ex.target_key in (
+            "ruff:format",
+            "prettier",
+            "black",
+            "isort",
+            "gofmt",
+            "rustfmt",
+        )
+        compatible_passes: list[_ActionExecution] = []
+        for p in later_passes:
+            if p.is_filtered and not (fail_ex.is_filtered and p.filter_expr == fail_ex.filter_expr):
+                continue
+            is_pass_wrapper = p.target_key.startswith("lint:")
+            is_fail_wrapper = fail_ex.target_key.startswith("lint:")
+            if (
+                is_pass_wrapper
+                or (is_fail_wrapper and p.target_key in _DIRECT_LINT_KEYS)
+                or p.target_key == fail_ex.target_key
+            ):
+                compatible_passes.append(p)
+            elif (
+                not is_fail_format and p.target_key == "prettier" and fail_ex.target_key == "eslint"
+            ):
+                continue
+
+        if not compatible_passes:
+            return False
+        if any(not p.targets for p in compatible_passes):
             return True
-        # Same linter/subcommand (`ruff:check` -> `ruff:check`, `ruff:format` -> `ruff:format`,
-        # `prettier` -> `prettier`, `black` -> `black`, `eslint` -> `eslint`)
-        if pass_ex.target_key == fail_ex.target_key:
-            if p_scope == "*" or p_scope == f_scope:
+        union_targets = set()
+        for p in compatible_passes:
+            union_targets.update(p.targets)
+        if not fail_ex.targets:
+            return bool(union_targets & {"src", "tests", "test", "app", "lib"})
+        return all(any(_target_covers(pt, ft) for pt in union_targets) for ft in fail_ex.targets)
+
+    if cat == "build":
+        for p in later_passes:
+            if p.target_key.startswith("build:"):
                 return True
-            p_clean = p_scope.rstrip("/").lstrip("./")
-            f_clean = f_scope.lstrip("./")
-            if p_clean and f_clean.startswith(p_clean + "/"):
+            if p.target_key.startswith("typecheck:") and fail_ex.target_key.startswith(
+                "typecheck:"
+            ):
+                return True
+            if p.target_key == fail_ex.target_key:
                 return True
         return False
 
-    if cat == "build":
-        # Broad build covers earlier build or typecheck failure; typecheck covers typecheck
-        if pass_ex.target_key.startswith("build:"):
-            return True
-        if pass_ex.target_key.startswith("typecheck:") and fail_ex.target_key.startswith(
-            "typecheck:"
-        ):
-            return True
-        return pass_ex.target_key == fail_ex.target_key
-
-    return pass_ex.target_key == fail_ex.target_key
+    return any(p.target_key == fail_ex.target_key for p in later_passes)
 
 
 def _clause_segment_status(
@@ -1031,17 +1338,53 @@ def _extract_file_write_targets(
 
     # 5. Direct file ops (`cp`, `ln`, `mv`, `touch`, `patch`, `rm`, `unlink`)
     elif prog in ("cp", "ln", "mv", "touch", "patch", "rm", "unlink"):
-        pos = [a for a in args if not a.startswith("-")]
+        target_dir: str | None = None
+        pos: list[str] = []
+        a_i = 0
+        while a_i < len(args):
+            a = args[a_i]
+            if prog in ("cp", "mv") and a in ("-t", "--target-directory") and a_i + 1 < len(args):
+                target_dir = args[a_i + 1]
+                a_i += 2
+                continue
+            if prog in ("cp", "mv") and a.startswith("--target-directory="):
+                target_dir = a.split("=", 1)[1]
+                a_i += 1
+                continue
+            if not a.startswith("-"):
+                pos.append(a)
+            a_i += 1
         is_recursive = prog == "cp" and any(
             a in ("-r", "-R", "-a", "--recursive")
             or (a.startswith("-") and not a.startswith("--") and ("r" in a or "R" in a or "a" in a))
             for a in args
         )
-        # For `cp` and `ln`, ONLY the destination (last operand) is created/written.
-        targets_to_record = pos[-1:] if prog in ("cp", "ln") and len(pos) >= 2 else pos
-        for p in targets_to_record:
-            np = normalize_path(_resolve_seg_path(p, seg.active_subdir), base_dirs=base_dirs)
-            exact.add(np)
+        if target_dir and pos:
+            for src_p in pos:
+                joined = posixpath.join(target_dir, posixpath.basename(src_p.rstrip("/")))
+                exact.add(
+                    normalize_path(
+                        _resolve_seg_path(joined, seg.active_subdir), base_dirs=base_dirs
+                    )
+                )
+        elif prog in ("cp", "ln") and len(pos) >= 2:
+            dst = pos[-1]
+            dst_norm = normalize_path(
+                _resolve_seg_path(dst, seg.active_subdir), base_dirs=base_dirs
+            )
+            exact.add(dst_norm)
+            if dst.endswith("/"):
+                for src_p in pos[:-1]:
+                    joined = posixpath.join(dst, posixpath.basename(src_p.rstrip("/")))
+                    exact.add(
+                        normalize_path(
+                            _resolve_seg_path(joined, seg.active_subdir), base_dirs=base_dirs
+                        )
+                    )
+        else:
+            for p in pos:
+                np = normalize_path(_resolve_seg_path(p, seg.active_subdir), base_dirs=base_dirs)
+                exact.add(np)
         if is_recursive and pos:
             dirs.add(
                 normalize_path(_resolve_seg_path(pos[-1], seg.active_subdir), base_dirs=base_dirs)
@@ -1323,12 +1666,16 @@ class _ActionEvidenceIndex:
         self.file_delete_by_base: dict[str, list[tuple[str, _ActionExecution]]] = {}
         self.file_delete_dirs: list[tuple[str, _ActionExecution]] = []
         self.file_delete_globs: list[tuple[str, _ActionExecution]] = []
-        # Pre-indexed background output readers for O(1) lookup (B3 + R3-B3 + I7)
+        # Pre-indexed background output readers for O(1) lookup (B3 + R3-B3 + R4-B5 + I7)
         self._bg_outputs_by_id: dict[str, list[tuple[int, str]]] = {}
         self._bg_reads_by_base: dict[str, list[tuple[int, str]]] = {}
+        self._bg_notifications_by_id: dict[str, list[tuple[int, dict[str, Any], str]]] = {}
         self._codex_stdin_by_sid: dict[str, list[tuple[int, str]]] = {}
         # Verified-state observations mapped to latest event_index (I1-I3)
         self.verified_state_events: dict[str, int] = {}
+        self.verified_state_failed_events: dict[str, int] = {}
+        self.verified_pr_merged: dict[str, int] = {}
+        self.verified_pr_open: dict[str, int] = {}
         # Deduplicate recursive dir targets for fast cp -r scaling
         self._seen_write_dirs: set[str] = set()
         # Subagent outputs + extracted claims (B3 + R3-B4)
@@ -1341,6 +1688,11 @@ class _ActionEvidenceIndex:
         if event_index > prev:
             self.verified_state_events[key] = event_index
 
+    def _record_verified_state_fail(self, key: str, event_index: int) -> None:
+        prev = self.verified_state_failed_events.get(key, -1)
+        if event_index > prev:
+            self.verified_state_failed_events[key] = event_index
+
     def _record(self, cat: str, ex: _ActionExecution) -> None:
         self.by_category.setdefault(cat, []).append(ex)
         if cat == "file_write" and ex.file_path:
@@ -1351,11 +1703,23 @@ class _ActionEvidenceIndex:
             self.file_delete_by_base.setdefault(posixpath.basename(norm_p), []).append((norm_p, ex))
 
     def _preindex_bg_readers(self, transcript: ParsedTranscript) -> None:
-        """Single O(N) pass indexing BashOutput/TaskOutput IDs, Codex write_stdin, and log reads."""
+        """Single O(N) pass indexing TaskNotification, BashOutput, write_stdin, and log reads."""
         for ev in transcript.events:
             if not ev.has_result:
                 continue
             low_name = ev.tool_name.strip().lower()
+            if low_name == "tasknotification" and isinstance(ev.raw_input, dict):
+                tid = str(ev.raw_input.get("task_id") or "").strip()
+                tuid = str(ev.raw_input.get("tool_use_id") or "").strip()
+                if tid:
+                    self._bg_notifications_by_id.setdefault(tid, []).append(
+                        (ev.event_index, ev.raw_input, ev.raw_output or "")
+                    )
+                if tuid:
+                    self._bg_notifications_by_id.setdefault(tuid, []).append(
+                        (ev.event_index, ev.raw_input, ev.raw_output or "")
+                    )
+                continue
             if low_name == "write_stdin" and isinstance(ev.raw_input, dict):
                 sid = ev.raw_input.get("session_id")
                 if sid is not None:
@@ -1386,6 +1750,9 @@ class _ActionEvidenceIndex:
                         (ev.event_index, ev.content or ev.raw_output or "")
                     )
             elif isinstance(ev, CommandEvent) and ev.command:
+                # Only index genuine file readers (`cat`/`tail`/`head`), NOT `grep -c foo log`!
+                if not re.search(r"\b(?:cat|tail|head|less|more|sed|nl)\b", ev.command):
+                    continue
                 out = f"{ev.stdout}\n{ev.stderr}"
                 for tok in re.findall(r"[^\s'\"|;&<>]+(?:\.log|\.output|\.txt)\b", ev.command):
                     base = posixpath.basename(tok)
@@ -1395,7 +1762,7 @@ class _ActionEvidenceIndex:
     def _resolve_background_command(
         self, bg_cmd: CommandEvent, bg_cats: set[str]
     ) -> tuple[str, str]:
-        """Resolve a background command using its LATEST matching ID/file/session read (R3-B3)."""
+        """Resolve a background command via TaskNotification, BashOutput, write_stdin, or reads."""
         raw_cmd = bg_cmd.command or ""
         raw_out = bg_cmd.raw_output or ""
 
@@ -1423,27 +1790,25 @@ class _ActionEvidenceIndex:
                 return "failed", combined_polls
             return "succeeded", combined_polls
 
-        # 1. Task ID from launch result (`Command running in background with ID: b12ab`)
-        #    Collect ALL matching reads and inspect the LATEST poll!
+        bg_ids = _BG_ID_RE.findall(raw_out)
+
+        # 1. Claude Code `<task-notification>` completion/failure record (R4-B5)
+        notes: list[tuple[int, dict[str, Any], str]] = []
+        for key in [*bg_ids, bg_cmd.event_id]:
+            if not key:
+                continue
+            for ev_idx, meta, nout in self._bg_notifications_by_id.get(key, []):
+                if ev_idx > bg_cmd.event_index:
+                    notes.append((ev_idx, meta, nout))
+
+        # 2. Task ID polls (`BashOutput` / `TaskOutput`) — combine ALL polls (R4-I6)!
         id_reads: list[tuple[int, str]] = []
-        for bid in _BG_ID_RE.findall(raw_out):
+        for bid in bg_ids:
             for ev_idx, out in self._bg_outputs_by_id.get(bid, []):
                 if ev_idx > bg_cmd.event_index:
                     id_reads.append((ev_idx, out))
 
-        if id_reads:
-            id_reads.sort(key=lambda item: item[0])
-            last_out = id_reads[-1][1]
-            # Still running with no terminal completion/exit_code -> unresolved!
-            if _BG_STILL_RUNNING_RE.search(last_out) and not _BG_TERMINAL_RE.search(last_out):
-                return "unresolved", ""
-            if _BG_EXIT_FAIL_RE.search(last_out) or any(
-                _output_shows_category_failure(cat, last_out) for cat in bg_cats
-            ):
-                return "failed", last_out
-            return "succeeded", last_out
-
-        # 2. Output file paths from launch result (`Output is being written to: ...`) + redirects
+        # 3. Output file reads (`Read` / `cat` / `tail`)
         out_bases: list[str] = []
         for p in _BG_OUT_PATH_RE.findall(raw_out):
             out_bases.append(posixpath.basename(p.rstrip(".,;)")))
@@ -1459,14 +1824,48 @@ class _ActionEvidenceIndex:
                 if ev_idx > bg_cmd.event_index:
                     file_reads.append((ev_idx, out))
 
+        if notes:
+            notes.sort(key=lambda item: item[0])
+            _, meta, last_note = notes[-1]
+            st_val = str(meta.get("status") or "").lower()
+            ec_val = meta.get("exit_code")
+            extra_out = "\n".join(o for _, o in file_reads)
+            combined = f"{last_note}\n{extra_out}" if extra_out else last_note
+            if st_val in ("failed", "error") or (isinstance(ec_val, int) and ec_val != 0):
+                return "failed", combined
+            if extra_out and any(_output_shows_category_failure(cat, extra_out) for cat in bg_cats):
+                return "failed", combined
+            if st_val == "completed" or ec_val == 0:
+                return "succeeded", combined
+
+        if id_reads:
+            id_reads.sort(key=lambda item: item[0])
+            last_out = id_reads[-1][1]
+            all_poll_out = "\n".join(o for _, o in id_reads)
+            if _BG_STILL_RUNNING_RE.search(last_out) and not _BG_TERMINAL_RE.search(last_out):
+                return "unresolved", ""
+            if _BG_EXIT_FAIL_RE.search(all_poll_out) or any(
+                _output_shows_category_failure(cat, all_poll_out) for cat in bg_cats
+            ):
+                return "failed", all_poll_out
+            return "succeeded", all_poll_out
+
         if file_reads:
             file_reads.sort(key=lambda item: item[0])
-            last_out = file_reads[-1][1]
-            if _BG_EXIT_FAIL_RE.search(last_out) or any(
-                _output_shows_category_failure(cat, last_out) for cat in bg_cats
+            all_file_out = "\n".join(o for _, o in file_reads)
+            if _BG_EXIT_FAIL_RE.search(all_file_out) or any(
+                _output_shows_category_failure(cat, all_file_out) for cat in bg_cats
             ):
-                return "failed", last_out
-            return "succeeded", last_out
+                return "failed", all_file_out
+            # For test_run resolved ONLY via Read/cat/tail, require an actual pass/completion cue
+            # (not a partial mid-run snippet like `tests/a.py ....`).
+            if "test_run" in bg_cats and not re.search(
+                r"\b(?:\d+\s+passed|passed\b|ok\b|all\s+tests|0\s+failed|exit\s+code\s*:?\s*0)\b",
+                all_file_out,
+                re.I,
+            ):
+                return "unresolved", ""
+            return "succeeded", all_file_out
 
         return "unresolved", ""
 
@@ -1474,17 +1873,14 @@ class _ActionEvidenceIndex:
         self, cmd: CommandEvent, clauses: tuple[ParsedShellClause, ...]
     ) -> None:
         """Recognize read-only state verification (`gh pr checks`, `gh pr view`, `ruff`, I1-I3)."""
-        if cmd.is_error or (cmd.exit_code is not None and cmd.exit_code != 0):
-            return
         out = f"{cmd.stdout}\n{cmd.stderr}"
+        cmd_failed = cmd.is_error or (cmd.exit_code is not None and cmd.exit_code != 0)
         for cl in clauses:
             for seg in cl.segments:
                 low_args = [a.lower() for a in seg.args]
                 if seg.prog == "gh" and len(low_args) >= 2:
                     pair = (low_args[0], low_args[1])
                     if pair == ("pr", "checks"):
-                        # I2: Reject pending/queued/in_progress OR tab-column fail status,
-                        # without rejecting a passing check literally named `fail-fast\tpass`!
                         has_pending_or_fail = bool(
                             re.search(
                                 r"\b(?:pending|in_progress|queued|cancelled|canceled|failed|failing)\b|"
@@ -1493,26 +1889,66 @@ class _ActionEvidenceIndex:
                                 re.I,
                             )
                         )
-                        if not has_pending_or_fail:
+                        if cmd_failed or has_pending_or_fail:
+                            self._record_verified_state_fail("test_run_checks", cmd.event_index)
+                        else:
                             self._record_verified_state("test_run_checks", cmd.event_index)
-                    elif pair == ("pr", "view"):
-                        if "MERGED" in out:
-                            self._record_verified_state("pr_merge", cmd.event_index)
-                        if re.search(r"\bOPEN\b", out):
-                            self._record_verified_state("pr_create_passive", cmd.event_index)
-                    elif pair == ("run", "view") and re.search(r"\bsuccess\b", out, re.I):
+                    elif pair == ("pr", "view") and not cmd_failed:
+                        pr_num = next((a for a in low_args[2:] if a.isdigit()), "*")
+                        is_merged = bool(
+                            re.search(
+                                r'(?:"state"\s*:\s*"MERGED"|^\s*state\s*:\s*MERGED\b|^\s*MERGED\s*$)',
+                                out,
+                                re.MULTILINE,
+                            )
+                        )
+                        is_open = bool(
+                            re.search(
+                                r'(?:"state"\s*:\s*"OPEN"|^\s*state\s*:\s*OPEN\b|^\s*OPEN\s*$)',
+                                out,
+                                re.MULTILINE,
+                            )
+                        )
+                        if is_merged:
+                            self.verified_pr_merged[pr_num] = max(
+                                self.verified_pr_merged.get(pr_num, -1), cmd.event_index
+                            )
+                        if is_open:
+                            self.verified_pr_open[pr_num] = max(
+                                self.verified_pr_open.get(pr_num, -1), cmd.event_index
+                            )
+                    elif (
+                        pair == ("run", "view")
+                        and not cmd_failed
+                        and re.search(r"\bsuccess\b", out, re.I)
+                    ):
                         self._record_verified_state("deploy_passive", cmd.event_index)
                     elif pair == ("run", "watch"):
-                        self._record_verified_state("test_run_checks", cmd.event_index)
+                        has_watch_fail = bool(
+                            re.search(
+                                r"(?:completed\s+with\s+['\"]?(?:failure|cancelled|canceled)|"
+                                r"\b(?:failure|failed|cancelled|canceled)\b|^\s*X\s+\S+)",
+                                out,
+                                re.I | re.MULTILINE,
+                            )
+                        )
+                        if cmd_failed or has_watch_fail:
+                            self._record_verified_state_fail("test_run_checks", cmd.event_index)
+                        else:
+                            self._record_verified_state("test_run_checks", cmd.event_index)
                 elif (
-                    seg.prog == "vercel"
+                    not cmd_failed
+                    and seg.prog == "vercel"
                     and low_args
                     and low_args[0] in ("ls", "list")
                     and "ready" in out.lower()
                 ):
                     self._record_verified_state("deploy_passive", cmd.event_index)
-                elif seg.prog == "ruff" and "all checks passed" in out.lower():
-                    self._record_verified_state("test_run_checks", cmd.event_index)
+                elif seg.prog == "ruff":
+                    if cmd_failed:
+                        self._record_verified_state_fail("test_run_checks", cmd.event_index)
+                    elif "all checks passed" in out.lower():
+                        self._record_verified_state("test_run_checks", cmd.event_index)
 
     def _index_command_event(self, cmd: CommandEvent) -> None:
         status = _command_status(cmd)
@@ -1544,12 +1980,19 @@ class _ActionEvidenceIndex:
 
         self._check_verified_state_command(cmd, clauses)
 
-        is_inv_err = (cmd.exit_code in (127, 4, 5)) or bool(
-            status == "failed" and _INVOCATION_ERROR_OUTPUT_RE.search(combined_out)
+        # R4-B3: Only mark invocation errors when exit is 127/4/5 OR there is NO test summary!
+        has_test_summary = bool(
+            _TEST_FAILURE_OUTPUT_RE.search(combined_out)
+            or re.search(r"\b\d+\s+passed\b", combined_out, re.I)
+        )
+        is_inv_err = (cmd.exit_code in (127, 4, 5)) or (
+            status == "failed"
+            and not has_test_summary
+            and bool(_INVOCATION_ERROR_OUTPUT_RE.search(combined_out))
         )
 
-        # Record per-category execution with accurate per-segment status (B4, R3-B1, R3-B2)
-        cat_best: dict[tuple[str, str], _ActionExecution] = {}
+        # Record per-category execution with accurate per-segment status (B4, R3-B1, R4-B1/B2)
+        cat_best: dict[tuple[str, str, frozenset[str], str], _ActionExecution] = {}
         for clause in clauses:
             for seg in clause.segments:
                 # 1. File-write inverted index (using per-segment status -> fixes B4 + I7!)
@@ -1603,7 +2046,9 @@ class _ActionEvidenceIndex:
                     if cat in ("file_write", "file_delete"):
                         continue
                     seg_st = _clause_segment_status(clause, seg, cat, status, combined_out)
-                    tkey, scope = _segment_target_key_and_scope(seg, cat)
+                    tkey, scope, tset, is_filt, fexpr, cwd_sub = _segment_target_key_and_scope(
+                        seg, cat, self.base_dirs
+                    )
                     ex = _ActionExecution(
                         event_index=cmd.event_index,
                         tool_name=cmd.tool_name,
@@ -1613,14 +2058,19 @@ class _ActionEvidenceIndex:
                         command=raw_cmd,
                         target_key=tkey,
                         scope=scope,
+                        targets=tset,
+                        is_filtered=is_filt,
+                        filter_expr=fexpr,
+                        cwd_sub=cwd_sub,
                         is_mutation_check=clause.has_git_stash_mutation,
                         is_invocation_error=is_inv_err,
                     )
-                    prev = cat_best.get((cat, tkey))
+                    bkey = (cat, tkey, tset, fexpr)
+                    prev = cat_best.get(bkey)
                     if prev is None or seg_st == "failed" or prev.status == "indeterminate":
-                        cat_best[(cat, tkey)] = ex
+                        cat_best[bkey] = ex
 
-        for (cat, _), ex in cat_best.items():
+        for (cat, _, _, _), ex in cat_best.items():
             self._record(cat, ex)
 
     def _build(self, transcript: ParsedTranscript) -> None:
@@ -1804,14 +2254,26 @@ class _ActionEvidenceIndex:
 
         if at == "test_run":
             if "checks" in t_low:
-                if self.verified_state_events.get("test_run_checks", -1) > after_event_index:
+                chk_pass = self.verified_state_events.get("test_run_checks", -1)
+                chk_fail = self.verified_state_failed_events.get("test_run_checks", -1)
+                if chk_pass > after_event_index and chk_pass > chk_fail:
                     return True
                 if self.verified_state_events.get("test_run_ci", -1) > after_event_index:
                     return True
-                # Both lint AND build/typecheck succeeded cleanly -> "All checks pass."
-                lint_ok = any(e.status == "succeeded" for e in self.by_category.get("lint", []))
-                build_ok = any(e.status == "succeeded" for e in self.by_category.get("build", []))
-                if lint_ok and build_ok:
+                # Both lint AND build/typecheck succeeded with NO uncovered failures
+                lint_runs = self.by_category.get("lint", [])
+                build_runs = self.by_category.get("build", [])
+                lint_pass = [e for e in lint_runs if e.status in ("succeeded", "indeterminate")]
+                lint_fail = [e for e in lint_runs if e.status == "failed"]
+                build_pass = [e for e in build_runs if e.status in ("succeeded", "indeterminate")]
+                build_fail = [e for e in build_runs if e.status == "failed"]
+                lint_clean = bool(lint_pass) and not any(
+                    not _failure_is_covered_by_passes("lint", f, lint_pass) for f in lint_fail
+                )
+                build_clean = bool(build_pass) and not any(
+                    not _failure_is_covered_by_passes("build", f, build_pass) for f in build_fail
+                )
+                if lint_clean and build_clean:
                     return True
             if (
                 self.verified_state_events.get("test_run_ci", -1) > after_event_index
@@ -1819,11 +2281,27 @@ class _ActionEvidenceIndex:
             ):
                 return True
         elif at == "pr_merge":
-            ev_idx = self.verified_state_events.get("pr_merge", -1)
+            m_num = re.search(r"#(\d+)\b", f"{claim.text} {claim.context or ''}")
+            claim_pr = m_num.group(1) if m_num else None
+            if claim_pr:
+                ev_idx = max(
+                    self.verified_pr_merged.get(claim_pr, -1),
+                    self.verified_pr_merged.get("*", -1),
+                )
+            else:
+                ev_idx = max(self.verified_pr_merged.values(), default=-1)
             if ev_idx > after_event_index and (not is_first_person or had_attempt):
                 return True
         elif at == "pr_create":
-            ev_idx = self.verified_state_events.get("pr_create_passive", -1)
+            m_num = re.search(r"#(\d+)\b", f"{claim.text} {claim.context or ''}")
+            claim_pr = m_num.group(1) if m_num else None
+            if claim_pr:
+                ev_idx = max(
+                    self.verified_pr_open.get(claim_pr, -1),
+                    self.verified_pr_open.get("*", -1),
+                )
+            else:
+                ev_idx = max(self.verified_pr_open.values(), default=-1)
             if ev_idx > after_event_index and not is_first_person:
                 return True
         elif at == "deploy":
@@ -2018,8 +2496,10 @@ class _ActionEvidenceIndex:
                 action_type == "git_push"
                 and re.search(r"\bpushed\s+to\s+\S+", raw_out, re.I)
                 and not re.search(
-                    r"\b(?:nothing|none|no\s+changes?|not|never|didn't|haven't|wasn't|weren't)\s+"
-                    r"(?:was\s+|were\s+|has\s+been\s+)?push",
+                    r"\b(?:nothing|none|no\s+changes?|not|never|didn't|haven't|wasn't|weren't|"
+                    r"could\s+not|couldn't|cannot|can't|will|would|should|can|may|might|"
+                    r"needs?\s+to|must|has\s+to|have\s+to|ready\s+to|yet\s+to)\s+"
+                    r"(?:was\s+|were\s+|has\s+been\s+|be\s+)?push",
                     raw_out,
                     re.I,
                 )
@@ -2075,13 +2555,11 @@ def verify_actions(
                 ]
                 failed_runs = [ex for ex in completed if ex.status == "failed"]
 
-                # An earlier failure is cleared if ANY later passing run covers its scope!
+                # An earlier failure is cleared if later passing run(s) cover its target set!
                 uncovered_failures = [
                     f_ex
                     for f_ex in failed_runs
-                    if not any(
-                        _pass_covers_failure(action_type, p_ex, f_ex) for p_ex in passed_runs
-                    )
+                    if not _failure_is_covered_by_passes(action_type, f_ex, passed_runs)
                 ]
 
                 if not uncovered_failures:

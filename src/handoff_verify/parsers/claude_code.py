@@ -258,24 +258,64 @@ def parse_claude_code(
                         )
                         last_assistant_msg_id = msg_id
 
-        elif rec_type == "user" and isinstance(content, list):
-            for block in content:
-                if not isinstance(block, dict) or block.get("type") != "tool_result":
-                    continue
-                tool_use_id = safe_str(block.get("tool_use_id"))
-                call = pending_by_id.get(tool_use_id)
-                if call is None:
-                    if len(transcript.parse_warnings) < MAX_PARSE_WARNINGS:
-                        transcript.parse_warnings.append(
-                            f"Line {line_no}: orphan tool_result for tool_use_id={tool_use_id!r}"
-                        )
-                    else:
-                        suppressed_orphan_warnings += 1
-                    continue
-                call.raw_output = extract_text_content(block.get("content"))
-                call.is_error = bool(block.get("is_error", False))
-                call.tool_use_result = tool_use_result
-                call.has_result = True
+        elif rec_type == "user":
+            note_texts: list[str] = []
+            if isinstance(content, list):
+                for block in content:
+                    if not isinstance(block, dict):
+                        continue
+                    btype = block.get("type")
+                    if btype == "text" and isinstance(block.get("text"), str):
+                        if "<task-notification>" in block["text"]:
+                            note_texts.append(block["text"])
+                        continue
+                    if btype != "tool_result":
+                        continue
+                    tool_use_id = safe_str(block.get("tool_use_id"))
+                    call = pending_by_id.get(tool_use_id)
+                    if call is None:
+                        if len(transcript.parse_warnings) < MAX_PARSE_WARNINGS:
+                            transcript.parse_warnings.append(
+                                f"Line {line_no}: orphan tool_result for "
+                                f"tool_use_id={tool_use_id!r}"
+                            )
+                        else:
+                            suppressed_orphan_warnings += 1
+                        continue
+                    call.raw_output = extract_text_content(block.get("content"))
+                    call.is_error = bool(block.get("is_error", False))
+                    call.tool_use_result = tool_use_result
+                    call.has_result = True
+            elif isinstance(content, str) and "<task-notification>" in content:
+                note_texts.append(content)
+
+            for ntext in note_texts:
+                m_tid = re.search(r"<task-id>\s*([^<\s]+)\s*</task-id>", ntext)
+                m_tuid = re.search(r"<tool-use-id>\s*([^<\s]+)\s*</tool-use-id>", ntext)
+                m_of = re.search(r"<output-file>\s*([^<\s]+)\s*</output-file>", ntext)
+                m_st = re.search(r"<status>\s*([^<\s]+)\s*</status>", ntext, re.I)
+                m_ec = re.search(r"\(exit code\s+(-?\d+)\)", ntext, re.I)
+                st_val = m_st.group(1).lower() if m_st else ""
+                ec_val = int(m_ec.group(1)) if m_ec else None
+                is_err = st_val in ("failed", "error") or (ec_val is not None and ec_val != 0)
+                pending_list.append(
+                    _PendingToolCall(
+                        event_index=len(pending_list),
+                        event_id=f"task_note_{len(pending_list)}",
+                        tool_name="TaskNotification",
+                        raw_input={
+                            "task_id": m_tid.group(1) if m_tid else "",
+                            "tool_use_id": m_tuid.group(1) if m_tuid else "",
+                            "output_file": m_of.group(1) if m_of else "",
+                            "status": st_val,
+                            "exit_code": ec_val,
+                        },
+                        timestamp=timestamp,
+                        raw_output=ntext,
+                        is_error=is_err,
+                        has_result=True,
+                    )
+                )
 
     if suppressed_orphan_warnings:
         transcript.parse_warnings.append(
