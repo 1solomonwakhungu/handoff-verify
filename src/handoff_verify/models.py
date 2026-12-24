@@ -50,6 +50,7 @@ class ToolEvent(_SerializableMixin):
     has_result: bool = True
     truncated: bool = False
     truncation_reason: str | None = None
+    is_sidechain: bool = False
 
 
 @dataclass

@@ -57,6 +57,7 @@ class _PendingToolCall:
     is_error: bool = False
     tool_use_result: Any = None
     has_result: bool = False
+    is_sidechain: bool = False
 
 
 def _extract_negative_globs(raw_input: dict[str, Any]) -> list[str]:
@@ -237,6 +238,7 @@ def parse_claude_code(
                             tool_name=tool_name,
                             raw_input=raw_input,
                             timestamp=timestamp,
+                            is_sidechain=(record.get("isSidechain") is True),
                         )
                         pending_list.append(call)
                         pending_by_id[tool_id] = call
@@ -620,6 +622,7 @@ def _materialize_claude_event(transcript: ParsedTranscript, call: _PendingToolCa
             has_result=True,
             truncated=truncated,
             truncation_reason=trunc_reason,
+            is_sidechain=call.is_sidechain,
             command=command,
             cwd=transcript.cwd,
             stdout=stdout,

@@ -1499,4 +1499,104 @@ def test_invariant_8_state_scope_containment_and_anti_narrowing_property() -> No
             ) == ["ACTION_EXECUTION_FAILED"], f"CI grid FAIL failed: {gh_cmd} / {shape_name}"
             checked_pairs += 3
 
-    assert checked_pairs >= 750
+    # Axis 10 (R10): CI Noise invariance, duplicate/multi-row checks, and non-CI PR tool outputs
+    noise_cases = [
+        (
+            "gh pr view 3 --json statusCheckRollup --jq '.statusCheckRollup[].conclusion'; "
+            "git log --oneline -2",
+            "SUCCESS\nSUCCESS\nabc1234 fix: handle failed logins\ndef5678 feat: pending invites",
+            [],
+        ),
+        (
+            "gh pr view 3 --json statusCheckRollup --jq '.x'",
+            "Notify on failed deploy SUCCESS\nCheck pending migrations: SUCCESS",
+            [],
+        ),
+        (
+            "gh run view 1",
+            "✓ main CI · 1\nJOBS\n✓ test in 30s\nANNOTATIONS\n"
+            "! Restore cache failed: Dependencies file is not found",
+            [],
+        ),
+        (
+            "gh pr checks 3 | cat",
+            "build\tfail\t1m\thttps://a\nbuild\tpass\t1m\thttps://b",
+            ["ACTION_EXECUTION_FAILED"],
+        ),
+        (
+            "gh run list --branch f -L 5 --json name,conclusion --jq '.x'",
+            "Lint: success\nCI: failure",
+            ["ACTION_EXECUTION_FAILED"],
+        ),
+        (
+            "gh run list --branch f -L 5 --json name,conclusion --jq '.x'",
+            '{"conclusion":"success","name":"CI"}\n{"conclusion":"failure","name":"CI"}',
+            [],
+        ),
+        (
+            "glab ci status",
+            "(success) • 30s\tbuild\n(running) • 10s\ttest\nPipeline state: running",
+            ["UNBACKED_ACTION_CLAIM"],
+        ),
+    ]
+    for cmd_n, out_n, exp_n in noise_cases:
+        assert (
+            _action_finding_codes(_make_transcript("CI is green.", [_ce(0, cmd_n, out_n)])) == exp_n
+        )
+        checked_pairs += 1
+
+    # Non-CI PR read tools (diffs, comments, reviews, empty statuses) must NEVER classify as CI
+    non_ci_tool_events = [
+        ToolEvent(
+            event_index=1,
+            tool_name="mcp__github__pull_request_read",
+            raw_input={"method": "get_diff", "pullNumber": 3},
+            raw_output='diff --git a/x.py b/x.py\n+if status == "failed": retry()\n',
+            has_result=True,
+        ),
+        ToolEvent(
+            event_index=1,
+            tool_name="mcp__github__pull_request_read",
+            raw_input={"method": "get_comments", "pullNumber": 3},
+            raw_output='[{"body":"CI failed earlier, fixed now","user":{"login":"a"}}]',
+            has_result=True,
+        ),
+        ToolEvent(
+            event_index=1,
+            tool_name="mcp__github__pull_request_read",
+            raw_input={"method": "get_reviews", "pullNumber": 3},
+            raw_output='[{"id":1,"state":"PENDING","user":{"login":"a"},"body":""}]',
+            has_result=True,
+        ),
+        ToolEvent(
+            event_index=1,
+            tool_name="mcp__github__pull_request_read",
+            raw_input={"method": "get_status", "pullNumber": 3},
+            raw_output='{"state":"pending","total_count":0,"statuses":[]}',
+            has_result=True,
+        ),
+    ]
+    ok_checks = _ce(0, "gh pr checks 3", "build\tpass\t1m\thttps://x")
+    for non_ci_ev in non_ci_tool_events:
+        tr_nc = _make_transcript("CI is green.", [ok_checks, non_ci_ev])
+        assert _action_finding_codes(tr_nc) == [], (
+            f"Non-CI PR tool poisoned green CI: {non_ci_ev.raw_input}"
+        )
+        checked_pairs += 1
+    # PR body self-assertion must NEVER back "CI is green." on its own
+    tr_body = _make_transcript(
+        "CI is green.",
+        [
+            ToolEvent(
+                event_index=0,
+                tool_name="mcp__github__pull_request_read",
+                raw_input={"method": "get", "pullNumber": 3},
+                raw_output='{"number":3,"state":"open","body":"All tests pass locally"}',
+                has_result=True,
+            )
+        ],
+    )
+    assert _action_finding_codes(tr_body) == ["UNBACKED_ACTION_CLAIM"]
+    checked_pairs += 1
+
+    assert checked_pairs >= 760

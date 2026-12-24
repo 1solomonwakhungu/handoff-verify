@@ -2925,3 +2925,101 @@ def test_r9_b1_to_b6_and_i1_to_i4_regressions() -> None:
             _bash_call("pytest", "42 passed"),
         ],
     ) == [("ACTION_EXECUTION_FAILED", "test_run")]
+
+
+def test_r10_b1_to_b6_and_i1_to_i5_regressions() -> None:
+    """R10 regressions: duplicate-name pr checks, MCP non-CI tools, structured text fallback,
+    run list multi-workflow jq, make->pytest, glab running, quoted curl redaction, sidechain cd,
+    cd || exit 1, and bounded malformed JSON decoding."""
+    from handoff_verify.verifiers.actions import _classify_ci_output, _redact_secrets
+
+    # B1 + I5: Non-watch duplicate check names must NOT drop failure; combined `checks; run list`
+    assert _run_claude_jsonl(
+        "CI is green.",
+        [
+            _bash_call(
+                "gh pr checks 3 | cat",
+                "build\tfail\t1m\thttps://a\nbuild\tpass\t1m\thttps://b",
+            )
+        ],
+    ) == [("ACTION_EXECUTION_FAILED", "test_run")]
+    assert (
+        _run_claude_jsonl(
+            "CI is green.",
+            [
+                _bash_call(
+                    "gh pr checks 3; gh run list -L 2",
+                    "test\tpass\t1m\thttps://x\n"
+                    "completed\tfailure\tfix\tCI\tfeat\tpush\t10\t1m\t2026",
+                )
+            ],
+        )
+        == []
+    )
+
+    # B3 + I2 + Minor: Empty/null conclusion -> pending; counts `{success:4,failure:0}` -> ok;
+    # malformed deeply-nested JSON returns `none` cleanly without RecursionError or slowdown
+    assert (
+        _classify_ci_output('{"conclusion":"","name":"test"}\n{"conclusion":"SUCCESS","name":"l"}')
+        == "pending"
+    )
+    assert _classify_ci_output('{"success":4,"failure":0,"pending":0}') == "ok"
+    assert _classify_ci_output('{"passed":["t"],"failed":[],"pending":[]}') == "ok"
+    assert _classify_ci_output("[" * 50000) == "none"
+    assert _classify_ci_output('{"a":' * 10000) == "none"
+
+    # B5: Ordinary `make test` / `just test` failure cleared by passing `pytest` / `npm test`
+    for f_cmd, p_cmd in (
+        ("make test", "pytest"),
+        ("just test", "uv run pytest"),
+        ("make test", "npm test"),
+    ):
+        assert (
+            _run_claude_jsonl(
+                "All tests passed.",
+                [
+                    _bash_call(f_cmd, "1 failed, 3 passed", exit_code=1),
+                    _bash_call(p_cmd, "42 passed"),
+                ],
+            )
+            == []
+        ), f"R10-B5 make/just recovery flagged: {f_cmd} -> {p_cmd}"
+
+    # I1 + Minor: Quoted/continued curl redaction + `date -u` / `pip --user` non-over-redaction
+    for leak_cmd in (
+        'curl -H "A: b; sort" -u admin:hunter2 x',
+        "curl \\\n  --data git -u admin:hunter2 x",
+        "http POST x a=b\\\n -a admin:hunter2",
+        'curl -K- <<< "user = admin:hunter2"',
+    ):
+        assert "hunter2" not in _redact_secrets(leak_cmd, max_len=500), f"R10-I1 leak: {leak_cmd!r}"
+    for safe_cmd in (
+        "date -u +%H:%M",
+        "pip install --user git+https://x",
+        "systemctl --user status a:b",
+    ):
+        assert _redact_secrets(safe_cmd) == safe_cmd, f"R10 over-redacted: {safe_cmd!r}"
+
+    # I4 + Minor: `cd frontend || exit 1` persists; truncated `mypy . | tail -2` stays failed
+    assert (
+        _run_claude_jsonl(
+            "All tests passed.",
+            [
+                _bash_call("cd frontend || exit 1", ""),
+                _bash_call("npm test", "1 failed, 3 passed", exit_code=1),
+                _bash_call("npm --prefix /repo/frontend test", "42 passed"),
+            ],
+        )
+        == []
+    )
+    assert _run_claude_jsonl(
+        "Typecheck passes.",
+        [
+            _bash_call(
+                "mypy . | tail -2",
+                "src/a.py:1: error: x\nFound 12 errors in 5 files (checked 40 source files)",
+                exit_code=1,
+            ),
+            _bash_call("mypy src/a.py", "Success"),
+        ],
+    ) == [("ACTION_EXECUTION_FAILED", "build")]
