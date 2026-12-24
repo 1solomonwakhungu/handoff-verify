@@ -8647,38 +8647,69 @@ class _ActionEvidenceIndex:
             and bool(_INVOCATION_ERROR_OUTPUT_RE.search(combined_out))
         )
 
-        # B1/N5/R3-4/R4-B4/R5-B1/R6-B3/R7-B2: Linear O(N) strict-ancestor regex (never `HEAD^0`!)
+        # B1/N5/R3-4/R4-B4/R5-B1/R6-B3/R7-B2/R9-NB2: Linear O(N) strict-ancestor regex (no `HEAD^0`)
         archive_relative_prior_re = re.compile(r"^(?:HEAD|@)(?:~[1-9]\d*|\^(?:[1-9]\d*)?)+$")
-        _GIT_HEAD_MUTATING_SUBS = frozenset(
+        _HEAD_SAFE_NON_GIT_PROGS = frozenset(
             {
-                "commit",
-                "reset",
-                "checkout",
-                "switch",
-                "rebase",
-                "pull",
-                "merge",
-                "cherry-pick",
-                "am",
-                "revert",
-                "bisect",
-                "update-ref",
-                "symbolic-ref",
+                "cd",
+                "pwd",
+                "echo",
+                "printf",
+                "ls",
+                "cat",
+                "head",
+                "tail",
+                "grep",
+                "egrep",
+                "fgrep",
+                "rg",
+                "wc",
+                "diff",
+                "sed",
+                "stat",
+                "test",
+                "[",
+                "[[",
+                "true",
+                "false",
+                "export",
+                "unset",
+                "wait",
+                "for",
+                "mktemp",
+                "mkdir",
+                "cp",
+                "rm",
+                "tar",
+                "tee",
+                "dirname",
+                "basename",
+                "realpath",
+                "readlink",
+                "which",
+                "type",
+                "ruff",
+                "pytest",
+                "py.test",
+                "python",
+                "python3",
+                "py",
+                "handoff-verify",
+                "uv",
+                "mypy",
+                "flake8",
+                "eslint",
             }
         )
 
         def _is_head_moving_seg(gseg: ParsedShellSegment) -> bool:
-            if (
-                gseg.prog == "git"
-                and (gseg.core_sig[1] if gseg.core_sig else "") in _GIT_HEAD_MUTATING_SUBS
-            ):
-                return True
-            return (
-                gseg.prog == "gh"
-                and len(gseg.args) >= 2
-                and gseg.args[0].lower() == "pr"
-                and gseg.args[1].lower() in ("checkout", "merge")
-            )
+            """Fail closed on any command not known to leave HEAD untouched (R8-B1/R9-NB2)."""
+            if not gseg.prog or gseg.prog.startswith("-"):
+                return False
+            if gseg.prog == "git":
+                sub_g = gseg.core_sig[1] if gseg.core_sig else ""
+                return sub_g not in _DELTA_GIT_READONLY_SUBS and sub_g != "archive"
+            return gseg.prog not in _HEAD_SAFE_NON_GIT_PROGS
 
         def _git_has_other_repo_flag(gseg: ParsedShellSegment) -> bool:
             return any(
@@ -8852,16 +8883,30 @@ class _ActionEvidenceIndex:
                 return True
             if nv == ex_dir or nv.startswith(ex_dir + "/"):
                 return True
-            if nv.startswith("/") or nv.startswith("..") or "/../" in nv or nv.endswith("/.."):
+            if nv.startswith(("/", "~", "..")) or "/../" in nv or nv.endswith("/.."):
                 return False
             return not ("$" in nv or "`" in nv)
 
-        def _pythonpath_ok(text: str, ex_dir: str) -> bool:
-            for m_pp in re.finditer(r"(?:^|[\s;&|])PYTHONPATH=([^\s;&|]+)", text):
-                raw_pp = m_pp.group(1).strip("'\"")
-                for part in raw_pp.split(":"):
-                    if part and not _path_inside_extract(part, ex_dir):
-                        return False
+        def _env_paths_ok(text: str, ex_dir: str) -> bool:
+            """Verify env assignments (`PYTHONPATH=`, `PYTEST_ADDOPTS=`, etc.) stay in `ex_dir`."""
+            for m_ev in re.finditer(r"(?:^|[\s;&|])([A-Za-z_][A-Za-z0-9_]*)=([^\s;&|]+)", text):
+                k_ev = m_ev.group(1)
+                if k_ev in ("PATH", "VIRTUAL_ENV", "HOME", "TMPDIR", "W", "P"):
+                    continue
+                raw_val = m_ev.group(2).strip("'\"")
+                if k_ev == "PYTHONPATH":
+                    for part in raw_val.split(":"):
+                        if part and not _path_inside_extract(part, ex_dir):
+                            return False
+                elif any(tok in raw_val for tok in ("/", "~", "..")):
+                    for sub_tok in re.split(r"[:=,]", raw_val):
+                        st = sub_tok.strip("'\"")
+                        if (
+                            st
+                            and (st.startswith(("/", "~", "..")) or "/../" in st)
+                            and not _path_inside_extract(st, ex_dir)
+                        ):
+                            return False
             return True
 
         def _archive_extract_intact(
@@ -8886,24 +8931,37 @@ class _ActionEvidenceIndex:
                 if ga_idx >= 0 and assign_re.search(raw_cmd[ga_idx:]):
                     return False
 
-            # Check `PYTHONPATH` anywhere in the command (e.g. `export PYTHONPATH=/repo/src`)
-            # and on the test segment itself!
-            if not _pythonpath_ok(raw_cmd, ex_dir) or not _pythonpath_ok(
+            # Check `PYTHONPATH`, `PYTEST_ADDOPTS`, etc. anywhere in the command and test segment!
+            if not _env_paths_ok(raw_cmd, ex_dir) or not _env_paths_ok(
                 test_seg.raw_segment, ex_dir
             ):
                 return False
 
-            # Check test segment positional path args and `--rootdir`/`-c` stay inside `ex_dir`!
+            # Reject ANY test arg containing an absolute, `~`, or `..` path outside `ex_dir`
+            # (covers `--rootdir`, `-c/repo/...`, `--manifest-path`, `--directory=`, `-o`, etc.)!
             t_clean = _strip_shell_redirects(test_seg.args)
-            for ti_p, ta_p in enumerate(t_clean):
-                tlow_p = ta_p.lower()
-                if tlow_p in ("--rootdir", "-c", "--confcutdir") and ti_p + 1 < len(t_clean):
-                    if not _path_inside_extract(t_clean[ti_p + 1], ex_dir):
+            for ta_p in t_clean:
+                if "=" in ta_p:
+                    rhs_p = ta_p.split("=", 1)[1].strip("'\"")
+                    for part_p in rhs_p.split(":"):
+                        if (
+                            part_p
+                            and (part_p.startswith(("/", "~", "..")) or "/../" in part_p)
+                            and not _path_inside_extract(part_p, ex_dir)
+                        ):
+                            return False
+                elif ta_p.startswith("-") and not ta_p.startswith("--") and len(ta_p) > 2:
+                    att_p = ta_p[2:].strip("'\"")
+                    if (att_p.startswith(("/", "~", "..")) or "/../" in att_p) and not (
+                        _path_inside_extract(att_p, ex_dir)
+                    ):
                         return False
-                elif tlow_p.startswith(
-                    ("--rootdir=", "--confcutdir=")
-                ) and not _path_inside_extract(ta_p.split("=", 1)[1], ex_dir):
-                    return False
+                elif not ta_p.startswith("-"):
+                    s_p = ta_p.strip("'\"")
+                    if (s_p.startswith(("/", "~", "..")) or "/../" in s_p) and not (
+                        _path_inside_extract(s_p, ex_dir)
+                    ):
+                        return False
             t_pos, _, _, _ = _extract_runner_positional_and_filter(test_seg.prog, tuple(t_clean))
             for tp in t_pos:
                 if tp in ("-m", "pytest", "py.test", "unittest"):
@@ -8929,7 +8987,7 @@ class _ActionEvidenceIndex:
                     if mid_seg.prog in _ARCHIVE_ALLOW_RO_PROGS:
                         continue
                     if mid_seg.prog == "export":
-                        if not _pythonpath_ok(mid_seg.raw_segment, ex_dir):
+                        if not _env_paths_ok(mid_seg.raw_segment, ex_dir):
                             return False
                         continue
                     if mid_seg.prog == "git" and mid_seg.core_sig[1] in _DELTA_GIT_READONLY_SUBS:
@@ -9107,27 +9165,48 @@ class _ActionEvidenceIndex:
                     if other.prog in ("echo", "printf"):
                         if _ECHO_SPOOF_SUMMARY_RE.search(other.raw_segment):
                             return False
-                        # Strictly O(N) `str.find` scan rejecting unclosed `$(`, backticks,
-                        # arbitrary commands, and `;`/`&`/`|`/`\n` separators (R8-B2/NB1)!
+                        # Strictly O(N) quote- and paren-depth-aware scan rejecting unclosed `$(`,
+                        # backticks, arbitrary commands, and `;`/`&`/`|`/`\n` (R8-B2/R9-NB3)!
                         if "`" in other.raw_segment:
                             return False
                         raw_e = other.raw_segment
                         pos_e = 0
-                        while True:
+                        n_e = len(raw_e)
+                        while pos_e < n_e:
                             s_idx_e = raw_e.find("$(", pos_e)
                             if s_idx_e == -1:
                                 break
-                            e_idx_e = raw_e.find(")", s_idx_e + 2)
-                            if e_idx_e == -1:
+                            j_e = s_idx_e + 2
+                            depth_e = 1
+                            in_sq_e = False
+                            in_dq_e = False
+                            esc_e = False
+                            while j_e < n_e and depth_e > 0:
+                                ce = raw_e[j_e]
+                                if esc_e:
+                                    esc_e = False
+                                elif ce == "\\" and not in_sq_e:
+                                    esc_e = True
+                                elif ce == "'" and not in_dq_e:
+                                    in_sq_e = not in_sq_e
+                                elif ce == '"' and not in_sq_e:
+                                    in_dq_e = not in_dq_e
+                                elif not in_sq_e and not in_dq_e:
+                                    if ce == "(":
+                                        depth_e += 1
+                                    elif ce == ")":
+                                        depth_e -= 1
+                                j_e += 1
+                            if depth_e != 0:
                                 return False
-                            body_sub = raw_e[s_idx_e + 2 : e_idx_e].strip()
+                            body_sub = raw_e[s_idx_e + 2 : j_e - 1].strip()
                             if not re.match(
                                 r"^(?:grep\s+-c|wc\s+-l|dirname|basename)\b", body_sub
                             ) or any(
                                 op in body_sub for op in (";", "&", "|", "\n", "\r", "`", "$(")
                             ):
                                 return False
-                            pos_e = e_idx_e + 1
+                            pos_e = j_e
                         continue
                     if other.core_sig == ("ruff", "format"):
                         continue
@@ -9369,9 +9448,11 @@ class _ActionEvidenceIndex:
                     and not _git_has_other_repo_flag(gseg)
                     and _seg_at_repo_root(gseg)
                 ):
-                    m_c = re.search(r"\[[^\]]+\s+([0-9a-fA-F]{7,40})\]", combined_out)
-                    if m_c:
-                        self._known_head_shas = {m_c.group(1).lower()}
+                    # R9-B1: Line-anchored O(N) pattern; require unique match so pre-commit
+                    # hook output (`[lint deadbeef] ok\n[main ccccccc] x`) never poisons HEAD!
+                    shas = re.findall(r"(?m)^\[[^\]\n]*[ \t]([0-9a-fA-F]{7,40})\]", combined_out)
+                    if len(shas) == 1:
+                        self._known_head_shas = {shas[0].lower()}
         elif status == "succeeded" and combined_out:
             for gseg in all_segs:
                 if (

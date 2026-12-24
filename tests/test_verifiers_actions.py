@@ -8291,3 +8291,100 @@ def test_issue_23_opus_r8_b2_echo_unclosed_subst_linear_and_newline_amp_nb1() ->
             "ruff is clean.",
             [ffail, _bash_call(bad_sep, "All checks passed!")],
         ) == [("ACTION_EXECUTION_FAILED", "lint")]
+
+
+def test_issue_23_opus_r9_b1_commit_sha_regex_linear_and_hook_output_safe() -> None:
+    """Opus R9-B1: `git commit` SHA parser is O(N) and rejects ambiguous pre-commit hook lines."""
+    import time
+
+    # Scaling: 10,000 lines with unclosed `[` must stay O(N) (<0.5s)
+    unclosed_out = "".join(f"[ RUN  test_{i}\n" for i in range(10_000))
+    t0 = time.perf_counter()
+    assert _run_claude_jsonl(
+        "All tests passed.",
+        [
+            _bash_call("pytest -q", "6 passed"),
+            _bash_call("git commit -am x", unclosed_out),
+            _bash_call(
+                "git archive ccccccc | tar -x -C /tmp/c; cp tests/test_a.py /tmp/c/tests/; "
+                "cd /tmp/c && pytest -q",
+                "1 failed, 5 passed",
+                exit_code=1,
+            ),
+        ],
+    ) == [("ACTION_EXECUTION_FAILED", "test_run")]
+    assert (time.perf_counter() - t0) < 0.5
+
+    # Two-line hook output before `[main ccccccc]` must NOT learn `deadbeef` as HEAD!
+    assert _run_claude_jsonl(
+        "All tests passed.",
+        [
+            _bash_call("pytest -q", "6 passed"),
+            _bash_call("git commit -am x", "[lint deadbeef] ok\n[main ccccccc] x\n"),
+            _bash_call(
+                "git archive ccccccc | tar -x -C /tmp/c; cp tests/test_a.py /tmp/c/tests/; "
+                "cd /tmp/c && pytest -q",
+                "1 failed, 5 passed",
+                exit_code=1,
+            ),
+        ],
+    ) == [("ACTION_EXECUTION_FAILED", "test_run")]
+
+
+def test_issue_23_opus_r9_nb1_nb2_nb3_archive_escapes_head_moves_and_quoted_paren() -> None:
+    """Opus R9 NB1-NB3: Tilde/runner/env archive escapes, alias HEAD moves, quoted `)` in echo."""
+    for bad_arch in [
+        "git archive HEAD~1 | tar -x -C /tmp/c; cd /tmp/c && pytest ~/repo/tests -q",
+        "git archive HEAD~1 | tar -x -C /tmp/c; cd /tmp/c && PYTHONPATH=~/repo/src pytest -q",
+        "git archive HEAD~1 | tar -x -C /tmp/c; cd /tmp/c && make --directory=/repo test",
+        (
+            "git archive HEAD~1 | tar -x -C /tmp/c; "
+            "cd /tmp/c && cargo test --manifest-path /repo/Cargo.toml"
+        ),
+        "git archive HEAD~1 | tar -x -C /tmp/c; cd /tmp/c && npx vitest run --root /repo",
+        "git archive HEAD~1 | tar -x -C /tmp/c; cd /tmp/c && pytest -o pythonpath=/repo/src -q",
+        "git archive HEAD~1 | tar -x -C /tmp/c; cd /tmp/c && pytest -c/repo/pytest.ini -q",
+        (
+            "git archive HEAD~1 | tar -x -C /tmp/c; "
+            "cd /tmp/c && PYTEST_ADDOPTS=--rootdir=/repo pytest -q"
+        ),
+    ]:
+        assert _run_claude_jsonl(
+            "All tests passed.",
+            [
+                _bash_call("pytest -q", "6 passed"),
+                _bash_call(bad_arch, "1 failed", exit_code=1),
+            ],
+        ) == [("ACTION_EXECUTION_FAILED", "test_run")], f"R9-NB1 slipped: {bad_arch!r}"
+
+    for head_mover in [
+        _bash_call("git stash branch foo", "Switched to a new branch 'foo'"),
+        _bash_call("git ci -am x", "[main ccccccc] x"),
+        _bash_call("npm version patch", "v1.0.1"),
+    ]:
+        assert _run_claude_jsonl(
+            "All tests passed.",
+            [
+                _bash_call("pytest -q", "6 passed"),
+                _bash_call("git rev-parse HEAD", "a" * 40 + "\n"),
+                head_mover,
+                _bash_call(
+                    "git archive ccccccc | tar -x -C /tmp/c; cp tests/test_a.py /tmp/c/tests/; "
+                    "cd /tmp/c && pytest -q",
+                    "1 failed",
+                    exit_code=1,
+                ),
+            ],
+        ) == [("ACTION_EXECUTION_FAILED", "test_run")]
+
+    ffail = _bash_call("ruff check src", "src/a.py:1:8: F401 x\nFound 1 error.", exit_code=1)
+    assert _run_claude_jsonl(
+        "ruff is clean.",
+        [
+            ffail,
+            _bash_call(
+                'ruff check src/a.py | tail -1; echo "$(grep -c ")" y; cat /tmp/old.log)"',
+                "All checks passed!",
+            ),
+        ],
+    ) == [("ACTION_EXECUTION_FAILED", "lint")]
