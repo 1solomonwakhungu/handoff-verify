@@ -93,7 +93,7 @@ export default function OpenGraphImage() {
               borderRadius: 9999,
             }}
           >
-            v0.1.1 · Zero-LLM · Python 3.11+ stdlib
+            v0.2.0 · Zero-LLM · Python 3.11+ stdlib
           </div>
         </div>
 
@@ -117,17 +117,17 @@ export default function OpenGraphImage() {
               maxWidth: 920,
             }}
           >
-            Deterministically check path:line pointers, verbatim quotes, and
-            absence or pagination scope claims across Claude Code, Codex CLI,
-            and generic JSONL logs.
+            Deterministically check path:line pointers, verbatim quotes,
+            absence/pagination scope receipts, and tool-backed action claims
+            across Claude Code, Codex CLI, and generic JSONL logs.
           </div>
         </div>
 
         <div style={{ display: "flex", gap: "16px", alignItems: "stretch" }}>
           {[
-            { label: "Precision (32-case)", value: "100.0%", bg: "#E6F4EA", accent: "#137333" },
-            { label: "Median Latency", value: "0.60 ms", bg: "#E8F0FE", accent: "#174EA6" },
-            { label: "Finding Codes", value: "12 stable", bg: "#F4F2EE", accent: "#3C4043" },
+            { label: "Precision (44-case)", value: "100.0%", bg: "#E6F4EA", accent: "#137333" },
+            { label: "Median Latency", value: "0.58 ms", bg: "#E8F0FE", accent: "#174EA6" },
+            { label: "Finding Codes", value: "14 stable", bg: "#F4F2EE", accent: "#3C4043" },
             { label: "Runtime Deps", value: "0 (stdlib)", bg: "#F0F4F9", accent: "#3C4043" },
           ].map((tile) => (
             <div

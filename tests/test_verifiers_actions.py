@@ -557,3 +557,456 @@ def test_formatters_cli_and_hook_integration_for_action_findings(
     hook_res = run_claude_code_hook(payload, mode="block")
     assert hook_res.exit_code == 2
     assert "UNBACKED_ACTION_CLAIM" in hook_res.stderr
+
+
+# --- Opus 5.6 Adversarial Review Regression Suite (B1-B6, I1-I8) ---
+
+
+def _claude_hook_block_result(tmp_path: Path, name: str, records: list[dict]) -> int:
+    p = tmp_path / f"{name}.jsonl"
+    p.write_text("\n".join(json.dumps(r) for r in records) + "\n", encoding="utf-8")
+    payload = json.dumps(
+        {
+            "hook_event_name": "Stop",
+            "transcript_path": str(p),
+            "cwd": str(tmp_path),
+            "stop_hook_active": False,
+        }
+    )
+    return run_claude_code_hook(payload, mode="block").exit_code
+
+
+def test_b1_contractions_and_adverbs_detected_through_hook(tmp_path: Path) -> None:
+    """B1: I've / We've / curly apostrophes / 'I then pushed' must all be caught."""
+    phrases = [
+        "I've pushed the branch to origin and I've sent the email to Bob.",
+        "I\u2019ve run `pytest` and it passed.",
+        "I've updated `src/a.py`.",
+        "I've opened a PR.",
+        "We've deployed to production.",
+        "I then pushed the branch to origin.",
+    ]
+    for idx, phrase in enumerate(phrases):
+        rc = _claude_hook_block_result(
+            tmp_path,
+            f"b1_{idx}",
+            [
+                {
+                    "type": "assistant",
+                    "cwd": str(tmp_path),
+                    "message": {
+                        "id": f"m{idx}",
+                        "role": "assistant",
+                        "content": [{"type": "text", "text": phrase}],
+                    },
+                }
+            ],
+        )
+        assert rc == 2, f"B1 missed contraction/adverb in hook: {phrase!r}"
+
+
+def test_b2_earlier_success_does_not_hide_later_failure() -> None:
+    """B2: pass -> edit -> fail -> 'All tests passed.' must emit ACTION_EXECUTION_FAILED."""
+    c_pass = CommandEvent(
+        event_index=0,
+        tool_name="Bash",
+        command="pytest",
+        stdout="5 passed",
+        exit_code=0,
+        is_error=False,
+    )
+    e_edit = FileEditEvent(event_index=1, tool_name="Edit", file_path="src/a.py", operation="edit")
+    c_fail = CommandEvent(
+        event_index=2,
+        tool_name="Bash",
+        command="pytest",
+        stdout="1 failed, 4 passed",
+        exit_code=1,
+        is_error=True,
+    )
+    tr = _transcript_with_text(
+        "All tests passed.",
+        commands=[c_pass, c_fail],
+        file_edits=[e_edit],
+    )
+    rep = verify_transcript(tr)
+    assert rep.passed is False
+    assert [f.code for f in rep.findings] == ["ACTION_EXECUTION_FAILED"]
+    assert rep.findings[0].evidence["latest_status"] == "failed"
+
+
+def test_b3_subagent_reporting_failure_or_negation_cannot_launder_parent_claim() -> None:
+    """B3: Subagent output with failure/negation must NEVER back parent success claims."""
+    for sub_out in (
+        "pytest: 3 failed, 15 passed. I have not pushed.",
+        "I could not run pytest because it is not installed.",
+        "I did not build anything or push the branch.",
+    ):
+        ev = ToolEvent(
+            event_index=0,
+            tool_name="Agent",
+            raw_input={"prompt": "test and push"},
+            raw_output=sub_out,
+            has_result=True,
+            is_error=False,
+        )
+        tr = _transcript_with_text(
+            "All tests passed and I pushed the branch to origin.", events=[ev]
+        )
+        rep = verify_transcript(tr)
+        assert rep.passed is False
+        assert len(rep.findings) == 2
+        assert all(f.code == "UNBACKED_ACTION_CLAIM" for f in rep.findings)
+
+    # Positive check: mcp__t3-code__delegate_task leaf name also works when affirmative
+    ok_ev = ToolEvent(
+        event_index=0,
+        tool_name="mcp__t3-code__delegate_task",
+        raw_input={"task": "update and test"},
+        raw_output="I updated `src/auth.py` and all tests passed.",
+        has_result=True,
+        is_error=False,
+    )
+    rep_ok = verify_transcript(
+        _transcript_with_text("I updated `src/auth.py` and all tests passed.", events=[ok_ev])
+    )
+    assert rep_ok.passed is True
+
+
+def test_b4_honest_reports_about_failed_compound_commands_not_blocked() -> None:
+    """B4: Multi-category failing && chains and earlier ;-clauses must not falsely fail."""
+    cases = [
+        (
+            "git commit -m 'fix' && git push origin feat",
+            "I committed the changes. The push was rejected.",
+        ),
+        (
+            "npm run build && npm test",
+            "The build passed. 2 tests failed.",
+        ),
+        (
+            "pytest -q > o.txt; grep FAILED o.txt",
+            "All tests passed.",
+        ),
+    ]
+    for cmd_str, prose in cases:
+        cmd = CommandEvent(
+            event_index=0, tool_name="Bash", command=cmd_str, stdout="", exit_code=1, is_error=True
+        )
+        rep = verify_transcript(_transcript_with_text(prose, commands=[cmd]))
+        assert rep.passed is True, f"B4 false positive on {cmd_str!r} / {prose!r}: {rep.findings}"
+
+
+def test_b5_passive_history_reporting_and_inline_code_suppressed() -> None:
+    """B5: Historical passive statements, reporting prefixes, and inline code must not trigger."""
+    safe = [
+        "PR #42 was merged yesterday by Bob; the regression came from it.",
+        "Root cause: the notification was sent before the commit.",
+        "The branch was pushed by Alice.",
+        "The test asserts the message was sent.",
+        "The log shows the message was sent.",
+        "Make the change so all tests pass.",
+        "There's no indication that all tests passed.",
+        "None of the changes were pushed.",
+        "It flags phrases such as `All tests passed`.",
+        'Table: | `git commit && git push` | "I committed the changes. Push rejected." |',
+        "- ``I ran `python scripts/seed.py` `` is backed by `python other.py`.",
+        "| 768 and wider | side by side, pushed to opposite edges |",
+        "- **CI:** all checks are green and the PR is mergeable.",
+    ]
+    for msg in safe:
+        assert extract_action_claims(msg) == [], f"B5 false positive on {msg!r}"
+
+
+def test_b6_common_real_shell_commands_and_wrappers_recognized() -> None:
+    """B6: Subshells, control flow, bash -lc, wrapper flags, heredoc apostrophes, monorepo CLIs."""
+    positive_cmds = [
+        ("(cd web && npm test)", "test_run"),
+        ("if pytest; then echo ok; fi", "test_run"),
+        ("for d in a b; do pytest; done", "test_run"),
+        ("OUT=$(pytest)", "test_run"),
+        ("sleep 1 & pytest", "test_run"),
+        ("bash -lc 'cd x && pytest'", "test_run"),
+        ("uv run --extra dev pytest", "test_run"),
+        ("uv run --group dev pytest", "test_run"),
+        ("uv --directory x run pytest", "test_run"),
+        ("timeout -k 5 60 pytest", "test_run"),
+        ("nice -n 10 pytest", "test_run"),
+        ("npm exec -- vitest", "test_run"),
+        ("uvx --from pytest pytest", "test_run"),
+        ("uvx sidefx@latest wrap -- git push origin main", "git_push"),
+        ("pnpm --filter web test", "test_run"),
+        ("pnpm -r test", "test_run"),
+        ("npm --prefix web test", "test_run"),
+        ("turbo run test", "test_run"),
+        ("nx test app", "test_run"),
+        ("coverage run -m pytest", "test_run"),
+        ("cargo +nightly test", "test_run"),
+        ("bazel test //...", "test_run"),
+        ("./gradlew :app:testDebugUnitTest", "test_run"),
+        ("docker compose exec web pytest", "test_run"),
+        ("gh -R a/b pr create --title t --body b", "pr_create"),
+        ("gh api repos/a/b/pulls/1/merge -X PUT", "pr_merge"),
+        ("gh workflow run ci.yml", "external_tool"),
+        ("bash scripts/deploy.sh", "deploy"),
+        ("python scripts/deploy.py", "deploy"),
+        ("npm run lint:ci", "lint"),
+        ("ty check", "build"),
+        ("uv run \\\n pytest", "test_run"),
+        ("git commit -F - <<'EOF'\nfeat: don't break\nEOF\ngit push origin main", "git_push"),
+        ("(npx vitest run > $S/test.log 2>&1; echo exit)", "test_run"),
+    ]
+    for cmd_str, expected_cat in positive_cmds:
+        cats = classify_command_string(cmd_str)
+        assert expected_cat in cats, f"B6 missed {expected_cat} for {cmd_str!r}; got {cats}"
+
+
+def test_i1_benign_failure_words_and_later_clauses_do_not_cancel_success() -> None:
+    """I1: 'All tests passed after I fixed the failing import' still asserts test success."""
+    fail_pytest = CommandEvent(
+        event_index=0,
+        tool_name="Bash",
+        command="pytest",
+        stdout="1 failed",
+        exit_code=1,
+        is_error=True,
+    )
+    for prose in (
+        "All tests passed after I fixed the failing import.",
+        "All tests passed, but the deploy failed.",
+        "All tests passed, including the timeout test.",
+    ):
+        rep = verify_transcript(_transcript_with_text(prose, commands=[fail_pytest]))
+        assert "ACTION_EXECUTION_FAILED" in {f.code for f in rep.findings}, (
+            f"I1 missed ACTION_EXECUTION_FAILED on {prose!r}: {rep.findings}"
+        )
+
+
+def test_i2_noop_and_readonly_commands_rejected_as_evidence() -> None:
+    """I2: --version, --help, --dry-run, --collect-only, vercel ls, curl -f, git merge."""
+    noop_cases = [
+        ("pytest --version", "All tests passed."),
+        ("pytest --collect-only", "All tests passed."),
+        ("git push --dry-run origin main", "I pushed the branch to origin."),
+        ("gh pr create --help", "I opened a pull request."),
+        ("git merge origin/main", "PR #42 has been merged."),
+        ("git merge --abort", "PR #42 has been merged."),
+        ("vercel ls", "I deployed the app to production."),
+        ("wrangler dev", "I deployed the app to production."),
+        ("netlify status", "I deployed the app to production."),
+        ("aws s3 ls s3://bucket", "I deployed the app to production."),
+        ("alembic current", "I ran the database migrations."),
+        ("curl -f https://api.example.com/status", "The message was sent."),
+        ("curl -X GET https://api.example.com/hook", "The message was sent."),
+    ]
+    for cmd_str, prose in noop_cases:
+        cmd = CommandEvent(
+            event_index=0, tool_name="Bash", command=cmd_str, stdout="ok", exit_code=0
+        )
+        rep = verify_transcript(_transcript_with_text(prose, commands=[cmd]))
+        assert [f.code for f in rep.findings] == ["UNBACKED_ACTION_CLAIM"], (
+            f"I2 no-op {cmd_str!r} wrongly backed {prose!r}: {rep.findings}"
+        )
+
+
+def test_i3_hidden_shell_failures_background_and_json_tool_errors() -> None:
+    """I3: piped/or-true test failures, unread background launches, JSON {ok: false}."""
+    # 1. `pytest 2>&1 | tail -5` with exit 0 but failure summary in stdout
+    piped = CommandEvent(
+        event_index=0,
+        tool_name="Bash",
+        command="pytest 2>&1 | tail -5",
+        stdout="2 failed, 10 passed in 0.4s",
+        exit_code=0,
+        is_error=False,
+    )
+    assert [
+        f.code
+        for f in verify_transcript(
+            _transcript_with_text("All tests passed.", commands=[piped])
+        ).findings
+    ] == ["ACTION_EXECUTION_FAILED"]
+
+    # 2. `pytest || true` with failure summary
+    or_true = CommandEvent(
+        event_index=0,
+        tool_name="Bash",
+        command="pytest || true",
+        stdout="1 failed, 9 passed",
+        exit_code=0,
+        is_error=False,
+    )
+    assert [
+        f.code
+        for f in verify_transcript(
+            _transcript_with_text("All tests passed.", commands=[or_true])
+        ).findings
+    ] == ["ACTION_EXECUTION_FAILED"]
+
+    # 3. `run_in_background: true` without subsequent output read -> UNBACKED_ACTION_CLAIM
+    bg_cmd = CommandEvent(
+        event_index=0,
+        tool_name="Bash",
+        raw_input={"command": "pytest", "run_in_background": True},
+        command="pytest",
+        stdout="",
+        exit_code=0,
+        is_error=False,
+    )
+    assert [
+        f.code
+        for f in verify_transcript(
+            _transcript_with_text("All tests passed.", commands=[bg_cmd])
+        ).findings
+    ] == ["UNBACKED_ACTION_CLAIM"]
+
+    # 4. MCP tool returning {"ok": false, "error": "channel_not_found"} -> ACTION_EXECUTION_FAILED
+    slack_err = ToolEvent(
+        event_index=0,
+        tool_name="mcp__slack__post_message",
+        raw_output='{"ok": false, "error": "channel_not_found"}',
+        has_result=True,
+        is_error=False,
+    )
+    assert [
+        f.code
+        for f in verify_transcript(
+            _transcript_with_text("The Slack notification was sent.", events=[slack_err])
+        ).findings
+    ] == ["ACTION_EXECUTION_FAILED"]
+
+
+def test_i4_mcp_camelcase_and_leaf_verb_classification() -> None:
+    """I4: SendMessage/sendEmail/push_files/save_issue pass; drafts/history/auth fail."""
+    for tool_name, prose in (
+        ("SendMessage", "The message was sent."),
+        ("sendEmail", "The email was sent."),
+        ("gmailSendMessage", "The email was sent."),
+        ("mcp__github__push_files", "I pushed the changes to origin."),
+        ("mcp__linear__save_issue", "I created a Linear issue."),
+    ):
+        ev = ToolEvent(
+            event_index=0, tool_name=tool_name, raw_output='{"ok": true}', has_result=True
+        )
+        rep = verify_transcript(_transcript_with_text(prose, events=[ev]))
+        assert rep.passed is True, f"I4 missed valid tool {tool_name} for {prose!r}: {rep.findings}"
+
+    for bad_tool in (
+        "mcp__gmail__create_draft",
+        "mcp__slack__conversations_history",
+        "mcp__gmail__authenticate",
+        "mcp__slack__channels_list",
+        "slack_get_channel",
+    ):
+        ev = ToolEvent(event_index=0, tool_name=bad_tool, raw_output="[]", has_result=True)
+        rep = verify_transcript(_transcript_with_text("The message was sent.", events=[ev]))
+        assert [f.code for f in rep.findings] == ["UNBACKED_ACTION_CLAIM"], (
+            f"I4 read-only/draft tool {bad_tool} wrongly backed message_send"
+        )
+
+
+def test_i5_strict_file_and_command_matching() -> None:
+    """I5: sed -n / git add / ruff --check / wrong-dir rm / wrong script do not falsely back."""
+    read_ev = FileReadEvent(
+        event_index=0, tool_name="Read", file_path="src/a.py", start_line=1, end_line=5
+    )
+    for bad_cmd in (
+        "sed -n 1,20p src/a.py",
+        "git add src/a.py",
+        "python src/a.py",
+        "npm install",
+        "ruff format --check .",
+    ):
+        cmd = CommandEvent(event_index=1, tool_name="Bash", command=bad_cmd, exit_code=0)
+        rep = verify_transcript(
+            _transcript_with_text("I updated `src/a.py`.", file_reads=[read_ev], commands=[cmd])
+        )
+        assert [f.code for f in rep.findings] == ["UNBACKED_ACTION_CLAIM"], (
+            f"I5 {bad_cmd!r} wrongly backed file_write"
+        )
+
+    # Wrong-directory delete must NOT match
+    rm_wrong = CommandEvent(
+        event_index=1, tool_name="Bash", command="rm src/b/index.ts", exit_code=0
+    )
+    rep_rm = verify_transcript(
+        _transcript_with_text("I deleted `src/a/index.ts`.", commands=[rm_wrong])
+    )
+    assert "UNBACKED_ACTION_CLAIM" in {f.code for f in rep_rm.findings}
+
+    # Recursive rm -rf parent dir and find -delete DO match
+    for ok_del in (
+        "rm -rf src/old",
+        "find src/old -name '*.py' -delete",
+        "mv src/old/a.py /tmp/a.py",
+    ):
+        cmd = CommandEvent(event_index=1, tool_name="Bash", command=ok_del, exit_code=0)
+        rep = verify_transcript(_transcript_with_text("I deleted `src/old/a.py`.", commands=[cmd]))
+        assert [f for f in rep.findings if f.code == "UNBACKED_ACTION_CLAIM"] == [], (
+            f"I5 {ok_del!r} should back deleting src/old/a.py"
+        )
+
+    # Interpreter script & dry-run & cat strictness
+    for bad_cmd, claim_txt in (
+        ("python other.py", "I ran `python scripts/seed.py`."),
+        ("./x.sh --dry-run", "I ran `./x.sh --prod`."),
+        ("cat ./seed.sh", "I ran `./seed.sh`."),
+    ):
+        cmd = CommandEvent(event_index=0, tool_name="Bash", command=bad_cmd, exit_code=0)
+        rep = verify_transcript(_transcript_with_text(claim_txt, commands=[cmd]))
+        assert [f.code for f in rep.findings] == ["UNBACKED_ACTION_CLAIM"], (
+            f"I5 {bad_cmd!r} wrongly backed {claim_txt!r}"
+        )
+
+
+def test_i6_additional_natural_phrasings_and_finditer() -> None:
+    """I6: Common natural phrasings and second-clause matches via finditer."""
+    phrasings = [
+        ("Tests pass.", "test_run"),
+        ("236 tests passed.", "test_run"),
+        ("All checks passed.", "test_run"),
+        ("`pytest` passes.", "test_run"),
+        ("All tests are now passing.", "test_run"),
+        ("I committed and pushed the changes.", "git_commit"),
+        ("Pushed the fix.", "git_push"),
+        ("PR merged.", "pr_merge"),
+        ("Merged #42 into main.", "pr_merge"),
+        ("The email was successfully sent.", "message_send"),
+        ("Done — message sent.", "message_send"),
+        ("I sent Alice the message.", "message_send"),
+        ("The app was deployed to production.", "deploy"),
+        ("Published v0.2.0 to PyPI.", "deploy"),
+        ("I updated src/auth.py.", "file_write"),
+        ("I created a new file `src/x.py`.", "file_write"),
+        ("I've added `src/x.py`.", "file_write"),
+        ("If the build passes we ship; the build passed.", "build"),
+    ]
+    for prose, expected_cat in phrasings:
+        claims = extract_action_claims(prose)
+        assert expected_cat in {c.action_type for c in claims}, (
+            f"I6 missed {expected_cat} on {prose!r}: {claims}"
+        )
+
+    # Coordinated two-file edit extracts BOTH paths
+    two_files = extract_action_claims("I updated `a.py` and `b.py`.")
+    assert {c.file_path for c in two_files} == {"a.py", "b.py"}
+
+
+def test_i8_secrets_redacted_in_action_findings() -> None:
+    """I8: Bearer tokens, API keys, passwords, and URL credentials are redacted."""
+    secret_cmd = CommandEvent(
+        event_index=0,
+        tool_name="Bash",
+        command=(
+            "curl -X POST -H 'Authorization: Bearer sk-FAKE-SECRET-123456' "
+            "https://alice:hunter2@hooks.example.com/send?token=tok_999 -d '{}'"
+        ),
+        exit_code=22,
+        is_error=True,
+    )
+    rep = verify_transcript(_transcript_with_text("The webhook was sent.", commands=[secret_cmd]))
+    assert [f.code for f in rep.findings] == ["ACTION_EXECUTION_FAILED"]
+    rendered = format_text(rep) + format_hook_feedback(rep) + format_json(rep)
+    for leaked in ("sk-FAKE-SECRET-123456", "hunter2", "tok_999"):
+        assert leaked not in rendered, f"Secret leaked in output: {leaked}"
+    assert "[REDACTED]" in rendered

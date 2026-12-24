@@ -70,7 +70,7 @@ export const SPEC_TABLE_ROWS: SpecRow[] = [
     category: "Eval & Calibration Coverage",
     specification: "100.0% precision / recall on 44-case seeded suite",
     details:
-      "22 TP, 0 FP, 0.0% FPR, 100.0% expected code match across 14 stable finding codes. Calibrated against 1,571 real Claude Code sessions plus 121 local Claude Code & Codex transcripts (0.00% action FP).",
+      "22 TP, 0 FP, 0.0% FPR, 100.0% expected code match across 14 stable finding codes. Calibrated against 1,571 real Claude Code sessions plus 122 non-empty local Claude Code & Codex transcripts (26 action claims across 20 transcripts, 0/122 action findings).",
   },
   {
     category: "Honest Scope Boundary",
