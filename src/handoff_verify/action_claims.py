@@ -1776,9 +1776,11 @@ def parse_shell_clauses(command: str, *, _depth: int = 0) -> list[ParsedShellCla
         if ";" in trimmed_clause:
             sub_parts = _split_top_level_semicolons(trimmed_clause)
             if len(sub_parts) > 1:
-                for sub_cl in parse_shell_clauses(trimmed_clause, _depth=clause_depth + 1):
-                    clauses.append(sub_cl)
-                continue
+                next_depth = clause_depth + 1 if clause_depth > 0 else 0
+                if next_depth > 0 or trimmed_clause != raw_clause.strip():
+                    for sub_cl in parse_shell_clauses(trimmed_clause, _depth=next_depth):
+                        clauses.append(sub_cl)
+                    continue
 
         and_parts = _split_shell_segments(trimmed_clause, ("&&",))
         has_and = len(and_parts) > 1

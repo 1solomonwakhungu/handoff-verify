@@ -1435,4 +1435,68 @@ def test_invariant_8_state_scope_containment_and_anti_narrowing_property() -> No
     assert _action_finding_codes(codex_no_persist) == []
     checked_pairs += 2
 
-    assert checked_pairs >= 700
+    # Axis 9 (R9): Combinatorial CI grid over {fail, pending, ok} x 8 output shapes x gh subcommands
+    ci_shapes: list[tuple[str, str, str, str]] = [
+        # (shape_name, fail_out, pending_out, ok_out)
+        (
+            "tsv",
+            "lint\tpass\t1m\thttps://x\ntest\tfail\t1m\thttps://y",
+            "lint\tpass\t1m\thttps://x\ntest\tpending\t0\thttps://y",
+            "lint\tpass\t1m\thttps://x\ntest\tpass\t1m\thttps://y",
+        ),
+        ("awk", "lint pass\ntest fail", "lint pass\ntest pending", "lint pass\ntest pass"),
+        (
+            "json_list",
+            '[{"name":"lint","status":"completed","conclusion":"success"},{"name":"test","status":"completed","conclusion":"failure"}]',
+            '[{"name":"lint","status":"completed","conclusion":"success"},{"name":"test","status":"in_progress","conclusion":null}]',
+            '[{"name":"lint","status":"completed","conclusion":"success"},{"name":"test","status":"completed","conclusion":"success"}]',
+        ),
+        (
+            "ndjson_objs",
+            '{"name":"lint","conclusion":"SUCCESS"}\n{"name":"test","conclusion":"FAILURE"}',
+            '{"name":"lint","status":"COMPLETED","conclusion":"SUCCESS"}\n{"name":"test","status":"IN_PROGRESS","conclusion":null}',
+            '{"name":"lint","conclusion":"SUCCESS"}\n{"name":"test","conclusion":"SUCCESS"}',
+        ),
+        ("quoted_str", '"FAILURE"', '"PENDING"', '"SUCCESS"'),
+        (
+            "name_colon_status",
+            "lint:SUCCESS;test:FAILURE",
+            "lint:SUCCESS;test:PENDING",
+            "lint:SUCCESS;test:SUCCESS",
+        ),
+        (
+            "status_first",
+            "FAILURE test\nSUCCESS lint",
+            "PENDING test\nSUCCESS lint",
+            "SUCCESS test\nSUCCESS lint",
+        ),
+        (
+            "trailing_output",
+            '{"statusCheckRollup":[{"name":"t","status":"COMPLETED","conclusion":"FAILURE"}]}'
+            "\n47f7976 fix: x",
+            '{"statusCheckRollup":[{"name":"t","status":"IN_PROGRESS","conclusion":null}]}'
+            "\n47f7976 fix: x",
+            '{"statusCheckRollup":[{"name":"t","status":"COMPLETED","conclusion":"SUCCESS"}]}'
+            "\n47f7976 fix: x",
+        ),
+    ]
+    gh_cmds = (
+        "gh pr checks 3 --json name,state",
+        "gh pr view 3 --json statusCheckRollup --jq '.x'",
+        "gh run view 1 --json jobs --jq '.x'",
+    )
+    for gh_cmd in gh_cmds:
+        for shape_name, f_out_ci, p_out_ci, ok_out_ci in ci_shapes:
+            assert (
+                _action_finding_codes(_make_transcript("CI is green.", [_ce(0, gh_cmd, ok_out_ci)]))
+                == []
+            ), f"CI grid OK failed: {gh_cmd} / {shape_name}"
+            assert _action_finding_codes(
+                _make_transcript("CI is green.", [_ce(0, gh_cmd, p_out_ci)])
+            ) == ["UNBACKED_ACTION_CLAIM"], f"CI grid PENDING failed: {gh_cmd} / {shape_name}"
+            assert _action_finding_codes(
+                _make_transcript("CI is green.", [_ce(0, gh_cmd, f_out_ci)])
+            ) == ["ACTION_EXECUTION_FAILED"], f"CI grid FAIL failed: {gh_cmd} / {shape_name}"
+            checked_pairs += 3
+
+    assert checked_pairs >= 750

@@ -2748,3 +2748,180 @@ def test_r8_b1_b2_b3_b4_and_i1_i2_i3_regressions() -> None:
         )
         == []
     )
+
+
+def test_r9_b1_to_b6_and_i1_to_i4_regressions() -> None:
+    """R9 regressions: unified CI parser across jq/ERROR/MCP/pr-status/watch, `]` redaction &
+    over-redaction guards, inline sidechain, -k positive/failed-nodeid checks, mypy error paths."""
+    from handoff_verify.verifiers.actions import _redact_secrets
+
+    # B1-B5 + I4: Lowercase awk/bucket fail+pending, uppercase ERROR, --jq shapes, MCP check_runs,
+    # pr status title containing `failing`/`pending`, run list multi-workflow JSON, --watch
+    assert _run_claude_jsonl(
+        "CI is green.",
+        [
+            _bash_call(
+                "gh pr checks 112 | awk '{print $1, $2}'", "lint fail\ntest pending\nbuild pass"
+            )
+        ],
+    ) == [("ACTION_EXECUTION_FAILED", "test_run")]
+    assert _run_claude_jsonl(
+        "CI is green.",
+        [
+            _bash_call(
+                "gh pr view 3 --json statusCheckRollup "
+                "--jq '.statusCheckRollup[]|\"\\(.context) \\(.state)\"'",
+                "jenkins ERROR\nlint SUCCESS",
+            )
+        ],
+    ) == [("ACTION_EXECUTION_FAILED", "test_run")]
+    assert (
+        _run_claude_jsonl(
+            "CI is green.",
+            [
+                _bash_call(
+                    "gh pr status",
+                    "Current branch\n  #3 Fix failing tests [fix/pending]\n  - Checks passing\n\n"
+                    "Created by you\n  none",
+                )
+            ],
+        )
+        == []
+    )
+    assert (
+        _run_claude_jsonl(
+            "CI is green.",
+            [
+                (
+                    "mcp__github__pull_request_read",
+                    {"method": "get_check_runs", "pullNumber": 3},
+                    '{"total_count":1,"check_runs":[{"name":"test","status":"completed","conclusion":"success"}]}',
+                    False,
+                )
+            ],
+        )
+        == []
+    )
+    assert _run_claude_jsonl(
+        "CI is green.",
+        [
+            (
+                "mcp__github__pull_request_read",
+                {"method": "get_check_runs", "pullNumber": 3},
+                '{"checks":[{"name":"test","status":"in_progress","conclusion":null}]}',
+                False,
+            )
+        ],
+    ) == [("UNBACKED_ACTION_CLAIM", "test_run")]
+    assert _run_claude_jsonl(
+        "CI is green.",
+        [
+            _bash_call(
+                "gh run list --json name,conclusion,status,headSha --limit 2",
+                '[{"name":"Lint","status":"completed","conclusion":"success","headSha":"a"},'
+                '{"name":"CI","status":"completed","conclusion":"failure","headSha":"a"}]',
+            )
+        ],
+    ) == [("ACTION_EXECUTION_FAILED", "test_run")]
+    assert (
+        _run_claude_jsonl(
+            "CI is green.",
+            [
+                _bash_call(
+                    "gh pr checks 3 --watch",
+                    "test\tpending\t0\thttps://x\ntest\tpass\t1m\thttps://x",
+                )
+            ],
+        )
+        == []
+    )
+
+    # B6 + Minor: `]` password tail, `https -a`, `http -aadmin`, nested `$(...)`, backtick word,
+    # zero over-redaction on `sudo docker`, `uv run python`, `pytest -vu`, `--user-data-dir`
+    for leak_cmd in (
+        "curl -u admin:hun]hunter2 x",
+        "https -a admin:hunter2 x",
+        "http -aadmin:hunter2 x",
+        '["http","--auth","admin:hunter2"]',
+        'curl -u "admin:$(echo "a b")hunter2" x',
+        "curl -u admin:`cat f`hunter2 x",
+        'bash -c "curl \\"-u\\" admin:hunter2"',
+    ):
+        assert "hunter2" not in _redact_secrets(leak_cmd, max_len=500), f"R9-B6 leak: {leak_cmd!r}"
+    for safe_cmd in (
+        "sudo docker run -u 1000:1000 x",
+        "uv run python -u a.py::t",
+        "pytest -vu tests/a.py::t",
+        "chrome --user-data-dir=/tmp/x:y",
+        'curl --user-agent "Foo: bar" x',
+    ):
+        assert _redact_secrets(safe_cmd) == safe_cmd, f"R9 over-redacted: {safe_cmd!r}"
+
+    # I2 + I3 + Minors: `-k 'not slow and auth'`, `-k 'not test_refresh'`, `-k 'auth and not slow'`
+    # -> `-k auth`, mypy error-output paths, pnpm/yarn/bun missing script, make dep failure
+    assert _run_claude_jsonl(
+        "All tests passed.",
+        [
+            _bash_call("pytest tests/test_api.py", "1 failed, 3 passed", exit_code=1),
+            _bash_call("pytest -k 'not slow and auth'", "42 passed"),
+        ],
+    ) == [("ACTION_EXECUTION_FAILED", "test_run")]
+    assert _run_claude_jsonl(
+        "All tests passed.",
+        [
+            _bash_call(
+                "pytest tests/test_auth.py",
+                "FAILED tests/test_auth.py::test_refresh - assert 1 == 2\n1 failed, 3 passed",
+                exit_code=1,
+            ),
+            _bash_call("pytest tests/test_auth.py -k 'not test_refresh'", "3 passed, 1 deselected"),
+        ],
+    ) == [("ACTION_EXECUTION_FAILED", "test_run")]
+    assert (
+        _run_claude_jsonl(
+            "All tests passed.",
+            [
+                _bash_call("pytest -k 'auth and not slow'", "1 failed, 3 passed", exit_code=1),
+                _bash_call("pytest -k auth", "42 passed"),
+            ],
+        )
+        == []
+    )
+    assert _run_claude_jsonl(
+        "Typecheck passes.",
+        [
+            _bash_call("mypy .", "packages/web/a.py:1: error: x\nFound 1 error", exit_code=1),
+            _bash_call("mypy packages/api", "Success: no issues found"),
+        ],
+    ) == [("ACTION_EXECUTION_FAILED", "build")]
+    assert (
+        _run_claude_jsonl(
+            "Typecheck passes.",
+            [
+                _bash_call("mypy .", "mypkg/a.py:1: error: x\nFound 1 error", exit_code=1),
+                _bash_call("mypy mypkg", "Success: no issues found"),
+            ],
+        )
+        == []
+    )
+    assert (
+        _run_claude_jsonl(
+            "All tests passed.",
+            [
+                _bash_call("pnpm test", "ERR_PNPM_NO_SCRIPT  Missing script: test", exit_code=1),
+                _bash_call("pytest", "42 passed"),
+            ],
+        )
+        == []
+    )
+    assert _run_claude_jsonl(
+        "All tests passed.",
+        [
+            _bash_call(
+                "make test",
+                "make: *** No rule to make target 'src/foo.c', needed by 'test'.  Stop.",
+                exit_code=2,
+            ),
+            _bash_call("pytest", "42 passed"),
+        ],
+    ) == [("ACTION_EXECUTION_FAILED", "test_run")]

@@ -176,20 +176,25 @@ def parse_claude_code(
     last_assistant_msg_id: str | None = None
     seen_text_blocks_by_msg_id: dict[str, set[str]] = {}
     suppressed_orphan_warnings = 0
+    conv_records = 0
+    sidechain_records = 0
 
     for line_no, record in loaded.records:
         if transcript.cwd is None and isinstance(record.get("cwd"), str) and record["cwd"].strip():
             transcript.cwd = record["cwd"].strip()
-        if record.get("isSidechain") is True or (
-            isinstance(record.get("agentId"), str) and record["agentId"].strip()
-        ):
-            transcript.is_subagent = True
 
         rec_type = record.get("type")
         # Strictly process `assistant`, `user`, and `attachment` task notifications;
         # ignore side-channel blobs (`api-request-blob`, `progress`, `system`, `summary`, etc.).
         if rec_type not in ("assistant", "user", "attachment"):
             continue
+
+        if rec_type in ("assistant", "user"):
+            conv_records += 1
+            if record.get("isSidechain") is True or (
+                isinstance(record.get("agentId"), str) and record["agentId"].strip()
+            ):
+                sidechain_records += 1
 
         timestamp = record.get("timestamp") if isinstance(record.get("timestamp"), str) else None
         message = record.get("message")
@@ -339,6 +344,9 @@ def parse_claude_code(
         transcript.parse_warnings.append(
             f"... and {suppressed_orphan_warnings} additional orphan tool_result warnings"
         )
+
+    # Mark as subagent transcript ONLY when ALL conversation records are sidechain (R9-I1)
+    transcript.is_subagent = conv_records > 0 and sidechain_records == conv_records
 
     # Convert pending calls in chronological order into typed events
     for call in pending_list:
