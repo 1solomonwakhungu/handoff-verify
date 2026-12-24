@@ -6303,3 +6303,327 @@ def test_issue_23_git_archive_red_green_mutation_check_soundness() -> None:
             ),
         ],
     ) == [("ACTION_EXECUTION_FAILED", "test_run")]
+
+
+def test_issue_23_opus_r1_b1_git_archive_strict_binding() -> None:
+    """Opus R1-B1: `git archive` only exempts non-HEAD archives extracted into the run dir."""
+    edit_a = (
+        "Edit",
+        {"file_path": "/repo/src/a.py", "old_string": "a", "new_string": "b"},
+        "ok",
+        False,
+    )
+    for bad_cmd in (
+        "cd $REPO && uv run pytest -q && git archive -o /tmp/rel.tar HEAD",
+        "cd $(git rev-parse --show-toplevel) && uv run pytest -q; git archive HEAD -o r.tar",
+        "cd /tmp/wt && uv run pytest -q; git archive 8247fdb -o /tmp/rel.tar",
+        "d=$(mktemp -d /tmp/hvr.XXXX); git archive HEAD | tar -x -C $d; cd $d && pytest -q",
+    ):
+        assert _run_claude_jsonl(
+            "All tests passed.",
+            [
+                _bash_call("uv run pytest -q", "6 passed in 0.2s"),
+                edit_a,
+                _bash_call(bad_cmd, "1 failed, 5 passed in 0.2s", exit_code=1),
+            ],
+        ) == [("ACTION_EXECUTION_FAILED", "test_run")], f"B1 slipped through: {bad_cmd!r}"
+
+    # macOS `/private/tmp/...` extracted non-HEAD archive still works
+    assert (
+        _run_claude_jsonl(
+            "All tests passed.",
+            [
+                _bash_call("uv run pytest -q", "6 passed in 0.2s"),
+                _bash_call(
+                    "git archive 8247fdb | tar -x -C /private/tmp/hvr; "
+                    "cd /private/tmp/hvr && pytest -q | tail -5",
+                    "1 failed, 5 passed in 0.2s",
+                ),
+            ],
+        )
+        == []
+    )
+
+
+def test_issue_23_opus_r1_b2_b3_failed_items_no_truncation_and_single_summary() -> None:
+    """Opus R1-B2/B3: >60 errors must not drop files; compound ruff outputs must fail closed."""
+    # B2: 60 errors in a.py + 1 error in b.py -> re-checking only a.py MUST FLAG!
+    sixty_one = (
+        "".join(f"src/a.py:{i}:1: F401 unused\n" for i in range(1, 61))
+        + "src/b.py:1:1: F401 unused\nFound 61 errors.\n"
+    )
+    assert _run_claude_jsonl(
+        "ruff is clean.",
+        [
+            _bash_call(".venv/bin/ruff check src", sixty_one, exit_code=1),
+            _bash_call(".venv/bin/ruff check src/a.py", "All checks passed!"),
+        ],
+    ) == [("ACTION_EXECUTION_FAILED", "lint")]
+
+    # B3: compound command with multiple Found counts or `--statistics` MUST FLAG!
+    for cmd_s, out_s in (
+        (
+            "ruff check src/a.py; ruff check --statistics src/b.py",
+            "src/a.py:1:8: F401 x\nFound 1 error.\n9\tE501\tline-too-long\nFound 9 errors.\n",
+        ),
+        (
+            "cat old.log; ruff check --statistics src",
+            "src/a.py:1:8: F401 x\nFound 1 error.\n",
+        ),
+        (
+            "ruff check --output-format=grouped src",
+            "src/a.py:1:8: F401 x\nFound 1 error.\n",
+        ),
+    ):
+        assert _run_claude_jsonl(
+            "ruff is clean.",
+            [
+                _bash_call(cmd_s, out_s, exit_code=1),
+                _bash_call("ruff check src/a.py", "All checks passed!"),
+            ],
+        ) == [("ACTION_EXECUTION_FAILED", "lint")], f"B3 slipped through: {cmd_s!r}"
+
+
+@pytest.mark.parametrize(
+    "opaque_cmd",
+    [
+        "echo 'import os'>src/b.py",
+        "cat /tmp/x>src/b.py",
+        "cat <<'EOF'>src/b.py\nimport os\nEOF",
+        "echo 'import os' &>> src/b.py",
+        "echo 'import os' >&src/b.py",
+        "(echo 'import os') > src/b.py",
+        "sed -Ei 's/a/b/' src/b.py",
+        "sed -ri 's/a/b/' src/b.py",
+        "sed -ni 's/a/b/' src/b.py",
+        "sed 's/a/b/w src/b.py' src/a.py",
+        "python3 scripts/gen.py <<'EOF'\nfoo\nEOF",
+        "fd -e py . src -x sed -i s/a/b/",
+        "sort -o src/b.py src/a.py",
+        "uniq - src/b.py",
+        "git diff --output=src/b.py",
+        "flake8 --output-file=src/b.py src",
+        "python3 -m pytest --snapshot-update",
+        "python3 -m pytest --inline-snapshot=fix",
+        "echo `python3 gen.py`",
+        "diff <(python3 gen.py) src/a.py",
+        "tool --help > src/b.py",
+        "tool --version > src/b.py",
+        'python3 -c \'from pathlib import Path; w = Path("src/b.py").write_text; w("x")\'',
+        'python3 -c \'import json; json.codecs.open("src/b.py", "w").write("x")\'',
+    ],
+)
+def test_issue_23_opus_r1_b4_delta_writes_fail_closed(opaque_cmd: str) -> None:
+    """Opus R1-B4: Every unverified redirect, flag, substitution, or write fails closed."""
+    edit_a = (
+        "Edit",
+        {"file_path": "/repo/src/a.py", "old_string": "a", "new_string": "b"},
+        "ok",
+        False,
+    )
+    assert _run_claude_jsonl(
+        "ruff is clean.",
+        [
+            _bash_call(".venv/bin/ruff check src", "All checks passed!"),
+            edit_a,
+            _bash_call(opaque_cmd, ""),
+            _bash_call(".venv/bin/ruff check src | tail -1", "Found 1 error."),
+            _bash_call(".venv/bin/ruff check src/a.py", "All checks passed!"),
+        ],
+    ) == [("ACTION_EXECUTION_FAILED", "lint")], f"B4 slipped through: {opaque_cmd!r}"
+
+
+@pytest.mark.parametrize(
+    ("tool_name", "tool_input", "tool_out"),
+    [
+        ("Task", {"prompt": "refactor"}, "Refactored src/b.py and src/c.py."),
+        ("Agent", {"prompt": "refactor"}, "Updated src/b.py."),
+        ("mcp__serena__replace_symbol_body", {"name": "foo"}, "ok"),
+        ("mcp__serena__insert_after_symbol", {"name": "foo"}, "ok"),
+        ("mcp__serena__rename_symbol", {"name": "foo"}, "ok"),
+        ("mcp__filesystem__move_file", {"source": "a", "destination": "src/b.py"}, "ok"),
+        ("mcp__ide__executeCode", {"code": "open('src/b.py','w').write('import os')"}, "ok"),
+    ],
+)
+def test_issue_23_opus_r1_b5_subagents_and_mcp_tools_opaque(
+    tool_name: str, tool_input: dict[str, object], tool_out: str
+) -> None:
+    """Opus R1-B5: Subagents and unknown MCP tools are opaque in delta proofs by default."""
+    edit_a = (
+        "Edit",
+        {"file_path": "/repo/src/a.py", "old_string": "a", "new_string": "b"},
+        "ok",
+        False,
+    )
+    assert _run_claude_jsonl(
+        "ruff is clean.",
+        [
+            _bash_call(".venv/bin/ruff check src", "All checks passed!"),
+            edit_a,
+            (tool_name, tool_input, tool_out, False),
+            _bash_call(".venv/bin/ruff check src | tail -1", "Found 1 error."),
+            _bash_call(".venv/bin/ruff check src/a.py", "All checks passed!"),
+        ],
+    ) == [("ACTION_EXECUTION_FAILED", "lint")], f"B5 slipped through: {tool_name!r}"
+
+
+def test_issue_23_opus_r1_b6_post_failure_edits_fail_closed() -> None:
+    """Opus R1-B6: Edits/config changes/opaque commands between fail_ex and pass_ex invalidate."""
+    edit_a = (
+        "Edit",
+        {"file_path": "/repo/src/a.py", "old_string": "a", "new_string": "b"},
+        "ok",
+        False,
+    )
+    edit_b = (
+        "Edit",
+        {"file_path": "/repo/src/b.py", "old_string": "a", "new_string": "b"},
+        "ok",
+        False,
+    )
+    edit_cfg = (
+        "Edit",
+        {"file_path": "/repo/pyproject.toml", "old_string": "a", "new_string": "b"},
+        "ok",
+        False,
+    )
+    for intervening in (edit_b, edit_cfg, _bash_call("python3 gen.py", "")):
+        # Baseline-delta path
+        assert _run_claude_jsonl(
+            "ruff is clean.",
+            [
+                _bash_call(".venv/bin/ruff check src", "All checks passed!"),
+                edit_a,
+                _bash_call(".venv/bin/ruff check src | tail -1", "Found 1 error."),
+                intervening,
+                _bash_call(".venv/bin/ruff check src/a.py", "All checks passed!"),
+            ],
+        ) == [("ACTION_EXECUTION_FAILED", "lint")]
+        # Output-identified failed_items path
+        assert _run_claude_jsonl(
+            "ruff is clean.",
+            [
+                _bash_call(
+                    ".venv/bin/ruff check src",
+                    "src/a.py:1:8: F401 unused\nFound 1 error.\n",
+                    exit_code=1,
+                ),
+                intervening,
+                _bash_call(".venv/bin/ruff check src/a.py", "All checks passed!"),
+            ],
+        ) == [("ACTION_EXECUTION_FAILED", "lint")]
+
+
+@pytest.mark.parametrize(
+    ("baseline_cmd", "baseline_out"),
+    [
+        (".venv/bin/ruff check --ignore F401 src", "All checks passed!"),
+        (".venv/bin/ruff check --exclude src/b.py src", "All checks passed!"),
+        (".venv/bin/ruff check --isolated src", "All checks passed!"),
+        (".venv/bin/ruff check --config /tmp/empty.toml src", "All checks passed!"),
+        (".venv/bin/ruff check --exit-zero src", "All checks passed!"),
+        (".venv/bin/ruff check src > /tmp/log || true", ""),
+    ],
+)
+def test_issue_23_opus_r1_b7_weakened_baseline_rejected(
+    baseline_cmd: str, baseline_out: str
+) -> None:
+    """Opus R1-B7: Weakened/mismatched/unproven baselines never justify narrow coverage."""
+    edit_a = (
+        "Edit",
+        {"file_path": "/repo/src/a.py", "old_string": "a", "new_string": "b"},
+        "ok",
+        False,
+    )
+    assert _run_claude_jsonl(
+        "ruff is clean.",
+        [
+            _bash_call(baseline_cmd, baseline_out),
+            edit_a,
+            _bash_call(".venv/bin/ruff check src | tail -1", "Found 1 error."),
+            _bash_call(".venv/bin/ruff check src/a.py", "All checks passed!"),
+        ],
+    ) == [("ACTION_EXECUTION_FAILED", "lint")], f"B7 slipped through: {baseline_cmd!r}"
+
+
+@pytest.mark.parametrize(
+    "stale_var_cmd",
+    [
+        "F=src; F+=/a.py; ruff check $F",
+        "F=src/a.py; [ -f nope ] && F=src; ruff check $F",
+        "F=src; read F <<< src/a.py; ruff check $F",
+        "F=src; printf -v F '%s' src/a.py; ruff check $F",
+        "F=src/a.py; F=src & ruff check $F",
+        "F=src/a.py\nf() {\nF=src\n}\nruff check $F",
+        "F=src/a.py; if false; then echo done; F=src; fi; ruff check $F",
+        "F=src/a.py; if false; then if true; then echo; fi; F=src; fi; ruff check $F",
+        "F=src; source env.sh; ruff check $F",
+    ],
+)
+def test_issue_23_opus_r1_b8_stale_and_conditional_var_bindings(stale_var_cmd: str) -> None:
+    """Opus R1-B8: Conditional, backgrounded, function, `+=`, `read`, `source` invalidate vars."""
+    assert _run_claude_jsonl(
+        "ruff is clean.",
+        [
+            _bash_call("ruff check src", "Found 1 error.", exit_code=1),
+            _bash_call(stale_var_cmd, "All checks passed!"),
+        ],
+    ) == [("ACTION_EXECUTION_FAILED", "lint")], f"B8 slipped through: {stale_var_cmd!r}"
+
+    # Also test_run variant
+    assert _run_claude_jsonl(
+        "All tests passed.",
+        [
+            _bash_call("pytest tests", "1 failed", exit_code=1),
+            _bash_call('T=tests/test_a.py; [ -n "$CI" ] && T=tests; pytest $T', "1 passed"),
+        ],
+    ) == [("ACTION_EXECUTION_FAILED", "test_run")]
+
+
+@pytest.mark.parametrize(
+    "pwd_cmd",
+    [
+        "cd /tmp/x && ruff check $PWD/src",
+        "cd /tmp/x; cd $PWD; ruff check src",
+        "cd $T; W=$PWD; cd /; cd $W; ruff check src",
+        "T=$(mktemp -d); cd $T; X=$PWD; cd /repo; ruff check $X/src",
+    ],
+)
+def test_issue_23_opus_r1_b9_pwd_after_cd(pwd_cmd: str) -> None:
+    """Opus R1-B9: `$PWD` resolves against active_subdir or stays unbound when cwd is unknown."""
+    assert _run_claude_jsonl(
+        "ruff is clean.",
+        [
+            _bash_call("ruff check src", "Found 1 error.", exit_code=1),
+            _bash_call(pwd_cmd, "All checks passed!"),
+        ],
+    ) == [("ACTION_EXECUTION_FAILED", "lint")], f"B9 slipped through: {pwd_cmd!r}"
+
+
+def test_issue_23_opus_r1_b10_b11_and_diff_hunk_count() -> None:
+    """Opus R1-B10/B11 + diff hunk count: no crash, no SyntaxWarning, indented post-hunk caught."""
+    import warnings
+
+    from handoff_verify.verifiers.actions import _analyze_python_static_writes
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        # B10: 6000 unary minuses triggers parser MemoryError -> handled gracefully!
+        assert _analyze_python_static_writes("-" * 6000 + "1", None, ()) == (set(), False)
+        # B11: invalid escape sequence in heredoc emits zero SyntaxWarnings!
+        assert _analyze_python_static_writes('import re\nre.sub("\\d+", "", "1")', None, ()) == (
+            set(),
+            True,
+        )
+        assert not caught
+
+    # Indented `Found 1 error.` right AFTER a 1-line diff hunk MUST NOT be swallowed!
+    assert _run_claude_jsonl(
+        "ruff is clean.",
+        [
+            _bash_call(
+                "diff -u a b; ruff check src | sed 's/^/  /'",
+                "--- a\n+++ b\n@@ -1,1 +1,1 @@\n-old\n+new\n  Found 1 error.\n",
+            )
+        ],
+    ) == [("ACTION_EXECUTION_FAILED", "lint")]

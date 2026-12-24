@@ -19,11 +19,13 @@ import fnmatch
 import json
 import posixpath
 import re
+import warnings
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 from handoff_verify.action_claims import (
+    _START_PWD_SENTINEL,
     ParsedShellClause,
     ParsedShellSegment,
     classify_command_string,
@@ -1129,6 +1131,9 @@ class _ActionExecution:
     is_collection_error: bool = False  # pytest ImportError during collection (R7-B3)
     failed_items: frozenset[str] = frozenset()  # Failed nodeids or typecheck/lint error paths
     clause_index: int = -1  # Clause index within CommandEvent (-1 for non-command tools)
+    lint_rule_flags: frozenset[str] = frozenset()  # Normalized rule/exclude/exit-zero lint flags
+    lint_config_flag: str | None = None  # Explicit `--config` / `-c` path if passed to linter
+    lint_proven_clean: bool = False  # True if unmasked exit 0 or explicit resolved summary in out
 
 
 @dataclass(frozen=True)
@@ -1209,23 +1214,37 @@ def _tool_status(ev: ToolEvent) -> str:
     return "succeeded"
 
 
-_UNIFIED_DIFF_HUNK_RE = re.compile(r"^@@ -\d+(?:,\d+)? \+\d+(?:,\d+)? @@")
+_UNIFIED_DIFF_HUNK_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
 
 
 def _strip_unified_diff_hunks(output: str) -> str:
-    """Drop body lines inside unified `diff -u` hunks so diffed strings don't mimic lint errors."""
+    """Drop exact hunk bodies using unified diff `@@ -a,b +c,d @@` line counts (O(N))."""
     if "@@ " not in output:
         return output
     kept: list[str] = []
-    in_hunk = False
+    old_rem = 0
+    new_rem = 0
     for line in output.splitlines():
-        if _UNIFIED_DIFF_HUNK_RE.match(line):
-            in_hunk = True
+        m_h = _UNIFIED_DIFF_HUNK_RE.match(line)
+        if m_h:
+            old_rem = int(m_h.group(2)) if m_h.group(2) is not None else 1
+            new_rem = int(m_h.group(4)) if m_h.group(4) is not None else 1
             continue
-        if in_hunk:
-            if line.startswith(("+", "-", " ", "\\")):
+        if old_rem > 0 or new_rem > 0:
+            if line.startswith("\\"):
                 continue
-            in_hunk = False
+            if line.startswith("-") and old_rem > 0:
+                old_rem -= 1
+                continue
+            if line.startswith("+") and new_rem > 0:
+                new_rem -= 1
+                continue
+            if (line.startswith(" ") or line == "") and old_rem > 0 and new_rem > 0:
+                old_rem -= 1
+                new_rem -= 1
+                continue
+            old_rem = 0
+            new_rem = 0
         kept.append(line)
     return "\n".join(kept)
 
@@ -1866,10 +1885,10 @@ def _segment_target_key_and_scope(
     )
 
     eff_active_subdir = seg.active_subdir
-    if eff_active_subdir == "$PWD":
+    if eff_active_subdir == _START_PWD_SENTINEL:
         eff_active_subdir = None
-    elif eff_active_subdir and eff_active_subdir.startswith("$PWD/"):
-        eff_active_subdir = eff_active_subdir[5:] or None
+    elif eff_active_subdir and eff_active_subdir.startswith(_START_PWD_SENTINEL + "/"):
+        eff_active_subdir = eff_active_subdir[len(_START_PWD_SENTINEL) + 1 :] or None
     if eff_active_subdir and default_cwd and not eff_active_subdir.startswith("/"):
         if eff_active_subdir.startswith("..") or (
             eff_active_subdir.rstrip("/") != default_cwd.rstrip("/")
@@ -2371,13 +2390,14 @@ def _pass_exclusions_allow_fail(pass_ex: _ActionExecution, fail_ex: _ActionExecu
 
 
 _RUFF_CONCISE_ERR_RE = re.compile(
-    r"^\s*([^\s:][^:\n]{0,300}\.pyi?):\d+:\d+:\s+[A-Z]{1,4}\d+\b", re.MULTILINE
+    r"^[ \t]*([^\s:][^:\n]{0,300}\.pyi?):\d+:\d+:\s+[A-Z]{1,4}\d+\b", re.MULTILINE
 )
-_RUFF_FULL_ERR_RE = re.compile(r"^\s*-->\s+([^\s:][^:\n]{0,300}\.pyi?):\d+:\d+\b", re.MULTILINE)
+_RUFF_FULL_ERR_RE = re.compile(r"^[ \t]*-->\s+([^\s:][^:\n]{0,300}\.pyi?):\d+:\d+\b", re.MULTILINE)
 _RUFF_REMAINING_COUNT_RE = re.compile(
     r"\bFound\s+\d+\s+errors?\s*\(\d+\s+fixed,\s*(\d+)\s+remaining\)"
 )
 _RUFF_FOUND_COUNT_RE = re.compile(r"\bFound\s+(\d+)\s+errors?\b")
+_MAX_RUFF_DIAG_MATCHES = 5000
 
 _LINTER_CONFIG_BASENAMES: frozenset[str] = frozenset(
     {
@@ -2408,6 +2428,9 @@ _LINTER_CONFIG_PREFIXES: tuple[str, ...] = (
     ".prettierrc",
     "prettier.config.",
     "tsconfig",
+)
+_STANDARD_RUFF_CONFIG_BASENAMES: frozenset[str] = frozenset(
+    {"pyproject.toml", "ruff.toml", ".ruff.toml"}
 )
 
 _PY_SAFE_IMPORTS: frozenset[str] = frozenset(
@@ -2471,12 +2494,13 @@ _PY_OPAQUE_CALL_NAMES: frozenset[str] = frozenset(
         "touch",
     }
 )
-_DELTA_READONLY_PROGS: frozenset[str] = frozenset(
+_PY_READONLY_MODES: frozenset[str] = frozenset({"r", "rb", "rt", "br", "tr"})
+# Strictly side-effect-free commands (no output-file flags in POSIX/GNU/BSD).
+_DELTA_PURE_READONLY_PROGS: frozenset[str] = frozenset(
     {
         "cd",
         "pwd",
         "echo",
-        "printf",
         "true",
         "false",
         "test",
@@ -2487,10 +2511,8 @@ _DELTA_READONLY_PROGS: frozenset[str] = frozenset(
         "local",
         "wait",
         "sleep",
-        "env",
         "which",
         "type",
-        "command",
         "ls",
         "cat",
         "head",
@@ -2500,8 +2522,6 @@ _DELTA_READONLY_PROGS: frozenset[str] = frozenset(
         "egrep",
         "fgrep",
         "rg",
-        "fd",
-        "diff",
         "cmp",
         "stat",
         "file",
@@ -2509,19 +2529,9 @@ _DELTA_READONLY_PROGS: frozenset[str] = frozenset(
         "realpath",
         "dirname",
         "basename",
-        "sort",
-        "uniq",
         "cut",
         "tr",
         "jq",
-        "pytest",
-        "py.test",
-        "handoff-verify",
-        "flake8",
-        "pylint",
-        "mypy",
-        "pyright",
-        "basedpyright",
     }
 )
 _DELTA_GIT_READONLY_SUBS: frozenset[str] = frozenset(
@@ -2540,6 +2550,81 @@ _DELTA_GIT_READONLY_SUBS: frozenset[str] = frozenset(
         "check-ignore",
     }
 )
+_DELTA_SAFE_NON_CMD_TOOLS: frozenset[str] = _NON_ACTION_TOOLS | frozenset(
+    {"bashoutput", "taskoutput", "toolsearch", "enterplanmode", "exitplanmode"}
+)
+_LINT_RULE_VALUE_FLAGS: frozenset[str] = frozenset(
+    {"--ignore", "--extend-ignore", "--exclude", "--extend-exclude", "--select", "--extend-select"}
+)
+_LINT_RULE_BOOL_FLAGS: frozenset[str] = frozenset(
+    {"--isolated", "--exit-zero", "-e", "--no-respect-gitignore"}
+)
+
+
+def _extract_lint_option_signature(
+    seg: ParsedShellSegment,
+) -> tuple[frozenset[str], str | None]:
+    """Extract `(rule_flags, config_flag)` for lint baseline/pass equivalence checks (B7)."""
+    clean = _strip_shell_redirects(seg.args)
+    rule_flags: set[str] = set()
+    config_flag: str | None = None
+    idx = 0
+    n = len(clean)
+    while idx < n:
+        a = clean[idx]
+        low = a.lower()
+        if low in ("--config", "-c") and idx + 1 < n:
+            config_flag = clean[idx + 1].strip("'\"")
+            idx += 2
+            continue
+        if low.startswith("--config="):
+            config_flag = a.split("=", 1)[1].strip("'\"")
+            idx += 1
+            continue
+        if low in _LINT_RULE_VALUE_FLAGS and idx + 1 < n:
+            rule_flags.add(f"{low}={clean[idx + 1].strip(chr(39) + chr(34))}")
+            idx += 2
+            continue
+        matched_eq = False
+        for vf in _LINT_RULE_VALUE_FLAGS:
+            if low.startswith(vf + "="):
+                rule_flags.add(f"{vf}={a.split('=', 1)[1].strip(chr(39) + chr(34))}")
+                matched_eq = True
+                break
+        if matched_eq:
+            idx += 1
+            continue
+        if low in _LINT_RULE_BOOL_FLAGS:
+            rule_flags.add(low)
+        idx += 1
+    return frozenset(rule_flags), config_flag
+
+
+def _lint_options_compatible(
+    cand_ex: _ActionExecution,
+    fail_ex: _ActionExecution,
+    *,
+    is_baseline: bool,
+) -> bool:
+    """Reject weakened/mismatched lint options (`--ignore`, `--exit-zero`, `/tmp/empty.toml`)."""
+    # Any rule-weakening/excluding flag on candidate MUST also be present on fail_ex.
+    if not (cand_ex.lint_rule_flags <= fail_ex.lint_rule_flags):
+        return False
+    if cand_ex.lint_config_flag == fail_ex.lint_config_flag:
+        return True
+    if cand_ex.lint_config_flag is None:
+        return True
+    if is_baseline:
+        return False
+    # For a subsequent pass when fail_ex had no `--config`, accept ONLY a standard
+    # repo-local config filename (`pyproject.toml`, `ruff.toml`, `.ruff.toml`), never
+    # `/tmp/empty.toml`, `/dev/null`, or arbitrary custom configs!
+    if fail_ex.lint_config_flag is None:
+        cfg = cand_ex.lint_config_flag
+        if cfg.startswith("/") or ".." in cfg.split("/"):
+            return False
+        return posixpath.basename(cfg).lower() in _STANDARD_RUFF_CONFIG_BASENAMES
+    return False
 
 
 def _is_linter_config_path(path: str) -> bool:
@@ -2551,27 +2636,37 @@ def _extract_ruff_failed_files(
     combined_out: str,
     cwd_sub: str | None,
     base_dirs: tuple[str, ...],
+    seg_args: tuple[str, ...] = (),
 ) -> frozenset[str]:
-    """Extract failing file set from non-truncated ruff output ONLY when count matches."""
-    clean_out = _strip_unified_diff_hunks(combined_out)
-    m_rem = _RUFF_REMAINING_COUNT_RE.search(clean_out)
-    if m_rem:
-        expected = int(m_rem.group(1))
-    else:
-        m_cnt = _RUFF_FOUND_COUNT_RE.search(clean_out)
-        if not m_cnt:
+    """Extract failing file set from non-truncated single-command ruff output (B2/B3)."""
+    low_args = [a.lower() for a in seg_args]
+    if "--statistics" in low_args:
+        return frozenset()
+    for ai, a in enumerate(low_args):
+        if a == "--output-format" and ai + 1 < len(low_args):
+            if low_args[ai + 1] not in ("concise", "full"):
+                return frozenset()
+        elif a.startswith("--output-format=") and a.split("=", 1)[1] not in ("concise", "full"):
             return frozenset()
-        expected = int(m_cnt.group(1))
+
+    clean_out = _strip_unified_diff_hunks(combined_out)
+    # B3: Require exactly ONE `Found N error(s)` summary in the entire output!
+    all_found = _RUFF_FOUND_COUNT_RE.findall(clean_out)
+    if len(all_found) != 1:
+        return frozenset()
+    m_rem = _RUFF_REMAINING_COUNT_RE.search(clean_out)
+    expected = int(m_rem.group(1)) if m_rem else int(all_found[0])
     if expected <= 0:
         return frozenset()
 
     concise = _RUFF_CONCISE_ERR_RE.findall(clean_out)
     full = _RUFF_FULL_ERR_RE.findall(clean_out)
     matches = concise if len(concise) >= len(full) else full
-    if len(matches) < expected:
+    # B2: Never silently drop files after a slice cap; fail closed if over cap!
+    if len(matches) < expected or len(matches) > _MAX_RUFF_DIAG_MATCHES:
         return frozenset()
     return frozenset(
-        normalize_path(_resolve_seg_path(fp, cwd_sub), base_dirs=base_dirs) for fp in matches[:60]
+        normalize_path(_resolve_seg_path(fp, cwd_sub), base_dirs=base_dirs) for fp in set(matches)
     )
 
 
@@ -2588,8 +2683,10 @@ def _analyze_python_static_writes(
     if not code or len(code) > 65_536:
         return set(), False
     try:
-        tree = ast.parse(code)
-    except (SyntaxError, RecursionError, ValueError):
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            tree = ast.parse(code)
+    except (SyntaxError, RecursionError, ValueError, MemoryError):
         return set(), False
 
     # 1. Track every name binding/shadowing across the entire AST so only unambiguous
@@ -2693,6 +2790,7 @@ def _analyze_python_static_writes(
         return None
 
     direct_open_funcs: set[int] = set()
+    direct_write_attr_funcs: set[int] = set()
     written: set[str] = set()
 
     for node in ast.walk(tree):
@@ -2730,7 +2828,7 @@ def _analyze_python_static_writes(
                             mode_val = mode_expr.value
                         else:
                             return set(), False
-                    if any(ch in mode_val for ch in ("w", "a", "x", "+")):
+                    if mode_val not in _PY_READONLY_MODES:
                         if file_expr is None:
                             return set(), False
                         p_str = _resolve_str_node(file_expr) or _resolve_path_node(file_expr)
@@ -2750,6 +2848,7 @@ def _analyze_python_static_writes(
                 ):
                     return set(), False
                 if attr in ("write_text", "write_bytes"):
+                    direct_write_attr_funcs.add(id(node.func))
                     p_str = _resolve_path_node(node.func.value)
                     if not p_str:
                         return set(), False
@@ -2757,6 +2856,11 @@ def _analyze_python_static_writes(
                         normalize_path(_resolve_seg_path(p_str, active_subdir), base_dirs=base_dirs)
                     )
                 elif attr == "open":
+                    direct_write_attr_funcs.add(id(node.func))
+                    # Reject non-Path `.open(...)` such as `json.codecs.open(...)`!
+                    p_str = _resolve_path_node(node.func.value)
+                    if not p_str:
+                        return set(), False
                     mode_expr = node.args[0] if node.args else None
                     for kw in node.keywords:
                         if kw.arg == "mode":
@@ -2767,53 +2871,174 @@ def _analyze_python_static_writes(
                             mode_val = mode_expr.value
                         else:
                             return set(), False
-                    if any(ch in mode_val for ch in ("w", "a", "x", "+")):
-                        p_str = _resolve_path_node(node.func.value)
-                        if not p_str:
-                            return set(), False
+                    if mode_val not in _PY_READONLY_MODES:
                         written.add(
                             normalize_path(
                                 _resolve_seg_path(p_str, active_subdir), base_dirs=base_dirs
                             )
                         )
 
-    # Reject aliasing `open` (e.g. `op = open; op("b.py", "w")`).
+    # Reject aliasing `open`, `.open`, `.write_text`, or `.write_bytes`.
     for node in ast.walk(tree):
         if isinstance(node, ast.Name) and node.id == "open" and id(node) not in direct_open_funcs:
+            return set(), False
+        if (
+            isinstance(node, ast.Attribute)
+            and node.attr in ("open", "write_text", "write_bytes")
+            and id(node) not in direct_write_attr_funcs
+        ):
             return set(), False
 
     return written, True
 
 
-def _extract_redirect_targets_strict(
-    tokens: tuple[str, ...],
+def _has_unquoted_shell_subst(raw_seg: str) -> bool:
+    """Return True if `raw_seg` contains unquoted backticks, `$(...)`, `<(...)`, or `>(...)`."""
+    in_sq = False
+    in_dq = False
+    escaped = False
+    i = 0
+    n = len(raw_seg)
+    while i < n:
+        ch = raw_seg[i]
+        if escaped:
+            escaped = False
+            i += 1
+            continue
+        if ch == "\\" and not in_sq:
+            escaped = True
+            i += 1
+            continue
+        if ch == "'" and not in_dq:
+            in_sq = not in_sq
+            i += 1
+            continue
+        if ch == '"' and not in_sq:
+            in_dq = not in_dq
+            i += 1
+            continue
+        if not in_sq:
+            if ch == "`":
+                return True
+            if ch == "$" and i + 1 < n and raw_seg[i + 1] == "(":
+                return True
+            if not in_dq and ch in ("<", ">") and i + 1 < n and raw_seg[i + 1] == "(":
+                return True
+        i += 1
+    return False
+
+
+def _extract_redirects_from_raw(
+    raw_seg: str,
     active_subdir: str | None,
     base_dirs: tuple[str, ...],
 ) -> tuple[set[str], bool]:
-    """Extract output-redirection paths from expanded tokens; fail closed on `$`/globs."""
+    """Quote-aware raw redirect lexer handling `>file`, `&>>`, `>&file`, `>|`, `<>` (B4)."""
     out: set[str] = set()
-    idx = 0
-    n = len(tokens)
-    while idx < n:
-        tok = tokens[idx]
-        target: str | None = None
-        if tok in (">", ">>", "1>", "1>>", "2>", "2>>", "&>"):
-            if idx + 1 >= n:
-                return set(), False
-            target = tokens[idx + 1]
-            idx += 2
-        else:
-            m_r = re.match(r"^(?:\d*>>?|&>)(.+)$", tok)
-            if m_r:
-                target = m_r.group(1)
-            idx += 1
-        if target is None:
+    in_sq = False
+    in_dq = False
+    escaped = False
+    i = 0
+    n = len(raw_seg)
+
+    while i < n:
+        ch = raw_seg[i]
+        if escaped:
+            escaped = False
+            i += 1
             continue
-        if target.startswith("&") or target == "/dev/null":
+        if ch == "\\" and not in_sq:
+            escaped = True
+            i += 1
             continue
-        if any(ch in target for ch in ("$", "*", "?", "[")):
+        if ch == "'" and not in_dq:
+            in_sq = not in_sq
+            i += 1
+            continue
+        if ch == '"' and not in_sq:
+            in_dq = not in_dq
+            i += 1
+            continue
+        if in_sq or in_dq:
+            i += 1
+            continue
+
+        # Match output/read-write redirect operators outside quotes (including no-space `>file`).
+        op_end: int | None = None
+        is_amp_gt = False
+        is_gt_amp = False
+        if ch == "<" and i + 1 < n and raw_seg[i + 1] == ">":
+            op_end = i + 2
+        elif ch == "&" and i + 1 < n and raw_seg[i + 1] == ">":
+            is_amp_gt = True
+            op_end = i + 3 if (i + 2 < n and raw_seg[i + 2] == ">") else i + 2
+        elif ch == ">":
+            if i + 1 < n and raw_seg[i + 1] in (">", "|"):
+                op_end = i + 2
+            elif i + 1 < n and raw_seg[i + 1] == "&":
+                is_gt_amp = True
+                op_end = i + 2
+            else:
+                op_end = i + 1
+
+        if op_end is None:
+            i += 1
+            continue
+
+        # Skip whitespace between operator and target word
+        j = op_end
+        while j < n and raw_seg[j] in " \t":
+            j += 1
+        if j >= n:
+            return set(), False
+
+        # Read target shell word (quote-aware)
+        wbuf: list[str] = []
+        w_sq = False
+        w_dq = False
+        w_esc = False
+        has_unquoted_var_or_glob = False
+        while j < n:
+            wc = raw_seg[j]
+            if w_esc:
+                wbuf.append(wc)
+                w_esc = False
+                j += 1
+                continue
+            if wc == "\\" and not w_sq:
+                w_esc = True
+                j += 1
+                continue
+            if wc == "'" and not w_dq:
+                w_sq = not w_sq
+                j += 1
+                continue
+            if wc == '"' and not w_sq:
+                w_dq = not w_dq
+                j += 1
+                continue
+            if not w_sq and not w_dq and wc in " \t\r\n;|&<>":
+                break
+            if not w_sq and wc in ("$", "`"):
+                has_unquoted_var_or_glob = True
+            if not w_sq and not w_dq and wc in ("*", "?", "["):
+                has_unquoted_var_or_glob = True
+            wbuf.append(wc)
+            j += 1
+
+        target = "".join(wbuf)
+        i = j
+        if not target:
+            return set(), False
+        # Exact fd dup (`2>&1`, `>&2`, `>&-`) is NOT a file write; `>&file` IS a file write!
+        if is_gt_amp and not is_amp_gt and (target.isdigit() or target == "-"):
+            continue
+        if target == "/dev/null":
+            continue
+        if has_unquoted_var_or_glob:
             return set(), False
         out.add(normalize_path(_resolve_seg_path(target, active_subdir), base_dirs=base_dirs))
+
     return out, True
 
 
@@ -2824,14 +3049,15 @@ def _segment_delta_writes(
 ) -> tuple[set[str], set[str], bool]:
     """Return `(exact_files, dir_prefixes, is_complete)` for baseline-delta lint verification.
 
-    Fails closed (`is_complete=False`) for any command whose filesystem writes cannot be
-    provably bounded.
+    Strictly fail-closed (`is_complete=False`) for any command, flag, redirect, or shell
+    substitution whose filesystem writes cannot be provably bounded (B4).
     """
-    if seg.is_noop or seg.is_dry_run:
-        return set(), set(), True
+    # Check substitutions & raw redirects BEFORE `is_noop`/`is_dry_run` (`tool --help > b.py`)!
+    if _has_unquoted_shell_subst(seg.raw_segment):
+        return set(), set(), False
 
-    redir_files, redir_ok = _extract_redirect_targets_strict(
-        seg.tokens, seg.active_subdir, base_dirs
+    redir_files, redir_ok = _extract_redirects_from_raw(
+        seg.raw_segment, seg.active_subdir, base_dirs
     )
     if not redir_ok:
         return set(), set(), False
@@ -2840,13 +3066,25 @@ def _segment_delta_writes(
     clean_args = _strip_shell_redirects(seg.args)
     low_args = [a.lower() for a in clean_args]
 
-    if prog in _DELTA_READONLY_PROGS:
+    if prog in _DELTA_PURE_READONLY_PROGS:
+        return redir_files, set(), True
+
+    if prog == "printf":
+        if any(a == "-v" or a.startswith("-v") for a in clean_args):
+            return set(), set(), False
+        return redir_files, set(), True
+
+    if prog == "diff":
+        if any(a in ("-o", "--output") or a.startswith("--output=") for a in low_args):
+            return set(), set(), False
         return redir_files, set(), True
 
     if prog == "tee":
         exact = set(redir_files)
         for a in clean_args:
             if a.startswith("-"):
+                if a not in ("-a", "-i", "-p", "--append", "--ignore-interrupts"):
+                    return set(), set(), False
                 continue
             if any(ch in a for ch in ("$", "*", "?", "[")):
                 return set(), set(), False
@@ -2857,97 +3095,112 @@ def _segment_delta_writes(
         return exact, set(), True
 
     if prog == "sed":
-        is_inplace = any(
-            a == "-i" or a.startswith("-i") or a == "--in-place" or a.startswith("--in-place=")
-            for a in clean_args
-        )
-        if not is_inplace:
-            return redir_files, set(), True
-        exact = set(redir_files)
+        # Allow strictly read-only `sed` (no `-i`/`--in-place`, no `w` write command).
         for a in clean_args:
-            if not a.startswith("-"):
-                if any(ch in a for ch in ("$", "*", "?", "[")):
+            if a.startswith("--"):
+                if a.startswith("--in-place"):
                     return set(), set(), False
-                exact.add(
-                    normalize_path(_resolve_seg_path(a, seg.active_subdir), base_dirs=base_dirs)
-                )
-        return exact, set(), True
+                if a not in ("--quiet", "--silent", "--regexp-extended", "--expression", "--posix"):
+                    return set(), set(), False
+            elif a.startswith("-") and len(a) > 1:
+                if "i" in a[1:] or any(ch not in "neErsu" for ch in a[1:]):
+                    return set(), set(), False
+            elif re.search(r"(?:^|[;/\s])w(?:\s|$)", a):
+                return set(), set(), False
+        return redir_files, set(), True
 
-    if prog == "find":
+    if prog == "git":
+        sub = seg.core_sig[1] if seg.core_sig else ""
+        if sub not in _DELTA_GIT_READONLY_SUBS:
+            return set(), set(), False
         if any(
-            a
-            in (
-                "-delete",
-                "-exec",
-                "-execdir",
-                "-ok",
-                "-okdir",
-                "-fls",
-                "-fprint",
-                "-fprint0",
-                "-fprintf",
-            )
+            a in ("-o", "--output", "-c", "--work-tree", "--git-dir")
+            or a.startswith(("--output=", "--work-tree=", "--git-dir="))
             for a in low_args
         ):
             return set(), set(), False
         return redir_files, set(), True
 
-    if prog == "git":
-        sub = seg.core_sig[1] if seg.core_sig else ""
-        if sub in _DELTA_GIT_READONLY_SUBS:
-            return redir_files, set(), True
-        return set(), set(), False
-
     if prog == "ruff":
+        if any(a in ("-o", "--output-file") or a.startswith("--output-file=") for a in low_args):
+            return set(), set(), False
         if "check" in low_args and not any(
             a in ("--fix", "--fix-only", "--unsafe-fixes") for a in low_args
         ):
             return redir_files, set(), True
-        if "format" in low_args and ("--check" in low_args or "--diff" in low_args):
-            return redir_files, set(), True
+        if "format" in low_args:
+            if "--check" in low_args or "--diff" in low_args:
+                return redir_files, set(), True
+            # Explicit single-file `ruff format [--config ...] <file>` (e.g. Bash#13 cl#0)
+            pos, _, _, _ = _extract_runner_positional_and_filter("ruff", tuple(clean_args))
+            fmt_targets = [p for p in pos[1:] if p]
+            if not fmt_targets:
+                return set(), set(), False
+            exact = set(redir_files)
+            for ft in fmt_targets:
+                if any(ch in ft for ch in ("$", "*", "?", "[")) or ft in (".", "./"):
+                    return set(), set(), False
+                if not ft.lower().endswith(_TARGET_FILE_EXTS):
+                    return set(), set(), False
+                exact.add(
+                    normalize_path(_resolve_seg_path(ft, seg.active_subdir), base_dirs=base_dirs)
+                )
+            return exact, set(), True
         return set(), set(), False
 
-    if prog == "eslint":
-        if "--fix" not in low_args and "--fix-dry-run" not in low_args:
-            return redir_files, set(), True
-        return set(), set(), False
-
-    if prog in ("tsc", "vue-tsc"):
-        if "--noemit" in low_args:
-            return redir_files, set(), True
-        return set(), set(), False
-
-    if prog in ("cp", "ln", "mv", "touch", "rm", "unlink"):
+    if prog == "cp":
+        allowed_cp_flags = frozenset(
+            {
+                "-r",
+                "-R",
+                "-a",
+                "-f",
+                "-n",
+                "-p",
+                "-v",
+                "-u",
+                "-L",
+                "-P",
+                "-H",
+                "--recursive",
+                "--archive",
+                "--force",
+                "--no-clobber",
+                "--preserve",
+                "--verbose",
+            }
+        )
         target_dir: str | None = None
-        pos: list[str] = []
+        pos = []
         a_i = 0
         while a_i < len(clean_args):
             a = clean_args[a_i]
-            if (
-                prog in ("cp", "mv")
-                and a in ("-t", "--target-directory")
-                and a_i + 1 < len(clean_args)
-            ):
+            if a in ("-t", "--target-directory") and a_i + 1 < len(clean_args):
                 target_dir = clean_args[a_i + 1]
                 a_i += 2
                 continue
-            if prog in ("cp", "mv") and a.startswith("--target-directory="):
+            if a.startswith("--target-directory="):
                 target_dir = a.split("=", 1)[1]
                 a_i += 1
                 continue
-            if not a.startswith("-"):
+            if a.startswith("-"):
+                if a not in allowed_cp_flags and not (
+                    not a.startswith("--") and all(ch in "rRafnpvuLPH" for ch in a[1:])
+                ):
+                    return set(), set(), False
+            else:
                 pos.append(a)
             a_i += 1
         if not pos:
             return set(), set(), False
-        is_recursive = prog == "cp" and any(
-            a in ("-r", "-R", "-a", "--recursive")
+        is_recursive = any(
+            a in ("-r", "-R", "-a", "--recursive", "--archive")
             or (a.startswith("-") and not a.startswith("--") and ("r" in a or "R" in a or "a" in a))
             for a in clean_args
         )
         exact = set(redir_files)
         dirs: set[str] = set()
-        if prog in ("cp", "ln") and len(pos) >= 2 and not target_dir:
+        if len(pos) >= 2 and not target_dir:
             dst = pos[-1]
             srcs = pos[:-1]
             if any(ch in dst for ch in ("$", "*", "?", "[")):
@@ -2995,48 +3248,47 @@ def _segment_delta_writes(
                         )
                     )
             return exact, dirs, True
-        # Non-cp/ln or `-t` target_dir: fail closed on globs / unexpanded vars
-        all_paths = ([target_dir] if target_dir else []) + pos
-        if any(any(ch in p for ch in ("$", "*", "?", "[")) for p in all_paths):
-            return set(), set(), False
-        if target_dir:
-            for s in pos:
-                joined = posixpath.join(target_dir, posixpath.basename(s.rstrip("/")))
-                norm_j = normalize_path(
-                    _resolve_seg_path(joined, seg.active_subdir), base_dirs=base_dirs
-                )
-                if is_recursive:
-                    dirs.add(norm_j)
-                else:
-                    exact.add(norm_j)
-            if prog == "mv":
-                for s in pos:
-                    exact.add(
-                        normalize_path(_resolve_seg_path(s, seg.active_subdir), base_dirs=base_dirs)
-                    )
-            return exact, dirs, True
-        for p in pos:
-            norm_p = normalize_path(_resolve_seg_path(p, seg.active_subdir), base_dirs=base_dirs)
-            if prog == "rm" and any(
-                a in ("-r", "-R", "--recursive")
-                or (a.startswith("-") and not a.startswith("--") and ("r" in a or "R" in a))
-                for a in clean_args
-            ):
-                dirs.add(norm_p)
-            else:
-                exact.add(norm_p)
-        return exact, dirs, True
+        return set(), set(), False
 
     if prog in ("python", "python3", "py"):
         if "-m" in clean_args:
             m_i = clean_args.index("-m")
             if m_i + 1 < len(clean_args):
                 mod = clean_args[m_i + 1].lower()
-                if mod in ("pytest", "handoff_verify", "unittest"):
+                mod_rest = [a.lower() for a in clean_args[m_i + 2 :]]
+                if mod == "pytest" and not any(
+                    any(
+                        bad in a
+                        for bad in (
+                            "snapshot",
+                            "update",
+                            "fix",
+                            "write",
+                            "record",
+                            "golden",
+                            "junit",
+                            "html",
+                            "output",
+                            "cov-report",
+                            "basetemp",
+                        )
+                    )
+                    for a in mod_rest
+                ):
+                    return redir_files, set(), True
+                if (
+                    mod == "handoff_verify"
+                    and mod_rest
+                    and mod_rest[0] in ("check", "eval")
+                    and "--write" not in mod_rest
+                ):
                     return redir_files, set(), True
             return set(), set(), False
         if "-c" in clean_args:
             c_i = clean_args.index("-c")
+            # Reject if a positional script appeared before `-c`
+            if any(not a.startswith("-") for a in clean_args[:c_i]):
+                return set(), set(), False
             if c_i + 1 < len(clean_args):
                 py_writes, ok = _analyze_python_static_writes(
                     clean_args[c_i + 1], seg.active_subdir, base_dirs
@@ -3044,7 +3296,19 @@ def _segment_delta_writes(
                 if ok:
                     return redir_files | py_writes, set(), True
             return set(), set(), False
-        # Heredoc invocation (`python3 - <<'EOF'` or `python3 <<'EOF'`)
+        # Heredoc invocation ONLY when positional args are empty or `['-']` (never `gen.py <<EOF`!)
+        py_pos: list[str] = []
+        pi = 0
+        while pi < len(clean_args):
+            pa = clean_args[pi]
+            if pa in _PYTHON_SKIP_VALUE_FLAGS and pi + 1 < len(clean_args):
+                pi += 2
+                continue
+            if pa == "-" or not pa.startswith("-"):
+                py_pos.append(pa)
+            pi += 1
+        if py_pos and py_pos != ["-"]:
+            return set(), set(), False
         m_hd = re.search(r"<<-?\s*(['\"\\]?)([A-Za-z_][A-Za-z0-9_]*)\1", seg.raw_segment)
         if m_hd and heredocs:
             is_quoted_delim = bool(m_hd.group(1))
@@ -3061,28 +3325,169 @@ def _segment_delta_writes(
     return set(), set(), False
 
 
+def _cached_segment_delta_writes(
+    index: _ActionEvidenceIndex,
+    cc: _CachedCommand,
+    ci: int,
+    si: int,
+    seg: ParsedShellSegment,
+) -> tuple[set[str], set[str], bool]:
+    key = (cc.cmd.event_index, ci, si)
+    cached = index._delta_writes_cache.get(key)
+    if cached is None:
+        cached = _segment_delta_writes(seg, cc.heredocs, index.base_dirs)
+        index._delta_writes_cache[key] = cached
+    return cached
+
+
+def _check_post_failure_interval(
+    fail_ex: _ActionExecution,
+    contributing_passes: list[_ActionExecution],
+    union_targets: set[str],
+    index: _ActionEvidenceIndex,
+) -> tuple[set[str], bool]:
+    """Check events/clauses in `(fail_ex, latest_pass)` for B6 soundness.
+
+    - Strictly fail-closed on ALL opaque tools, config edits, and commands strictly between
+      `fail_ex.event_index` and `latest_pass.event_index`, AND on pre-pass clauses inside
+      `latest_pass.event_index`.
+    - Also checks post-fail clauses inside `fail_ex.event_index` for explicit in-scope file,
+      config, or overlapping directory writes (via `_extract_redirects_from_raw` / known writes).
+    Returns `(extra_in_scope_edits, ok)`.
+    """
+    if not contributing_passes:
+        return set(), False
+    latest_pass = max(contributing_passes, key=lambda e: (e.event_index, e.clause_index))
+
+    def _in_fail_scope(path: str) -> bool:
+        if fail_ex.targets:
+            return any(_target_covers(ft, path) for ft in fail_ex.targets)
+        if path.startswith("/"):
+            return False
+        if fail_ex.cwd_sub:
+            return _target_covers(fail_ex.cwd_sub, path)
+        return True
+
+    def _dir_overlaps_fail_scope(dir_path: str) -> bool:
+        if _in_fail_scope(dir_path):
+            return True
+        if fail_ex.targets:
+            return any(_target_covers(dir_path, ft) for ft in fail_ex.targets)
+        return not dir_path.startswith("/")
+
+    extra_edits: set[str] = set()
+
+    for ev_idx in index.opaque_write_events:
+        if fail_ex.event_index < ev_idx < latest_pass.event_index:
+            return set(), False
+
+    for ev_idx, raw_fp in index.tracked_file_edits:
+        if not (fail_ex.event_index < ev_idx < latest_pass.event_index):
+            continue
+        if not raw_fp:
+            return set(), False
+        norm_p = normalize_path(raw_fp, base_dirs=index.base_dirs)
+        if _is_linter_config_path(norm_p):
+            return set(), False
+        if _in_fail_scope(norm_p):
+            extra_edits.add(norm_p)
+
+    for cc in index.cached_commands:
+        ev_idx = cc.cmd.event_index
+        if ev_idx < fail_ex.event_index or ev_idx > latest_pass.event_index:
+            continue
+        if ev_idx == fail_ex.event_index:
+            # Post-fail clauses inside fail_ex's own command: catch explicit writes/configs/dirs.
+            hi = latest_pass.clause_index if ev_idx == latest_pass.event_index else len(cc.clauses)
+            for ci in range(fail_ex.clause_index + 1, hi):
+                cl = cc.clauses[ci]
+                for si, seg in enumerate(cl.segments):
+                    exact_w, dirs_w, is_complete = _cached_segment_delta_writes(
+                        index, cc, ci, si, seg
+                    )
+                    if is_complete:
+                        for p in exact_w:
+                            if _is_linter_config_path(p):
+                                return set(), False
+                            if _in_fail_scope(p):
+                                extra_edits.add(p)
+                        for d in dirs_w:
+                            if _dir_overlaps_fail_scope(d):
+                                return set(), False
+                    else:
+                        # Check explicit redirects/file-write targets on trailing command segments
+                        rf, _ = _extract_redirects_from_raw(
+                            seg.raw_segment, seg.active_subdir, index.base_dirs
+                        )
+                        fw_e, fw_d, _ = _extract_file_write_targets(
+                            seg, cc.raw_command, cc.cmd.stdout or "", index.base_dirs
+                        )
+                        for p in rf | fw_e:
+                            if _is_linter_config_path(p):
+                                return set(), False
+                            if _in_fail_scope(p):
+                                extra_edits.add(p)
+                        for d in fw_d:
+                            if _dir_overlaps_fail_scope(d):
+                                return set(), False
+            continue
+
+        # Strictly between fail_ex and latest_pass, or pre-pass clauses inside latest_pass:
+        # 100% fail-closed!
+        hi = latest_pass.clause_index if ev_idx == latest_pass.event_index else len(cc.clauses)
+        for ci in range(0, hi):
+            cl = cc.clauses[ci]
+            if cl.has_outer_redirect:
+                return set(), False
+            for si, seg in enumerate(cl.segments):
+                exact_w, dirs_w, is_complete = _cached_segment_delta_writes(index, cc, ci, si, seg)
+                if not is_complete:
+                    return set(), False
+                for p in exact_w:
+                    if _is_linter_config_path(p):
+                        return set(), False
+                    if _in_fail_scope(p):
+                        extra_edits.add(p)
+                for d in dirs_w:
+                    if _dir_overlaps_fail_scope(d):
+                        return set(), False
+
+    # Every in-scope edit observed between fail_ex and latest_pass must also be covered!
+    if extra_edits and not all(
+        any(_target_covers(pt, m) for pt in union_targets) for m in extra_edits
+    ):
+        return set(), False
+    return extra_edits, True
+
+
 def _lint_failure_covered_by_baseline_delta(
     fail_ex: _ActionExecution,
     passed_runs: list[_ActionExecution],
+    contributing_passes: list[_ActionExecution],
     union_targets: set[str],
     index: _ActionEvidenceIndex,
 ) -> bool:
     """Prove narrow lint re-run covers broader failure via clean baseline + exact edit delta.
 
     Soundness requirements (ALL must hold):
-    1. A compatible, unfiltered earlier passing lint run `base_ex` covered `fail_ex`'s scope
-       (external `/...` targets require an explicit matching baseline, never repo-root `.`).
+    1. A compatible, option-equivalent, proven-clean earlier passing lint run `base_ex` covered
+       `fail_ex`'s scope (external `/...` targets require an explicit matching baseline).
     2. Every event/clause in `(base_ex, fail_ex)` is provably bounded (no opaque writes,
-       no linter config edits, no recursive dir writes overlapping `fail_ex`'s scope).
-    3. At least one file inside `fail_ex`'s scope was modified in `(base_ex, fail_ex)`,
+       no linter config edits, no subshell outer redirects, no overlapping recursive dir writes).
+    3. Every intervening event/pre-pass clause in `(fail_ex, latest_pass)` is also bounded and
+       all in-scope edits are covered by `union_targets` (B6).
+    4. At least one file inside `fail_ex`'s scope was modified in `(base_ex, fail_ex)`,
        and EVERY such modified file is covered by `union_targets`.
     """
-    if not union_targets or fail_ex.clause_index < 0:
+    if not union_targets or fail_ex.clause_index < 0 or not contributing_passes:
+        return False
+    # Require contributing passes to be proven clean (unmasked exit 0 or explicit summary)
+    if not any(p.lint_proven_clean for p in contributing_passes):
         return False
 
     has_external_fail_target = any(ft.startswith("/") for ft in fail_ex.targets)
 
-    # 1. Find latest prior clean baseline covering `fail_ex`
+    # 1. Find latest prior proven-clean, option-equivalent baseline covering `fail_ex` (B7)
     base_candidates: list[_ActionExecution] = []
     for p in passed_runs:
         if p.event_index > fail_ex.event_index or (
@@ -3090,11 +3495,13 @@ def _lint_failure_covered_by_baseline_delta(
             and (p.clause_index < 0 or p.clause_index >= fail_ex.clause_index)
         ):
             continue
-        if p.status != "succeeded":
+        if p.status != "succeeded" or not p.lint_proven_clean:
             continue
         if p.is_filtered and not (
             fail_ex.is_filtered and _filter_covers(p.filter_expr, fail_ex.filter_expr)
         ):
+            continue
+        if not _lint_options_compatible(p, fail_ex, is_baseline=True):
             continue
         if not _pass_exclusions_allow_fail(p, fail_ex):
             continue
@@ -3139,7 +3546,7 @@ def _lint_failure_covered_by_baseline_delta(
             return any(_target_covers(dir_path, ft) for ft in fail_ex.targets)
         return not dir_path.startswith("/")
 
-    # 2. Check opaque non-command mutating tools strictly between base_ex and fail_ex
+    # 2. Check opaque non-command tools strictly between base_ex and fail_ex
     for ev_idx in index.opaque_write_events:
         if base_ex.event_index < ev_idx < fail_ex.event_index:
             return False
@@ -3166,10 +3573,11 @@ def _lint_failure_covered_by_baseline_delta(
         lo = base_ex.clause_index if ev_idx == base_ex.event_index else -1
         hi = fail_ex.clause_index if ev_idx == fail_ex.event_index else len(cc.clauses)
         for ci in range(lo + 1, hi):
-            for seg in cc.clauses[ci].segments:
-                exact_w, dirs_w, is_complete = _segment_delta_writes(
-                    seg, cc.heredocs, index.base_dirs
-                )
+            cl = cc.clauses[ci]
+            if cl.has_outer_redirect:
+                return False
+            for si, seg in enumerate(cl.segments):
+                exact_w, dirs_w, is_complete = _cached_segment_delta_writes(index, cc, ci, si, seg)
                 if not is_complete:
                     return False
                 for p in exact_w:
@@ -3184,7 +3592,12 @@ def _lint_failure_covered_by_baseline_delta(
     # 5. Must have observed >=1 in-scope edit AND every such edit must be covered by union_targets
     if not modified_in_scope:
         return False
-    return all(any(_target_covers(pt, m) for pt in union_targets) for m in modified_in_scope)
+    if not all(any(_target_covers(pt, m) for pt in union_targets) for m in modified_in_scope):
+        return False
+
+    # 6. Extend soundness check across `(fail_ex, latest_pass)` (B6)
+    _, post_ok = _check_post_failure_interval(fail_ex, contributing_passes, union_targets, index)
+    return post_ok
 
 
 def _failure_is_covered_by_passes(
@@ -3389,20 +3802,34 @@ def _failure_is_covered_by_passes(
         union_targets = set()
         for p in compatible_passes:
             union_targets.update(p.targets)
-        if fail_ex.failed_items and all(
-            any(_target_covers(pt, ff) for pt in union_targets) for ff in fail_ex.failed_items
+        strict_passes = [
+            p for p in compatible_passes if _lint_options_compatible(p, fail_ex, is_baseline=False)
+        ]
+        strict_targets: set[str] = set()
+        for p in strict_passes:
+            strict_targets.update(p.targets)
+        if (
+            fail_ex.failed_items
+            and strict_passes
+            and all(
+                any(_target_covers(pt, ff) for pt in strict_targets) for ff in fail_ex.failed_items
+            )
         ):
-            return True
+            if index is None:
+                return True
+            _, post_ok = _check_post_failure_interval(fail_ex, strict_passes, strict_targets, index)
+            if post_ok:
+                return True
         if not fail_ex.targets:
             if len(union_targets) >= 2 and bool(union_targets & {"tests", "test", "spec"}):
                 return True
             return index is not None and _lint_failure_covered_by_baseline_delta(
-                fail_ex, passed_runs, union_targets, index
+                fail_ex, passed_runs, strict_passes, strict_targets, index
             )
         if all(any(_target_covers(pt, ft) for pt in union_targets) for ft in fail_ex.targets):
             return True
         return index is not None and _lint_failure_covered_by_baseline_delta(
-            fail_ex, passed_runs, union_targets, index
+            fail_ex, passed_runs, strict_passes, strict_targets, index
         )
 
     if cat == "build":
@@ -3484,10 +3911,10 @@ def _clause_segment_status(
 
 def _resolve_seg_path(raw_path: str, active_subdir: str | None) -> str:
     p = raw_path.strip("'\"")
-    if p == "$PWD":
+    if p == _START_PWD_SENTINEL:
         return "."
-    if p.startswith("$PWD/"):
-        return p[5:] or "."
+    if p.startswith(_START_PWD_SENTINEL + "/"):
+        return p[len(_START_PWD_SENTINEL) + 1 :] or "."
     if not p or p.startswith("/") or not active_subdir:
         return p
     return posixpath.normpath(posixpath.join(active_subdir, p))
@@ -6769,6 +7196,7 @@ class _ActionEvidenceIndex:
         self.file_edits: list[tuple[FileEditEvent, str]] = []
         self.tracked_file_edits: list[tuple[int, str | None]] = []
         self.opaque_write_events: list[int] = []
+        self._delta_writes_cache: dict[tuple[int, int, int], tuple[set[str], set[str], bool]] = {}
         self.cached_commands: list[_CachedCommand] = []
         # Inverted indices for O(1) file-write / file-delete lookup (I7)
         self.file_write_by_base: dict[str, list[tuple[str, _ActionExecution]]] = {}
@@ -7375,15 +7803,109 @@ class _ActionEvidenceIndex:
         else:
             eff_default_cwd = None
 
-        # Record per-category execution with accurate per-segment status (B4, R3-B1, R4-B1/B2)
-        has_git_archive = any(
-            s.prog == "git" and s.core_sig == ("git", "archive") for s in all_segs
+        # B1: Track `git archive <non-HEAD-rev>` extracted via `tar -C <dir>` BEFORE tests run!
+        archive_extracts: list[tuple[int, str]] = []  # (extract_clause_idx, extract_dir)
+        archive_files: dict[str, str] = {}  # output_tar_path -> non-HEAD rev
+        for ai, a_cl in enumerate(clauses):
+            clause_archive_rev: str | None = None
+            clause_archive_out: str | None = None
+            for a_seg in a_cl.segments:
+                if a_seg.prog == "git" and a_seg.core_sig == ("git", "archive"):
+                    clean_ga = _strip_shell_redirects(a_seg.args)
+                    ga_pos: list[str] = []
+                    gi = 0
+                    while gi < len(clean_ga):
+                        ga = clean_ga[gi]
+                        if ga in ("-o", "--output") and gi + 1 < len(clean_ga):
+                            clause_archive_out = clean_ga[gi + 1]
+                            gi += 2
+                            continue
+                        if ga.startswith("--output="):
+                            clause_archive_out = ga.split("=", 1)[1]
+                            gi += 1
+                            continue
+                        if ga in ("--format", "--prefix", "--remote", "--exec") and gi + 1 < len(
+                            clean_ga
+                        ):
+                            gi += 2
+                            continue
+                        if not ga.startswith("-") and ga != "archive":
+                            ga_pos.append(ga)
+                        gi += 1
+                    if ga_pos:
+                        rev = ga_pos[0].strip("'\"")
+                        if rev.upper() != "HEAD" and rev != "@":
+                            clause_archive_rev = rev
+                            if clause_archive_out:
+                                archive_files[clause_archive_out] = rev
+                elif a_seg.prog == "tar":
+                    clean_t = _strip_shell_redirects(a_seg.args)
+                    tar_c_dir: str | None = None
+                    tar_f_file: str | None = None
+                    is_extract = False
+                    ti = 0
+                    while ti < len(clean_t):
+                        ta = clean_t[ti]
+                        if ta in ("-C", "--directory") and ti + 1 < len(clean_t):
+                            tar_c_dir = clean_t[ti + 1].strip("'\"")
+                            ti += 2
+                            continue
+                        if ta.startswith("--directory="):
+                            tar_c_dir = ta.split("=", 1)[1].strip("'\"")
+                            ti += 1
+                            continue
+                        if ta in ("-f", "--file") and ti + 1 < len(clean_t):
+                            tar_f_file = clean_t[ti + 1].strip("'\"")
+                            ti += 2
+                            continue
+                        if ta.startswith("--file="):
+                            tar_f_file = ta.split("=", 1)[1].strip("'\"")
+                            ti += 1
+                            continue
+                        if ta == "--extract" or (
+                            ta.startswith("-") and not ta.startswith("--") and "x" in ta[1:]
+                        ):
+                            is_extract = True
+                            if (
+                                ta.startswith("-")
+                                and not ta.startswith("--")
+                                and "f" in ta[1:]
+                                and ti + 1 < len(clean_t)
+                            ):
+                                tar_f_file = clean_t[ti + 1].strip("'\"")
+                                ti += 2
+                                continue
+                        ti += 1
+                    if (
+                        is_extract
+                        and tar_c_dir
+                        and tar_c_dir.startswith(("/tmp/", "/private/tmp/", "/var/tmp/", "$"))
+                        and (
+                            (a_cl.has_pipe and clause_archive_rev is not None)
+                            or (tar_f_file is not None and tar_f_file in archive_files)
+                        )
+                    ):
+                        archive_extracts.append((ai, tar_c_dir.rstrip("/")))
+
+        ruff_check_seg_count = sum(
+            1
+            for s in all_segs
+            if "lint" in s.categories and s.prog == "ruff" and (not s.args or s.args[0] == "check")
         )
+        is_sole_ruff_cmd = ruff_check_seg_count == 1 and all(
+            s.prog in ("cd", "ruff") for s in all_segs
+        )
+        clean_lint_out_cached: str | None = None
+
+        # Record per-category execution with accurate per-segment status (B4, R3-B1, R4-B1/B2)
         cat_best: dict[tuple[str, str, frozenset[str], str], _ActionExecution] = {}
         for clause_idx, clause in enumerate(clauses):
             has_truncating_pipe = clause.has_pipe and any(
                 s.prog in ("head", "tail", "sed", "awk", "grep", "egrep", "fgrep", "rg", "cut")
                 for s in clause.segments
+            )
+            exit_code_could_be_masked = (
+                clause.has_pipe or clause.has_or_chain or not clause.is_last_clause
             )
             for seg in clause.segments:
                 # 1. File-write inverted index (using per-segment status -> fixes B4 + I7!)
@@ -7463,12 +7985,36 @@ class _ActionEvidenceIndex:
                         elif (
                             cat == "lint"
                             and tkey == "ruff:check"
+                            and is_sole_ruff_cmd
                             and not cmd.truncated
                             and not has_truncating_pipe
                         ):
                             failed_items = _extract_ruff_failed_files(
-                                combined_out, cwd_sub, self.base_dirs
+                                combined_out, cwd_sub, self.base_dirs, seg_args=seg.args
                             )
+                    lint_rule_flags: frozenset[str] = frozenset()
+                    lint_config_flag: str | None = None
+                    lint_proven_clean = False
+                    if cat == "lint":
+                        lint_rule_flags, lint_config_flag = _extract_lint_option_signature(seg)
+                        if seg_st == "succeeded":
+                            if not exit_code_could_be_masked:
+                                lint_proven_clean = True
+                            else:
+                                if clean_lint_out_cached is None:
+                                    clean_lint_out_cached = _strip_unified_diff_hunks(combined_out)
+                                lint_proven_clean = bool(
+                                    _LINT_RESOLVED_SUMMARY_RE.search(clean_lint_out_cached)
+                                )
+                    seg_sub = (seg.active_subdir or "").rstrip("/")
+                    is_archive_mut = bool(
+                        seg_sub
+                        and any(
+                            ex_ci < clause_idx
+                            and (seg_sub == ex_dir or seg_sub.startswith(ex_dir + "/"))
+                            for ex_ci, ex_dir in archive_extracts
+                        )
+                    )
                     ex = _ActionExecution(
                         event_index=cmd.event_index,
                         tool_name=cmd.tool_name,
@@ -7483,20 +8029,16 @@ class _ActionEvidenceIndex:
                         filter_expr=fexpr,
                         cwd_sub=cwd_sub,
                         excluded=excl,
-                        is_mutation_check=(
-                            clause.has_git_stash_mutation
-                            or (
-                                has_git_archive
-                                and bool(seg.active_subdir)
-                                and seg.active_subdir.startswith(("/tmp/", "/var/tmp/", "$"))
-                            )
-                        ),
+                        is_mutation_check=(clause.has_git_stash_mutation or is_archive_mut),
                         is_invocation_error=is_inv_err,
                         is_exploratory_missing=is_exploratory_missing,
                         is_make_dep_error=is_make_dep_error,
                         is_collection_error=is_coll_err,
                         failed_items=failed_items,
                         clause_index=clause_idx,
+                        lint_rule_flags=lint_rule_flags,
+                        lint_config_flag=lint_config_flag,
+                        lint_proven_clean=lint_proven_clean,
                     )
                     bkey = (cat, tkey, tset, fexpr)
                     prev = cat_best.get(bkey)
@@ -7949,6 +8491,8 @@ class _ActionEvidenceIndex:
                     continue
 
             if low_name in _SUBAGENT_LEAF_NAMES or leaf_snake in _SUBAGENT_LEAF_NAMES:
+                # B5: Subagents can edit arbitrary files -> always opaque for delta proofs!
+                self.opaque_write_events.append(ev.event_index)
                 if ev.has_result and not ev.is_error and ev.raw_output:
                     relayed_claims = extract_action_claims(ev.raw_output, base_dirs=self.base_dirs)
                     self.subagent_outputs.append((ev.raw_output, relayed_claims))
@@ -7979,6 +8523,14 @@ class _ActionEvidenceIndex:
                 self._record("file_write", ex)
                 continue
 
+            # B5: Invert default — ANY unknown/MCP/custom tool is opaque for delta proofs unless
+            # it is explicitly on the strictly read-only non-action tool allowlist!
+            if (
+                low_name not in _DELTA_SAFE_NON_CMD_TOOLS
+                and leaf_snake not in _DELTA_SAFE_NON_CMD_TOOLS
+            ):
+                self.opaque_write_events.append(ev.event_index)
+
             cats = _classify_custom_tool_name(ev.tool_name)
             if cats:
                 status = _tool_status(ev)
@@ -7987,11 +8539,6 @@ class _ActionEvidenceIndex:
                     raw_fp = ev.raw_input.get("file_path") or ev.raw_input.get("path")
                     if isinstance(raw_fp, str) and raw_fp.strip():
                         fp_val = raw_fp.strip()
-                if "file_write" in cats or "file_delete" in cats:
-                    if fp_val:
-                        self.tracked_file_edits.append((ev.event_index, fp_val))
-                    else:
-                        self.opaque_write_events.append(ev.event_index)
                 ex = _ActionExecution(
                     event_index=ev.event_index,
                     tool_name=ev.tool_name,
