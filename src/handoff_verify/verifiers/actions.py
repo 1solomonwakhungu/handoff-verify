@@ -5052,70 +5052,168 @@ def _classify_structured_line(
     return "none"
 
 
+def _is_md_table_sep_line(ln: str) -> bool:
+    """Strictly O(N), zero-backtracking markdown table separator check (`|---|`, `|-|-|`, etc.)."""
+    if "|" not in ln:
+        return False
+    s = ln.strip()
+    if s.startswith(">"):
+        s = s[1:].lstrip()
+    elif len(s) >= 2 and s[0] in "-*" and s[1] in " \t":
+        s = s[2:].lstrip()
+    if "|" not in s:
+        return False
+    inner = s.strip("|")
+    if not inner:
+        return False
+    cells = inner.split("|")
+    if len(cells) < 2:
+        return False
+    for c in cells:
+        cs = c.strip()
+        if not cs:
+            return False
+        if cs.startswith(":"):
+            cs = cs[1:]
+        if cs.endswith(":"):
+            cs = cs[:-1]
+        if not cs or any(ch != "-" for ch in cs):
+            return False
+    return True
+
+
+def _split_md_table_cells(ln: str) -> list[str]:
+    """Split a markdown table row into trimmed cells (stripping optional `>` / bullet prefix)."""
+    s = ln.strip()
+    if s.startswith(">"):
+        s = s[1:].lstrip()
+    elif len(s) >= 2 and s[0] in "-*" and s[1] in " \t":
+        s = s[2:].lstrip()
+    return [c.strip() for c in s.strip("|").split("|")]
+
+
+def _is_zero_failure_table_row(ln: str) -> bool:
+    """Return True for zero-failure metric rows (`| Failed | 0 |`, `| **Failed** | 0 (0%) |`)."""
+    cells = _split_md_table_cells(ln)
+    if len(cells) < 2 or len(cells) > 3:
+        return False
+    c0 = re.sub(r"^[^\w]+|[^\w]+$", "", cells[0].replace("*", "").replace("`", "")).strip().lower()
+    if not re.fullmatch(
+        r"(?:failed|failures?|cancell?ed|timed\s+out|errors?)"
+        r"(?:\s+(?:jobs?|steps?|checks?|tests?|runs?))?",
+        c0,
+    ):
+        return False
+    c1 = cells[1].strip().strip("*`").lower()
+    zero_vals = frozenset({"0", "0%", "0 (0%)", "0.0%", "none", "n/a", "-", "—"})
+    if c1 not in zero_vals:
+        return False
+    if len(cells) == 3:
+        c2 = cells[2].strip().strip("*`").lower()
+        if c2 and c2 not in zero_vals:
+            return False
+    return True
+
+
+_ATTEMPT_ORDINALS: dict[str, int] = {
+    "first": 1,
+    "1st": 1,
+    "second": 2,
+    "2nd": 2,
+    "third": 3,
+    "3rd": 3,
+    "fourth": 4,
+    "4th": 4,
+    "fifth": 5,
+    "5th": 5,
+}
+
+
+def _parse_attempt_cell(cell: str) -> int | None:
+    """Parse an attempt number (`1`, `#2`, `Attempt 3`, `first`, `2nd`) or return None."""
+    s = cell.strip().strip("*`# ").lower()
+    if s.startswith("attempt "):
+        s = s[8:].strip().lstrip("#")
+    if s.isdigit():
+        return int(s)
+    return _ATTEMPT_ORDINALS.get(s)
+
+
 def _preprocess_wf_tables(text: str) -> str:
     """Strip markdown table headers, zero-count failure metric rows (`| Failed | 0 |`), and
-    superseded earlier rows of `Attempt` tables before WebFetch prose/fallback scanning (R24-B2)."""
+    superseded lower-attempt rows for the SAME job in `Attempt` tables in strictly O(N) (R25)."""
     if "|" not in text:
         return text
     lines = text.splitlines()
-    sep_re = re.compile(
-        r"^\s*(?:>\s*|[-*]\s+)?\|?(?:[\s:-]*-{2,}[\s:-]*\|)+[\s:-]*(?:-{2,}[\s:-]*)?\|?\s*$"
-    )
-    zero_metric_re = re.compile(
-        r"^\s*(?:>\s*|[-*]\s+)?\|?\s*(?:failed|failures?|cancell?ed|timed\s+out|errors?)\s*\|\s*0\s*\|?\s*$",
-        re.I,
-    )
     out: list[str] = []
     i = 0
     n = len(lines)
     while i < n:
         ln = lines[i]
-        # Detect table header directly above a `---|---` separator line
-        if i + 1 < n and "|" in ln and sep_re.match(lines[i + 1]):
-            stripped_h = re.sub(r"^\s*(?:>\s*|[-*]\s+)?", "", ln).strip().strip("|")
-            hdr_cells = [c.strip().lower() for c in stripped_h.split("|")]
-            # Collect the full table body (all consecutive lines containing `|`)
+        # Detect table header directly above a `---|---` separator line (O(N), zero backtracking)
+        if i + 1 < n and "|" in ln and _is_md_table_sep_line(lines[i + 1]):
+            hdr_cells = [c.strip("*` ").lower() for c in _split_md_table_cells(ln)]
             j = i + 2
             body_lines: list[str] = []
             while j < n and "|" in lines[j] and lines[j].strip():
                 body_lines.append(lines[j])
                 j += 1
-            # Keep 2-cell `| Status/Conclusion/Result | Failed |` ONLY if not a metric table
+            # R25-B3: Keep 2-cell `| Status/Conclusion/Result | Failed |` UNLESS first body label
+            # is an explicit metric label (`count`, `total`, `number`, `#`).
+            first_body_label = (
+                _split_md_table_cells(body_lines[0])[0].strip("*` ").lower() if body_lines else ""
+            )
+            is_metric_body = first_body_label in ("count", "total", "number", "#")
             is_kv_status = (
                 len(hdr_cells) == 2
                 and hdr_cells[0] in ("status", "conclusion", "result", "overall")
-                and not (body_lines and re.search(r"\|\s*\d+\s*\|?\s*$", body_lines[0]))
+                and not is_metric_body
             )
             if is_kv_status:
                 out.append(ln)
-            is_attempt_tbl = any("attempt" in c for c in hdr_cells)
-            if is_attempt_tbl and body_lines:
-                # Keep only the latest row per job (or last row if 2-col Attempt|Status)
-                # when a later attempt succeeded!
-                has_later_ok = any(
-                    re.search(r"\b(?:success|succeeded|pass(?:ed)?|ok)\b", bl, re.I)
-                    for bl in body_lines[1:]
-                )
-                if has_later_ok:
-                    # Drop superseded earlier attempt rows whose status was fail/cancelled
-                    last_ok_idx = max(
-                        idx_b
-                        for idx_b, bl in enumerate(body_lines)
-                        if re.search(r"\b(?:success|succeeded|pass(?:ed)?|ok)\b", bl, re.I)
+            # R25-B2: Exact attempt column match (`attempt`, `try`, `run`, `#` — NEVER `attempts`);
+            # drop a row ONLY when the SAME job has a strictly higher attempt number!
+            att_col = next(
+                (ci for ci, c in enumerate(hdr_cells) if c in ("attempt", "try", "run", "#")),
+                None,
+            )
+            job_col = next(
+                (
+                    ci
+                    for ci, c in enumerate(hdr_cells)
+                    if c in ("job", "name", "check", "workflow", "suite", "step")
+                ),
+                None,
+            )
+            if att_col is not None and body_lines:
+                parsed_body: list[tuple[str, str, int | None]] = []
+                max_att_by_job: dict[str, int] = {}
+                for bl in body_lines:
+                    b_cells = _split_md_table_cells(bl)
+                    att_n = (
+                        _parse_attempt_cell(b_cells[att_col]) if att_col < len(b_cells) else None
                     )
-                    for idx_b, bl in enumerate(body_lines):
-                        if idx_b < last_ok_idx:
-                            continue
-                        if not zero_metric_re.match(bl):
-                            out.append(bl)
-                    i = j
-                    continue
+                    j_key = (
+                        b_cells[job_col].strip("*` ").lower()
+                        if (job_col is not None and job_col < len(b_cells))
+                        else "__all__"
+                    )
+                    parsed_body.append((bl, j_key, att_n))
+                    if att_n is not None and att_n > max_att_by_job.get(j_key, -1):
+                        max_att_by_job[j_key] = att_n
+                for bl, j_key, att_n in parsed_body:
+                    if att_n is not None and att_n < max_att_by_job.get(j_key, att_n):
+                        continue
+                    if not _is_zero_failure_table_row(bl):
+                        out.append(bl)
+                i = j
+                continue
             for bl in body_lines:
-                if not zero_metric_re.match(bl):
+                if not _is_zero_failure_table_row(bl):
                     out.append(bl)
             i = j
             continue
-        if zero_metric_re.match(ln):
+        if _is_zero_failure_table_row(ln):
             i += 1
             continue
         out.append(ln)
@@ -6696,15 +6794,15 @@ class _ActionEvidenceIndex:
                             # link|dropdown`, otherwise skip when `re-run` is a noun like
                             # `The/Our/A/Its/The first re-run failed 2 jobs.`).
                             wcl_eff = re.sub(
-                                r"(\b(?:the|a|an|this|that|our|its|my|first|second|third|"
-                                r"latest|workflow)\s+)?"
+                                r"(\b(?:the|a|an|this|that|our|its|my|their|your|another|"
+                                r"first|second|third|latest|final|last|workflow)\s+)?"
                                 r"\b(?:re-?run\s+(?:all\s+)?"
                                 r"(?:failed(?:\s+or\s+cancell?ed)?|cancell?ed)"
                                 r"(?:\s+[\w-]+)?\s+(?:jobs?|steps?|tests?|checks?)|"
                                 r"re-?run\s+all\s+(?:jobs?|steps?|tests?|checks?)|"
                                 r"(?:[\w-]+\s+)?failed\s+jobs?\s+(?:were|have\s+been)\s+re-?run)\b"
                                 r"(\s+(?:buttons?|options?|actions?|menus?|links?|dropdowns?|"
-                                r"controls?|items?)\b)?",
+                                r"controls?|items?|ui|features?)\b)?",
                                 lambda m_rr: (
                                     "RERUN_MENU"
                                     if (m_rr.group(2) or not m_rr.group(1))

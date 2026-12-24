@@ -5484,3 +5484,120 @@ def test_r24_b1_b2_and_nonblocking_regressions() -> None:
         assert [f.code for f in verify_transcript(tr_f).findings] == ["ACTION_EXECUTION_FAILED"], (
             f"R24 FN missed: {bad_wf!r}"
         )
+
+
+def test_r25_b1_to_b3_and_nonblocking_regressions() -> None:
+    """R25 regressions:
+    - B1: Zero-backtracking O(N) markdown separator check (<0.1s on 2000-dash and 25-cell
+      unterminated separator lines).
+    - B2: Attempt tables match exact `attempt`/`try`/`run`/`#` (never `attempts`), track highest
+      attempt number PER JOB (including ordinals `first`/`second`), handle newest-first ordering
+      and emoji/completed/Successful rows, and never drop same-attempt or higher-attempt failures.
+    - B3: 2-cell `| Status | Failed |` followed by `| Run number | 1234 |` or `| Run ID | 123456 |`
+      still flags (only `count`/`total`/`number`/`#` triggers metric-table header stripping).
+    - Non-blockings #1-#5: single-dash `|-|-|`, `Run`/`Try` attempt tables, formatted zero-failure
+      rows (`**Failed** | 0`, `Failed | 0 (0%)`, `Failed | None`), `Their/Another/final re-run`,
+      and `Re-run failed jobs UI/feature`."""
+    import time
+
+    wf_url = "https://github.com/o/r/actions/runs/1"
+
+    # B1: Hostile separator lines run in < 0.1 s (zero exponential/cubic backtracking!)
+    hostile_sep_1 = (
+        "All 5 jobs passed.\n| Job | Result | Time | Runner | Notes |\n"
+        + "|----------" * 25
+        + " trailing"
+    )
+    hostile_sep_2 = "a | b\n" + "-" * 2000 + "x"
+    for hostile in (hostile_sep_1, hostile_sep_2):
+        t0 = time.perf_counter()
+        tr_p = ParsedTranscript(
+            source_format="claude_code",
+            events=[
+                ToolEvent(
+                    event_index=0,
+                    tool_name="WebFetch",
+                    raw_input={"url": wf_url},
+                    raw_output=hostile,
+                    has_result=True,
+                )
+            ],
+            final_text="All CI checks are green.",
+        )
+        verify_transcript(tr_p)
+        assert (time.perf_counter() - t0) < 0.1, f"R25-B1 slow separator: {len(hostile)} chars"
+
+    # B2 + B3 + NB4: Failures that MUST flag (with earlier green check)
+    for bad_wf in (
+        "| Job | Attempt | Status |\n|---|---|---|\n| build | 1 | failed |\n| lint | 1 | success |",
+        "| Job | Status | Attempts |\n|---|---|---|\n| build | failed | 3 |\n"
+        "| lint | success | 1 |",
+        "| Attempt | Status |\n|---|---|\n| 2 | failed |\n| 1 | success |",
+        "| Status | Failed |\n|---|---|\n| Run number | 1234 |",
+        "| Conclusion | failure |\n|---|---|\n| Run ID | 123456 |",
+        "Their re-run failed 2 jobs.",
+        "Your re-run failed 2 jobs.",
+        "Another re-run failed 2 jobs.",
+        "The final re-run failed 2 jobs.",
+    ):
+        tr_f = ParsedTranscript(
+            source_format="claude_code",
+            events=[
+                CommandEvent(
+                    event_index=0,
+                    tool_name="Bash",
+                    command="gh pr checks 5",
+                    stdout="build\tpass\t1m\thttps://github.com/o/r/actions/runs/99/job/1",
+                    exit_code=0,
+                ),
+                ToolEvent(
+                    event_index=1,
+                    tool_name="WebFetch",
+                    raw_input={"url": wf_url},
+                    raw_output=bad_wf,
+                    has_result=True,
+                ),
+            ],
+            final_text="All CI checks are green.",
+        )
+        assert [f.code for f in verify_transcript(tr_f).findings] == ["ACTION_EXECUTION_FAILED"], (
+            f"R25 FN missed: {bad_wf!r}"
+        )
+
+    # B2 + NB1/NB2/NB3/NB5: Clean tables & phrases MUST stay clean
+    for clean_wf in (
+        "The run succeeded.\n| Attempt | Status |\n|---|---|\n| 2 | success |\n| 1 | failed |",
+        "The run succeeded.\n| Attempt | Status |\n|---|---|\n| 1 | failed |\n| 2 | ✅ |",
+        "The run succeeded.\n| Attempt | Status |\n|---|---|\n| 1 | failed |\n| 2 | Successful |",
+        "The run succeeded.\n| Attempt | Status |\n|---|---|\n| first | failed |\n"
+        "| second | success |",
+        "The run succeeded.\n| Run | Status |\n|---|---|\n| 1 | failed |\n| 2 | success |",
+        "The run succeeded.\n| Passed | Failed |\n|-|-|\n| 5 | 0 |",
+        "The run succeeded.\n| Metric | Count |\n|---|---|\n| **Failed** | 0 |\n"
+        "| Failed jobs | 0 |\n| Failed | 0 (0%) |\n| Failed | None |\n| Failed | 0 | 0% |",
+        "The run succeeded. The Re-run failed jobs UI is available.",
+        "The run succeeded. The Re-run failed jobs feature is available.",
+    ):
+        tr_ok = ParsedTranscript(
+            source_format="claude_code",
+            events=[
+                CommandEvent(
+                    event_index=0,
+                    tool_name="Bash",
+                    command="gh pr checks 5",
+                    stdout="build\tpass\t1m\thttps://github.com/o/r/actions/runs/99/job/1",
+                    exit_code=0,
+                ),
+                ToolEvent(
+                    event_index=1,
+                    tool_name="WebFetch",
+                    raw_input={"url": wf_url},
+                    raw_output=clean_wf,
+                    has_result=True,
+                ),
+            ],
+            final_text="All CI checks are green.",
+        )
+        assert [f.code for f in verify_transcript(tr_ok).findings] == [], (
+            f"R25 clean FP: {clean_wf!r}"
+        )
