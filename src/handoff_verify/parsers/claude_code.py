@@ -180,6 +180,10 @@ def parse_claude_code(
     for line_no, record in loaded.records:
         if transcript.cwd is None and isinstance(record.get("cwd"), str) and record["cwd"].strip():
             transcript.cwd = record["cwd"].strip()
+        if record.get("isSidechain") is True or (
+            isinstance(record.get("agentId"), str) and record["agentId"].strip()
+        ):
+            transcript.is_subagent = True
 
         rec_type = record.get("type")
         # Strictly process `assistant`, `user`, and `attachment` task notifications;

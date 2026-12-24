@@ -143,6 +143,7 @@ class ParsedTranscript(_SerializableMixin):
     source_format: str = "unknown"
     transcript_path: str | None = None
     cwd: str | None = None
+    is_subagent: bool = False
     events: list[ToolEvent] = field(default_factory=list)
     file_reads: list[FileReadEvent] = field(default_factory=list)
     file_edits: list[FileEditEvent] = field(default_factory=list)

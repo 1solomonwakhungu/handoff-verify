@@ -194,25 +194,45 @@ _SECRET_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
 
 _USER_FLAG_TRIGGER_RE = re.compile(
     r"(?:"
-    r"(?i:--(?:proxy-)?user(?:=|\s+(?:\\\r?\n\s*)?))|"
-    r"(?i:--auth(?:=|\s+))|"
-    r"(?:^|(?<=[\s;&|]))-[A-Za-z]*[uU](?:\s*(?:\\\r?\n\s*)?)|"
-    r"(?i:\b(?:http|xh)\s+(?:-[A-Za-z]+\s+){0,3}-a\s+)"
+    r'(?i:["\']?--(?:proxy-)?user["\']?(?:=|\s*(?:,\s*)?(?:\\\r?\n\s*)?))|'
+    r'(?i:["\']?--auth["\']?(?:=|\s+))|'
+    r'(?:^|(?<=[\s;&|(\[`"\',]))["\']?-[A-Za-z]*[uU]["\']?(?:\s*(?:,\s*)?(?:\\\r?\n\s*)?)|'
+    r"(?i:\b(?:http|xh)\b[^\n;]{0,60}\s-a\s+)"
     r")"
 )
 _NON_CRED_UID_GID_RE = re.compile(r"^\d+:\d+$")
+_CMD_BOUNDARY_RE = re.compile(r"[;&|\n(`]")
 
 
-def _consume_shell_word(text: str, start: int) -> int:
-    """Advance past one shell word starting at `start` (handles quotes, escapes, `$'...'`)."""
+def _consume_shell_word(text: str, start: int, *, open_quote: str = "") -> int:
+    """Advance past one shell word starting at `start` (handles quotes, escapes, `$(...)`)."""
     n = len(text)
     i = start
+    if open_quote:
+        while i < n:
+            if open_quote == '"' and text[i] == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if text[i] == open_quote:
+                return i
+            i += 1
+        return i
     while i < n:
         ch = text[i]
-        if ch in " \t\r\n;|&":
+        if ch in " \t\r\n;|&)]`":
             break
         if ch == "\\" and i + 1 < n:
             i += 2
+            continue
+        if ch == "$" and i + 1 < n and text[i + 1] == "(":
+            i += 2
+            depth = 1
+            while i < n and depth > 0:
+                if text[i] == "(":
+                    depth += 1
+                elif text[i] == ")":
+                    depth -= 1
+                i += 1
             continue
         if ch == "$" and i + 1 < n and text[i + 1] == "'":
             i += 2
@@ -247,28 +267,51 @@ def _consume_shell_word(text: str, start: int) -> int:
     return i
 
 
+def _preceding_cmd_prog(text: str, pos: int) -> str:
+    """Return lowercase program basename of the shell segment preceding `pos`."""
+    window = text[max(0, pos - 80) : pos]
+    last_sep = 0
+    for m_s in _CMD_BOUNDARY_RE.finditer(window):
+        last_sep = m_s.end()
+    seg = window[last_sep:].lstrip(" \t\"'[")
+    m_p = re.match(r"([A-Za-z0-9_./-]+)", seg)
+    return posixpath.basename(m_p.group(1)).lower() if m_p else ""
+
+
 def _redact_user_flag_secrets(text: str) -> str:
-    """Linear-time shell-word redactor for `-u`/`-su`/`--user`/`--proxy-user`/`--auth` (R7-I1)."""
+    """Linear-time shell-word redactor with program-scoped exemptions (R7-I1/R8-B4)."""
     out: list[str] = []
     cursor = 0
     for m in _USER_FLAG_TRIGGER_RE.finditer(text):
         if m.start() < cursor:
             continue
+        trig = m.group(0)
+        # Handle `curl "-uadmin:hunter2"` where quote opened before `-u` and not yet closed
+        open_q = ""
+        if trig.startswith('"') and trig.count('"') == 1:
+            open_q = '"'
+        elif trig.startswith("'") and trig.count("'") == 1:
+            open_q = "'"
         val_start = m.end()
-        val_end = _consume_shell_word(text, val_start)
+        val_end = _consume_shell_word(text, val_start, open_quote=open_q)
         if val_end <= val_start:
             continue
         word = text[val_start:val_end]
-        # Only redact actual `user:password` credentials — never `git push -u origin`,
-        # `python -u "a.py::test_x"`, `docker run -u 1000:1000`, or `rsync -u host:/a`!
         unquoted = word.replace('"', "").replace("'", "")
-        if (
-            ":" not in unquoted
-            or "::" in unquoted
-            or ":/" in unquoted
-            or _NON_CRED_UID_GID_RE.fullmatch(unquoted)
-        ):
+        if ":" not in unquoted:
             continue
+        prog = _preceding_cmd_prog(text, m.start())
+        is_long_user = "--user" in trig.lower() or "--proxy-user" in trig.lower()
+        # Program-specific exemptions ONLY — NEVER exempt `curl`, `http`, `xh`, or `--proxy-user`!
+        if prog in ("docker", "podman") and _NON_CRED_UID_GID_RE.fullmatch(unquoted):
+            continue
+        if not is_long_user:
+            if prog in ("python", "python3", "py") and "::" in unquoted:
+                continue
+            if prog in ("rsync", "scp") and ":/" in unquoted:
+                continue
+            if prog == "git":
+                continue
         out.append(text[cursor:val_start])
         out.append("***:[REDACTED]")
         cursor = val_end
@@ -720,6 +763,7 @@ class _ActionExecution:
     cwd_sub: str | None = None  # Active subdirectory / workspace for monorepo isolation
     is_mutation_check: bool = False  # `git stash && pytest ...; git stash pop`
     is_invocation_error: bool = False  # exit 127 / 4 / 5 or wrong-dir / missing-tool error
+    is_exploratory_missing: bool = False  # missing script/manifest (never ran tests in any eco)
     is_collection_error: bool = False  # pytest ImportError during collection (R7-B3)
 
 
@@ -1777,11 +1821,17 @@ def _target_covers(p_target: str, f_target: str) -> bool:
     return bool(p_dir and f_target.startswith(p_dir + "/"))
 
 
+def _ws_raw_items(ws_label: str) -> list[str]:
+    return [item.strip("'\"").strip() for item in ws_label[3:].split(",") if item.strip("'\"")]
+
+
 def _ws_core_names(ws_label: str) -> set[str]:
-    """Normalize `ws:web,@acme/api,./apps/ui,web...` -> `{'web', 'api', 'ui'}` (R7-I3)."""
+    """Normalize `ws:web,@acme/api,./apps/ui,web...` -> `{'web', 'api', 'ui'}` (R7-I3/R8-I1)."""
     names: set[str] = set()
-    for item in ws_label[3:].split(","):
-        s = item.strip("'\"").rstrip(".").strip("/")
+    for item in _ws_raw_items(ws_label):
+        if item.startswith("!"):
+            continue
+        s = item.rstrip(".").strip("/")
         if s.startswith("./"):
             s = s[2:]
         if "/" in s:
@@ -1792,12 +1842,28 @@ def _ws_core_names(ws_label: str) -> set[str]:
 
 
 def _ws_matches_dir(ws_label: str, dir_path: str) -> bool:
-    """Return True if workspace label `ws:<name>` matches directory path `dir_path` (R6-B1b)."""
-    names = _ws_core_names(ws_label)
-    clean_dir = dir_path.rstrip("/")
-    parts = {p.lower() for p in clean_dir.split("/") if p}
-    base = posixpath.basename(clean_dir).lower()
-    return bool(names and (base in names or bool(names & parts)))
+    """Return True if workspace label `ws:<name>` matches directory path `dir_path` (R8-I1)."""
+    items = _ws_raw_items(ws_label)
+    if any(it.startswith("!") for it in items):
+        return False
+    clean_dir = dir_path.rstrip("/").lower()
+    parts = {p for p in clean_dir.split("/") if p}
+    base = posixpath.basename(clean_dir)
+    for item in items:
+        s = item.rstrip(".").strip("/").lower()
+        if s.startswith("./"):
+            s = s[2:]
+        if not s:
+            continue
+        # Path-style filter (`./apps/api`, `packages/api`): compare as paths!
+        if "/" in s and not s.startswith("@"):
+            if clean_dir == s or clean_dir.endswith("/" + s) or s.endswith("/" + clean_dir):
+                return True
+            continue
+        core = s.rsplit("/", 1)[-1] if "/" in s else s
+        if core and (base == core or core in parts):
+            return True
+    return False
 
 
 def _cwd_compatible(
@@ -1806,7 +1872,7 @@ def _cwd_compatible(
     *,
     fail_targets: frozenset[str] = frozenset(),
 ) -> bool:
-    """Enforce workspace/subdir containment with path <-> ws matching (R6-B1b/R7-I3)."""
+    """Enforce workspace/subdir containment with path <-> ws matching (R6-B1b/R7-I3/R8-I1)."""
     if pass_cwd == fail_cwd:
         return True
     if pass_cwd is None:
@@ -1820,17 +1886,15 @@ def _cwd_compatible(
             return all(ft == pass_cwd or ft.startswith(pass_cwd + "/") for ft in fail_targets)
         return False
     if pass_cwd.startswith("ws:") and fail_cwd.startswith("ws:"):
+        if any(it.startswith("!") for it in _ws_raw_items(pass_cwd)):
+            return False
         p_names = _ws_core_names(pass_cwd)
         f_names = _ws_core_names(fail_cwd)
         return bool(f_names and f_names <= p_names)
     if pass_cwd.startswith("ws:"):
         return _ws_matches_dir(pass_cwd, fail_cwd)
     if fail_cwd.startswith("ws:"):
-        # Unknown package-name <-> directory mapping (e.g. `@acme/frontend` <-> `apps/web`)
-        # is not provably narrower when both are scoped to a sub-package (R7-I3).
-        return _ws_matches_dir(fail_cwd, pass_cwd) or (
-            "/" in fail_cwd[3:] and not pass_cwd.startswith("ws:")
-        )
+        return _ws_matches_dir(fail_cwd, pass_cwd)
     if fail_cwd.startswith(pass_cwd + "/"):
         return True
     if pass_cwd.startswith("/") and pass_cwd.rstrip("/").endswith("/" + fail_cwd):
@@ -1839,7 +1903,7 @@ def _cwd_compatible(
 
 
 def _filter_covers(p_expr: str, f_expr: str) -> bool:
-    """Return True if filtered pass `p_expr` is at least as broad as `f_expr` (R6-I4/R7-I2)."""
+    """Return True if filtered pass `p_expr` is at least as broad as `f_expr` (R8-B3)."""
     if p_expr == f_expr:
         return True
     if p_expr.startswith("-k:") and f_expr.startswith("-k:"):
@@ -1849,8 +1913,8 @@ def _filter_covers(p_expr: str, f_expr: str) -> bool:
         f_terms = {t.strip() for t in re.split(r"\bor\b", f_raw) if t.strip()}
         if f_terms and f_terms <= p_terms:
             return True
-        # Substring / conjunction breadth: `-k auth` covers `-k test_auth_refresh` and `a and b`
-        if not re.search(r"\b(?:not|and|or)\b", p_raw):
+        # R8-B3: Substring rule ONLY when neither `p_raw` nor `f_raw` has `not`/`or`!
+        if not re.search(r"\b(?:not|and|or)\b", p_raw) and not re.search(r"\b(?:not|or)\b", f_raw):
             f_and_parts = [t.strip() for t in re.split(r"\band\b", f_raw) if t.strip()]
             if any(p_raw in part for part in f_and_parts):
                 return True
@@ -1860,11 +1924,17 @@ def _filter_covers(p_expr: str, f_expr: str) -> bool:
         if p_raw and p_raw in f_raw:
             return True
     if p_expr.startswith("-run:") and f_expr.startswith("-run:"):
-        p_raw = p_expr[5:].strip("'\"^$")
-        f_raw = f_expr[5:].strip("'\"^$")
-        p_alts = {t.strip("^$") for t in p_raw.split("|") if t.strip("^$")}
-        f_alts = {t.strip("^$") for t in f_raw.split("|") if t.strip("^$")}
-        if f_alts and all(any(fa == pa or fa.startswith(pa) for pa in p_alts) for fa in f_alts):
+        p_raw = p_expr[5:].strip("'\"")
+        f_raw = f_expr[5:].strip("'\"")
+        p_alts = [t for t in p_raw.split("|") if t]
+        f_alts = [t.strip("^$") for t in f_raw.split("|") if t.strip("^$")]
+        if f_alts and all(
+            any(
+                fa == pa.strip("^$") or (not pa.endswith("$") and fa.startswith(pa.strip("^$")))
+                for pa in p_alts
+            )
+            for fa in f_alts
+        ):
             return True
     return False
 
@@ -1912,6 +1982,10 @@ def _failure_is_covered_by_passes(
         return False
 
     if cat == "test_run":
+        # Exploratory missing-script / manifest error (`npm test` -> Missing script)
+        # never matched any tests, so any subsequent real passing test run clears it.
+        if fail_ex.is_exploratory_missing:
+            return True
         fail_eco = _test_ecosystem(fail_ex.target_key)
         all_eco_passes = [
             p
@@ -1920,8 +1994,8 @@ def _failure_is_covered_by_passes(
         ]
         if not all_eco_passes:
             return False
-        # R7-B3: Invocation errors (exit 127/4/5, missing script/manifest) are cleared by
-        # any later real pass in the SAME ecosystem, even in a different subdir.
+        # R7-B3: Invocation errors (exit 127/4/5) are cleared by any later real pass
+        # in the SAME ecosystem, even in a different subdir.
         if fail_ex.is_invocation_error:
             return True
         # R7-B3: Pytest collection ImportError at root is cleared by a full run in a
@@ -1954,10 +2028,25 @@ def _failure_is_covered_by_passes(
                     for ft in fail_ex.targets
                 )
             )
+            # R8-B3: `-k 'not X'` refuses coverage if `X` matches a failing target/nodeid!
+            neg_filter_ok = False
+            if fail_ex.targets and not fail_ex.is_filtered:
+                if re.fullmatch(r"-m:not\s+[^|]+", p.filter_expr):
+                    neg_filter_ok = True
+                elif re.fullmatch(r"-k:not\s+[^|]+", p.filter_expr):
+                    neg_toks = [
+                        tok.lower()
+                        for tok in re.findall(r"[A-Za-z0-9_]+", p.filter_expr[3:])
+                        if tok.lower() not in ("not", "and", "or")
+                    ]
+                    neg_filter_ok = not any(
+                        nt in ft.lower() for nt in neg_toks for ft in fail_ex.targets
+                    )
             if (
                 not p.is_filtered
                 or (fail_ex.is_filtered and _filter_covers(p.filter_expr, fail_ex.filter_expr))
                 or nodeid_k_match
+                or neg_filter_ok
                 or (
                     p.target_key.startswith("tox:")
                     and p.filter_expr.startswith("-e:")
@@ -1966,17 +2055,10 @@ def _failure_is_covered_by_passes(
                 or (
                     fail_ex.targets
                     and not fail_ex.is_filtered
-                    and (
-                        re.fullmatch(r"-(?:m|k):not\s+[^|]+", p.filter_expr)
-                        or (
-                            p.filter_expr.startswith("script:")
-                            and "unit" in p.filter_expr
-                            and not any(
-                                k in ft.lower()
-                                for ft in fail_ex.targets
-                                for k in ("e2e", "integration")
-                            )
-                        )
+                    and p.filter_expr.startswith("script:")
+                    and "unit" in p.filter_expr
+                    and not any(
+                        k in ft.lower() for ft in fail_ex.targets for k in ("e2e", "integration")
                     )
                 )
             ):
@@ -2092,9 +2174,14 @@ def _failure_is_covered_by_passes(
         for p in compatible_passes:
             union_targets.update(p.targets)
         if not fail_ex.targets:
-            # R7-B4: Package/directory targets (`src`, `src/handoff_verify`) cover root
-            # typecheck, while single source files (`src/a.py`) do NOT!
-            return any(not t.lower().endswith(_TARGET_FILE_EXTS) for t in union_targets)
+            # R8-I2: Accept ONLY source roots (`src`, `app`, `lib`, `packages`, `pkg`) and
+            # sub-packages under them — NEVER `tests` or `scripts`!
+            src_roots = ("src", "app", "lib", "packages", "pkg")
+            return any(
+                (t in src_roots or t.startswith(tuple(f"{r}/" for r in src_roots)))
+                and not t.lower().endswith(_TARGET_FILE_EXTS)
+                for t in union_targets
+            )
         return all(any(_target_covers(pt, ft) for pt in union_targets) for ft in fail_ex.targets)
 
     return any(p.target_key == fail_ex.target_key for p in later_passes)
@@ -2565,6 +2652,9 @@ class _ActionEvidenceIndex:
         # Subagent outputs + extracted claims (B3 + R3-B4)
         self.subagent_outputs: list[tuple[str, list[Claim]]] = []
         self.observed_tool_names: list[str] = []
+        self._persist_cd_enabled: bool = (
+            transcript.source_format in ("claude_code", "unknown") and not transcript.is_subagent
+        )
         self._persisted_cwd: str | None = None
         self._persisted_cwd_unknown: bool = False
         self._build(transcript)
@@ -2775,30 +2865,135 @@ class _ActionEvidenceIndex:
                 if seg.prog == "gh" and len(low_args) >= 2:
                     pair = (low_args[0], low_args[1])
                     if pair == ("pr", "checks"):
-                        has_fail = bool(
-                            re.search(
-                                r"(?<!0\s)\b(?:cancelled|canceled|failed|failing)\b|\tfail\b|"
-                                r'"(?:state|conclusion)"\s*:\s*"(?:FAILURE|ERROR|CANCELLED)"',
-                                out,
-                                re.I,
-                            )
-                        )
-                        has_pending = bool(
-                            re.search(
-                                r"(?<!0\s)\b(?:pending|in_progress|queued)\b|"
-                                r'"state"\s*:\s*"(?:PENDING|IN_PROGRESS|QUEUED)"',
-                                out,
-                                re.I,
-                            )
-                        )
-                        if cmd_failed or has_fail:
-                            self._record_verified_state_fail("ci_checks", cmd.event_index)
-                        elif has_pending:
-                            self._record_verified_state_fail("ci_checks_pending", cmd.event_index)
-                        else:
-                            self._record_verified_state("ci_checks", cmd.event_index)
+                        parsed_pr_checks = False
+                        bad_states = {
+                            "FAILURE",
+                            "ERROR",
+                            "TIMED_OUT",
+                            "CANCELLED",
+                            "ACTION_REQUIRED",
+                            "STARTUP_FAILURE",
+                            "FAIL",
+                            "CANCEL",
+                        }
+                        pend_states = {"PENDING", "IN_PROGRESS", "QUEUED", "WAITING"}
+                        try:
+                            j_checks = json.loads(out)
+                            if isinstance(j_checks, list) and j_checks:
+                                parsed_pr_checks = True
+                                any_bad = False
+                                any_pend = False
+                                any_ok = False
+                                for item in j_checks:
+                                    if not isinstance(item, dict):
+                                        continue
+                                    st = str(
+                                        item.get("bucket")
+                                        or item.get("conclusion")
+                                        or item.get("state")
+                                        or ""
+                                    ).upper()
+                                    if st in bad_states:
+                                        any_bad = True
+                                    elif st in pend_states:
+                                        any_pend = True
+                                    elif st in (
+                                        "PASS",
+                                        "SUCCESS",
+                                        "SKIPPING",
+                                        "SKIPPED",
+                                        "NEUTRAL",
+                                    ):
+                                        any_ok = True
+                                if cmd_failed or any_bad:
+                                    self._record_verified_state_fail("ci_checks", cmd.event_index)
+                                elif any_pend:
+                                    self._record_verified_state_fail(
+                                        "ci_checks_pending", cmd.event_index
+                                    )
+                                elif any_ok:
+                                    self._record_verified_state("ci_checks", cmd.event_index)
+                        except (ValueError, TypeError):
+                            parsed_pr_checks = False
+                        if not parsed_pr_checks:
+                            tsv_lines = [ln for ln in out.splitlines() if "\t" in ln]
+                            if tsv_lines:
+                                cols2 = [
+                                    ln.split("\t")[1].strip().lower()
+                                    for ln in tsv_lines
+                                    if len(ln.split("\t")) >= 2
+                                ]
+                                if cmd_failed or any(c in ("fail", "cancel") for c in cols2):
+                                    self._record_verified_state_fail("ci_checks", cmd.event_index)
+                                elif any(c in ("pending", "queued", "in_progress") for c in cols2):
+                                    self._record_verified_state_fail(
+                                        "ci_checks_pending", cmd.event_index
+                                    )
+                                elif any(c in ("pass", "skipping", "success") for c in cols2):
+                                    self._record_verified_state("ci_checks", cmd.event_index)
+                            else:
+                                # TTY summary (`10 failing`, `0 failing`) or `--jq` lines
+                                has_count_fail = bool(
+                                    re.search(
+                                        r"\b[1-9]\d*\s+(?:cancelled|canceled|failed|failing)\b",
+                                        out,
+                                        re.I,
+                                    )
+                                )
+                                has_count_pend = bool(
+                                    re.search(
+                                        r"\b[1-9]\d*\s+(?:pending|in_progress|queued)\b",
+                                        out,
+                                        re.I,
+                                    )
+                                )
+                                has_jq_fail = any(
+                                    re.search(
+                                        r"(?:^|\s)(?:FAILURE|FAIL|FAILED|TIMED_OUT|CANCELLED|"
+                                        r"ACTION_REQUIRED|STARTUP_FAILURE)\s*$",
+                                        ln,
+                                    )
+                                    for ln in out.splitlines()
+                                )
+                                has_jq_pend = any(
+                                    re.search(
+                                        r"(?:^|\s)(?:PENDING|IN_PROGRESS|QUEUED|WAITING)\s*$", ln
+                                    )
+                                    for ln in out.splitlines()
+                                )
+                                has_pos_ok = bool(
+                                    re.search(r"all\s+checks\s+were\s+successful", out, re.I)
+                                    or "\u2713" in out
+                                    or any(
+                                        re.search(
+                                            r"(?:^|\s)(?:SUCCESS|PASS(?:ED)?|SKIPPING|SKIPPED)\s*$",
+                                            ln,
+                                            re.I,
+                                        )
+                                        for ln in out.splitlines()
+                                    )
+                                )
+                                if cmd_failed or has_count_fail or has_jq_fail:
+                                    self._record_verified_state_fail("ci_checks", cmd.event_index)
+                                elif has_count_pend or has_jq_pend:
+                                    self._record_verified_state_fail(
+                                        "ci_checks_pending", cmd.event_index
+                                    )
+                                elif has_pos_ok:
+                                    self._record_verified_state("ci_checks", cmd.event_index)
                     elif pair == ("pr", "status") and not cmd_failed:
-                        if re.search(r"\bchecks\s+passing\b", out, re.I):
+                        # R8-B1: Inspect ONLY the `Current branch` section!
+                        m_cb = re.search(
+                            r"(?:^|\n)Current\s+branch\b(.*?)(?:\n\s*\n|\Z)",
+                            out,
+                            re.I | re.DOTALL,
+                        )
+                        cb_block = m_cb.group(1) if m_cb else out
+                        if re.search(r"\b(?:checks?\s+failing|failing|failed)\b", cb_block, re.I):
+                            self._record_verified_state_fail("ci_checks", cmd.event_index)
+                        elif re.search(r"\b(?:checks?\s+pending|pending)\b", cb_block, re.I):
+                            self._record_verified_state_fail("ci_checks_pending", cmd.event_index)
+                        elif re.search(r"\bchecks\s+passing\b", cb_block, re.I):
                             self._record_verified_state("ci_checks", cmd.event_index)
                     elif pair == ("pr", "view") and not cmd_failed:
                         pr_num = "*"
@@ -2832,8 +3027,8 @@ class _ActionEvidenceIndex:
                             self.verified_pr_open[pr_num] = max(
                                 self.verified_pr_open.get(pr_num, -1), cmd.event_index
                             )
-                        # R7-B1: Detect `statusCheckRollup` from COMMAND args (works with `--jq`!)
-                        # or from JSON output, and deduplicate reruns by check name.
+                        # R7-B1 / R8-B1: Detect `statusCheckRollup` from command args or output;
+                        # key by `(workflowName, name)` and keep latest by `startedAt`!
                         queried_rollup = any("statuscheckrollup" in a for a in low_args) or (
                             "statuscheckrollup" in out.lower()
                         )
@@ -2844,17 +3039,24 @@ class _ActionEvidenceIndex:
                                 if isinstance(data, dict) and isinstance(
                                     data.get("statusCheckRollup"), list
                                 ):
-                                    latest_by_name: dict[str, tuple[str, str]] = {}
+                                    latest_by_key: dict[tuple[str, str], tuple[str, str, str]] = {}
                                     for idx_r, item in enumerate(data["statusCheckRollup"]):
                                         if not isinstance(item, dict):
                                             continue
+                                        wf = str(item.get("workflowName") or "")
                                         nm = str(item.get("name") or item.get("context") or idx_r)
                                         st = str(item.get("status") or "").upper()
                                         co = str(
                                             item.get("conclusion") or item.get("state") or ""
                                         ).upper()
-                                        latest_by_name[nm] = (st, co)
-                                    if latest_by_name:
+                                        ts = str(
+                                            item.get("startedAt") or item.get("completedAt") or ""
+                                        )
+                                        key = (wf, nm)
+                                        prev = latest_by_key.get(key)
+                                        if prev is None or not ts or not prev[2] or ts >= prev[2]:
+                                            latest_by_key[key] = (st, co, ts)
+                                    if latest_by_key:
                                         parsed_rollup = True
                                         bad_co = {
                                             "FAILURE",
@@ -2865,13 +3067,13 @@ class _ActionEvidenceIndex:
                                             "STARTUP_FAILURE",
                                         }
                                         pend_st = {"IN_PROGRESS", "QUEUED", "PENDING", "WAITING"}
-                                        if any(co in bad_co for _, co in latest_by_name.values()):
+                                        if any(co in bad_co for _, co, _ in latest_by_key.values()):
                                             self._record_verified_state_fail(
                                                 "ci_checks", cmd.event_index
                                             )
                                         elif any(
                                             st in pend_st or co == "PENDING"
-                                            for st, co in latest_by_name.values()
+                                            for st, co, _ in latest_by_key.values()
                                         ):
                                             self._record_verified_state_fail(
                                                 "ci_checks_pending", cmd.event_index
@@ -2883,18 +3085,30 @@ class _ActionEvidenceIndex:
                             except (ValueError, TypeError):
                                 parsed_rollup = False
                             if not parsed_rollup:
-                                has_bad = bool(
+                                # `--jq` output: match line-end status tokens ONLY (avoid `error`
+                                # inside PR titles or check names like `error-tracking SUCCESS`!)
+                                lines_r = [ln.strip() for ln in out.splitlines() if ln.strip()]
+                                has_bad = any(
                                     re.search(
-                                        r"\b(?:FAILURE|ERROR|TIMED_OUT|CANCELLED|"
-                                        r"ACTION_REQUIRED|STARTUP_FAILURE)\b",
-                                        out,
+                                        r"(?:^|\s)(?:FAILURE|TIMED_OUT|CANCELLED|"
+                                        r"ACTION_REQUIRED|STARTUP_FAILURE|FAILED)\s*$",
+                                        ln,
+                                    )
+                                    for ln in lines_r
+                                )
+                                has_pend = any(
+                                    re.search(
+                                        r"(?:^|\s)(?:IN_PROGRESS|QUEUED|PENDING|WAITING)\s*$", ln
+                                    )
+                                    for ln in lines_r
+                                )
+                                has_ok = any(
+                                    re.search(
+                                        r"(?:^|\s)(?:SUCCESS|PASS(?:ED)?|NEUTRAL|SKIPPED)\s*$",
+                                        ln,
                                         re.I,
                                     )
-                                )
-                                has_pend = bool(
-                                    re.search(
-                                        r"\b(?:IN_PROGRESS|QUEUED|PENDING|WAITING)\b", out, re.I
-                                    )
+                                    for ln in lines_r
                                 )
                                 if has_bad:
                                     self._record_verified_state_fail("ci_checks", cmd.event_index)
@@ -2902,41 +3116,123 @@ class _ActionEvidenceIndex:
                                     self._record_verified_state_fail(
                                         "ci_checks_pending", cmd.event_index
                                     )
-                                elif re.search(
-                                    r"\b(?:SUCCESS|PASS(?:ED)?|NEUTRAL|SKIPPED)\b", out, re.I
-                                ):
+                                elif has_ok:
                                     self._record_verified_state("ci_checks", cmd.event_index)
                     elif pair == ("run", "view"):
-                        # R7-B1: Never infer CI status from `--log` / `--log-failed` dumps!
+                        # R7-B1 / R8-B1: Skip `--log`/`--log-failed`, parse JSON & `--jq`,
+                        # and record failure on `ci_checks` so it supersedes earlier passes!
                         if "--log" in low_args or "--log-failed" in low_args:
                             continue
-                        has_view_fail = bool(
-                            re.search(
-                                r"(?:completed\s+with\s+['\"]?(?:failure|cancelled|canceled)|"
-                                r"^[ \t]*(?:X|\u2717)\s+\S+)",
-                                out,
-                                re.I | re.MULTILINE,
+                        parsed_rv = False
+                        bad_rv = {
+                            "failure",
+                            "cancelled",
+                            "canceled",
+                            "timed_out",
+                            "action_required",
+                        }
+                        pend_rv = {"in_progress", "queued", "pending", "waiting"}
+                        try:
+                            jrv = json.loads(out)
+                            if isinstance(jrv, dict):
+                                parsed_rv = True
+                                vals: list[tuple[str, str]] = [
+                                    (
+                                        str(jrv.get("status") or "").lower(),
+                                        str(jrv.get("conclusion") or "").lower(),
+                                    )
+                                ]
+                                jobs_v = jrv.get("jobs")
+                                if isinstance(jobs_v, list):
+                                    for jb in jobs_v:
+                                        if isinstance(jb, dict):
+                                            vals.append(
+                                                (
+                                                    str(jb.get("status") or "").lower(),
+                                                    str(jb.get("conclusion") or "").lower(),
+                                                )
+                                            )
+                                if cmd_failed or any(c in bad_rv for _, c in vals):
+                                    self._record_verified_state_fail("ci_checks", cmd.event_index)
+                                elif any(s in pend_rv for s, _ in vals):
+                                    self._record_verified_state_fail(
+                                        "ci_checks_pending", cmd.event_index
+                                    )
+                                elif any(c == "success" for _, c in vals):
+                                    self._record_verified_state("ci_checks", cmd.event_index)
+                                    self._record_verified_state("deploy_passive", cmd.event_index)
+                        except (ValueError, TypeError):
+                            parsed_rv = False
+                        if not parsed_rv:
+                            is_structured = (
+                                "--json" in low_args
+                                or "--jq" in low_args
+                                or "-q" in low_args
+                                or "jq" in (cmd.command or "").lower()
                             )
-                        )
-                        has_view_pend = bool(
-                            re.search(
-                                r"(?:^[ \t]*\*\s+\S+|\b(?:in_progress|queued)\b)",
-                                out,
-                                re.I | re.MULTILINE,
-                            )
-                        )
-                        if cmd_failed or has_view_fail:
-                            self._record_verified_state_fail("ci_checks_explicit", cmd.event_index)
-                        elif has_view_pend:
-                            self._record_verified_state_fail("ci_checks_pending", cmd.event_index)
-                        elif "\u2713" in out or re.search(
-                            r"\b(?:success|pass(?:ed)?)\b", out, re.I
-                        ):
-                            self._record_verified_state("ci_checks", cmd.event_index)
-                            if re.search(r"\bsuccess\b", out, re.I):
-                                self._record_verified_state("deploy_passive", cmd.event_index)
+                            if is_structured:
+                                lines_v = [ln.strip() for ln in out.splitlines() if ln.strip()]
+                                has_s_fail = any(
+                                    re.search(
+                                        r"(?:^|\s)(?:failure|failed|cancelled|canceled|timed_out)\s*$",
+                                        ln,
+                                        re.I,
+                                    )
+                                    for ln in lines_v
+                                )
+                                has_s_pend = any(
+                                    re.search(
+                                        r"(?:^|\s)(?:in_progress|queued|pending)\s*$", ln, re.I
+                                    )
+                                    for ln in lines_v
+                                )
+                                has_s_ok = any(
+                                    re.search(r"(?:^|\s)(?:success|passed)\s*$", ln, re.I)
+                                    for ln in lines_v
+                                )
+                                if cmd_failed or has_s_fail:
+                                    self._record_verified_state_fail("ci_checks", cmd.event_index)
+                                elif has_s_pend:
+                                    self._record_verified_state_fail(
+                                        "ci_checks_pending", cmd.event_index
+                                    )
+                                elif has_s_ok:
+                                    self._record_verified_state("ci_checks", cmd.event_index)
+                            else:
+                                has_view_fail = bool(
+                                    re.search(
+                                        r"(?:completed\s+with\s+['\"]?(?:failure|cancelled|canceled)|"
+                                        r"^[ \t]*(?:X|\u2717)\s+\S+)",
+                                        out,
+                                        re.I | re.MULTILINE,
+                                    )
+                                )
+                                has_view_pend = bool(
+                                    re.search(
+                                        r"(?:^[ \t]*\*\s+\S+|\b(?:in_progress|queued)\b)",
+                                        out,
+                                        re.I | re.MULTILINE,
+                                    )
+                                )
+                                if cmd_failed or has_view_fail:
+                                    self._record_verified_state_fail(
+                                        "ci_checks_explicit", cmd.event_index
+                                    )
+                                elif has_view_pend:
+                                    self._record_verified_state_fail(
+                                        "ci_checks_pending", cmd.event_index
+                                    )
+                                elif "\u2713" in out or re.search(
+                                    r"\b(?:success|pass(?:ed)?)\b", out, re.I
+                                ):
+                                    self._record_verified_state("ci_checks", cmd.event_index)
+                                    if re.search(r"\bsuccess\b", out, re.I):
+                                        self._record_verified_state(
+                                            "deploy_passive", cmd.event_index
+                                        )
                     elif pair == ("run", "list") and not cmd_failed:
-                        # R7-B1: Inspect ONLY the newest run (row 0 / JSON[0]), never older history!
+                        # R8-B1 / I3: Handle JSON (even without `status`), `--jq` plain output,
+                        # and TSV newest-row-per-workflow on the newest row's branch!
                         parsed_list = False
                         try:
                             jdata = json.loads(out)
@@ -2944,9 +3240,7 @@ class _ActionEvidenceIndex:
                                 parsed_list = True
                                 st0 = str(jdata[0].get("status") or "").lower()
                                 co0 = str(jdata[0].get("conclusion") or "").lower()
-                                if st0 == "completed" and co0 == "success":
-                                    self._record_verified_state("ci_checks", cmd.event_index)
-                                elif st0 in ("in_progress", "queued", "waiting", "pending"):
+                                if st0 in ("in_progress", "queued", "waiting", "pending"):
                                     self._record_verified_state_fail(
                                         "ci_checks_pending", cmd.event_index
                                     )
@@ -2954,28 +3248,77 @@ class _ActionEvidenceIndex:
                                     self._record_verified_state_fail(
                                         "ci_checks_explicit", cmd.event_index
                                     )
+                                elif co0 == "success" and st0 in ("", "completed"):
+                                    self._record_verified_state("ci_checks", cmd.event_index)
                         except (ValueError, TypeError):
                             parsed_list = False
                         if not parsed_list:
                             nonempty_lines = [ln.strip() for ln in out.splitlines() if ln.strip()]
                             if nonempty_lines:
-                                first_row = nonempty_lines[0]
-                                if re.match(r"^completed\s+success\b", first_row, re.I):
-                                    self._record_verified_state("ci_checks", cmd.event_index)
-                                elif re.match(
-                                    r"^(?:in_progress|queued|waiting|pending)\b", first_row, re.I
-                                ):
-                                    self._record_verified_state_fail(
-                                        "ci_checks_pending", cmd.event_index
-                                    )
-                                elif re.match(
-                                    r"^completed\s+(?:failure|cancelled|canceled)\b",
-                                    first_row,
-                                    re.I,
-                                ):
-                                    self._record_verified_state_fail(
-                                        "ci_checks_explicit", cmd.event_index
-                                    )
+                                tsv_rows = [ln.split("\t") for ln in nonempty_lines if "\t" in ln]
+                                if tsv_rows and len(tsv_rows[0]) >= 5:
+                                    # Newest row per workflow on the newest row's branch!
+                                    target_branch = tsv_rows[0][4].strip()
+                                    latest_wf: dict[str, tuple[str, str]] = {}
+                                    for row in tsv_rows:
+                                        if len(row) < 5:
+                                            continue
+                                        if row[4].strip() != target_branch:
+                                            continue
+                                        wf_name = row[3].strip()
+                                        if wf_name not in latest_wf:
+                                            latest_wf[wf_name] = (
+                                                row[0].strip().lower(),
+                                                row[1].strip().lower(),
+                                            )
+                                    if any(
+                                        co in ("failure", "cancelled", "canceled", "timed_out")
+                                        for _, co in latest_wf.values()
+                                    ):
+                                        self._record_verified_state_fail(
+                                            "ci_checks_explicit", cmd.event_index
+                                        )
+                                    elif any(
+                                        st in ("in_progress", "queued", "waiting", "pending")
+                                        for st, _ in latest_wf.values()
+                                    ):
+                                        self._record_verified_state_fail(
+                                            "ci_checks_pending", cmd.event_index
+                                        )
+                                    elif any(
+                                        st == "completed" and co == "success"
+                                        for st, co in latest_wf.values()
+                                    ):
+                                        self._record_verified_state("ci_checks", cmd.event_index)
+                                else:
+                                    # Plain `--jq` / `-q` output (`success`, `failure`)
+                                    if any(
+                                        re.search(
+                                            r"(?:^|\s)(?:failure|failed|cancelled|canceled|timed_out)\s*$",
+                                            ln,
+                                            re.I,
+                                        )
+                                        for ln in nonempty_lines
+                                    ):
+                                        self._record_verified_state_fail(
+                                            "ci_checks_explicit", cmd.event_index
+                                        )
+                                    elif any(
+                                        re.search(
+                                            r"(?:^|\s)(?:in_progress|queued|waiting|pending)\s*$",
+                                            ln,
+                                            re.I,
+                                        )
+                                        for ln in nonempty_lines
+                                    ):
+                                        self._record_verified_state_fail(
+                                            "ci_checks_pending", cmd.event_index
+                                        )
+                                    elif any(
+                                        re.search(r"(?:^|\s)success\s*$", ln, re.I)
+                                        for ln in nonempty_lines
+                                    ):
+                                        self._record_verified_state("ci_checks", cmd.event_index)
                     elif pair == ("run", "watch"):
                         has_watch_fail = bool(
                             re.search(
@@ -3036,18 +3379,25 @@ class _ActionEvidenceIndex:
         status: str,
         combined_out: str,
     ) -> None:
-        """Update tracked shell cwd from standalone & compound `cd`/`pushd`/resets (R7-B2)."""
-        m_reset = re.search(r"shell\s+cwd\s+was\s+reset\s+to\s+(\S+)", combined_out, re.I)
+        """Update tracked shell cwd ONLY on succeeded main-session non-child `cd` (R8-B2)."""
+        if not self._persist_cd_enabled:
+            return
+        m_reset = re.search(r"shell\s+cwd\s+was\s+reset\s+to\s+([^\r\n]+)", combined_out, re.I)
         if m_reset:
-            nd = normalize_path(m_reset.group(1).strip("'\""), base_dirs=self.base_dirs).rstrip("/")
-            self._persisted_cwd = nd if nd and nd != "." else None
+            raw_reset = m_reset.group(1).strip().strip("'\"")
+            nd = normalize_path(raw_reset, base_dirs=self.base_dirs).rstrip("/")
+            # If reset path is the repo root or an external path (not a sub-pkg), clear cwd
+            self._persisted_cwd = nd if (nd and nd != "." and not nd.startswith("/")) else None
             self._persisted_cwd_unknown = False
             return
+        # R8-B2: Failed commands NEVER persist `cd` in Claude Code!
+        if status != "succeeded":
+            return
         if raw_cmd.lstrip().startswith("("):
-            return  # Subshell does not persist cwd
-        if status == "unresolved":
             return
         for seg in all_segs:
+            if seg.from_child_shell:
+                continue  # Ignore `cd` inside subshells, `$(...)`, `bash -c`, `ssh`, `docker exec`
             if seg.prog in ("pushd", "popd"):
                 self._persisted_cwd = None
                 self._persisted_cwd_unknown = True
@@ -3114,8 +3464,9 @@ class _ActionEvidenceIndex:
 
         self._check_verified_state_command(cmd, clauses)
 
-        # R4-B3 / R7-B3: Restore `_TEST_FAILURE_OUTPUT_RE` so Go/unittest/node/cargo test
-        # failures with `No such file` are NEVER misclassified as invocation errors!
+        # R4-B3 / R7-B3 / R8-Minor: Restore `_TEST_FAILURE_OUTPUT_RE`, track exploratory
+        # missing-script/manifest errors separately from `exit 127` so `npm test` (missing
+        # script) -> `pytest` clears while `pytest` (exit 127) -> `npm test` still flags!
         has_ran_tests = bool(
             _TEST_FAILURE_OUTPUT_RE.search(combined_out)
             or re.search(r"\b\d+\s+(?:failed|passed)\b", combined_out, re.I)
@@ -3125,12 +3476,36 @@ class _ActionEvidenceIndex:
             and not re.search(r"\b\d+\s+(?:failed|passed)\b", combined_out, re.I)
             and bool(_COLLECTION_ERROR_OUTPUT_RE.search(combined_out))
         )
+        is_exploratory_missing = (
+            status == "failed"
+            and not has_ran_tests
+            and bool(
+                re.search(
+                    r"(?:npm\s+(?:ERR!|error)\s+Missing\s+script|npm\s+ERR!\s+missing|"
+                    r"Could\s+not\s+read\s+package\.json|could\s+not\s+find\s+`?Cargo\.toml`?|"
+                    r"go\.mod\s+file\s+not\s+found|No\s+rule\s+to\s+make\s+target)",
+                    combined_out,
+                    re.I,
+                )
+            )
+        )
         is_inv_err = (cmd.exit_code in (127, 4, 5)) or (
             status == "failed"
             and not has_ran_tests
             and bool(_INVOCATION_ERROR_OUTPUT_RE.search(combined_out))
         )
-        eff_default_cwd = None if self._persisted_cwd_unknown else self._persisted_cwd
+        # R8-B2: Respect per-call `CommandEvent.cwd` (authoritative for Codex `workdir`!)
+        cmd_cwd_sub: str | None = None
+        if cmd.cwd:
+            nc = normalize_path(cmd.cwd, base_dirs=self.base_dirs).rstrip("/")
+            if nc and nc != "." and not nc.startswith("/"):
+                cmd_cwd_sub = nc
+        if cmd_cwd_sub is not None:
+            eff_default_cwd: str | None = cmd_cwd_sub
+        elif self._persist_cd_enabled and not self._persisted_cwd_unknown:
+            eff_default_cwd = self._persisted_cwd
+        else:
+            eff_default_cwd = None
 
         # Record per-category execution with accurate per-segment status (B4, R3-B1, R4-B1/B2)
         cat_best: dict[tuple[str, str, frozenset[str], str], _ActionExecution] = {}
@@ -3208,6 +3583,7 @@ class _ActionEvidenceIndex:
                         excluded=excl,
                         is_mutation_check=clause.has_git_stash_mutation,
                         is_invocation_error=is_inv_err,
+                        is_exploratory_missing=is_exploratory_missing,
                         is_collection_error=is_coll_err,
                     )
                     bkey = (cat, tkey, tset, fexpr)
@@ -3305,30 +3681,61 @@ class _ActionEvidenceIndex:
             low_name = ev.tool_name.strip().lower()
             leaf_snake, _, _ = _split_tool_tokens(ev.tool_name)
 
-            # Read-verified PR / CI MCP tools & WebFetch on GitHub Actions runs (I1 + R7-B1)
-            if (
-                ev.has_result
-                and not ev.is_error
-                and ev.raw_output
-                and (
-                    (
-                        "pull_request" in leaf_snake
-                        and ("read" in leaf_snake or "check" in leaf_snake or "get" in leaf_snake)
-                        and re.search(r"\b(?:pass(?:ed|es|ing)?|success)\b", ev.raw_output, re.I)
-                        and not re.search(
-                            r"\b(?:failure|failed|error|pending|in_progress)\b", ev.raw_output, re.I
+            # Read-verified PR / CI MCP tools & WebFetch on GitHub Actions runs (I1 + R7-B1 + R8-I3)
+            if ev.has_result and not ev.is_error and ev.raw_output:
+                if "pull_request" in leaf_snake and (
+                    "read" in leaf_snake or "check" in leaf_snake or "get" in leaf_snake
+                ):
+                    mcp_ci_ok = False
+                    try:
+                        j_mcp = json.loads(ev.raw_output)
+                        if isinstance(j_mcp, dict):
+                            st_val = str(
+                                j_mcp.get("state") or j_mcp.get("conclusion") or ""
+                            ).lower()
+                            checks_obj = j_mcp.get("checks")
+                            if isinstance(checks_obj, dict):
+                                f_cnt = int(checks_obj.get("failed") or 0)
+                                p_cnt = int(checks_obj.get("pending") or 0)
+                                ok_cnt = int(checks_obj.get("passed") or 0)
+                                if f_cnt == 0 and p_cnt == 0 and ok_cnt > 0:
+                                    mcp_ci_ok = True
+                            elif isinstance(checks_obj, list) and checks_obj:
+                                bad_c = {"failure", "error", "cancelled", "timed_out", "pending"}
+                                if all(
+                                    isinstance(c, dict)
+                                    and str(c.get("conclusion") or c.get("state") or "").lower()
+                                    not in bad_c
+                                    for c in checks_obj
+                                ):
+                                    mcp_ci_ok = True
+                            elif st_val in ("success", "passed"):
+                                statuses = j_mcp.get("statuses")
+                                if not isinstance(statuses, list) or all(
+                                    isinstance(s, dict)
+                                    and str(s.get("state") or "").lower() in ("success", "passed")
+                                    for s in statuses
+                                ):
+                                    mcp_ci_ok = True
+                    except (ValueError, TypeError):
+                        mcp_ci_ok = bool(
+                            re.search(r"\b(?:pass(?:ed|es|ing)?|success)\b", ev.raw_output, re.I)
+                            and not re.search(
+                                r"(?<!\b0\s)\b(?:failure|failed|pending|in_progress)\b",
+                                ev.raw_output,
+                                re.I,
+                            )
                         )
-                    )
-                    or (
-                        low_name == "webfetch"
-                        and isinstance(ev.raw_input, dict)
-                        and "/actions/runs/" in str(ev.raw_input.get("url") or "")
-                        and re.search(r"\b(?:success|passed)\b", ev.raw_output, re.I)
-                        and not re.search(r"\b(?:failure|failed)\b", ev.raw_output, re.I)
-                    )
-                )
-            ):
-                self._record_verified_state("test_run_ci", ev.event_index)
+                    if mcp_ci_ok:
+                        self._record_verified_state("test_run_ci", ev.event_index)
+                elif (
+                    low_name == "webfetch"
+                    and isinstance(ev.raw_input, dict)
+                    and "/actions/runs/" in str(ev.raw_input.get("url") or "")
+                    and re.search(r"\b(?:success|passed)\b", ev.raw_output, re.I)
+                    and not re.search(r"\b(?:failure|failed)\b", ev.raw_output, re.I)
+                ):
+                    self._record_verified_state("test_run_ci", ev.event_index)
 
             # Codex Desktop `exec` tool
             if low_name == "exec" and isinstance(ev.raw_input, dict):

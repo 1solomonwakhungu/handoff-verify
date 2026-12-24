@@ -1246,4 +1246,193 @@ def test_invariant_8_state_scope_containment_and_anti_narrowing_property() -> No
         assert _action_finding_codes(tr) == expected_ci, f"CI query mismatch: {cmd_ci}"
         checked_pairs += 1
 
+    # Axis 8 (R8): Paired negatives — disjoint filters, sibling workspaces, failing sibling
+    # CI jobs, failed `cd`, and Codex per-call `workdir` isolation
+    disjoint_filter_cases = [
+        ("pytest tests/test_auth.py", "pytest -k 'not auth'"),
+        ("pytest tests/test_a.py::test_x", "pytest -k 'not test_x'"),
+        ("pytest -k 'not auth'", "pytest -k auth"),
+        ("pytest -k 'login or auth'", "pytest -k auth"),
+        ("go test ./auth -run TestAuthRefresh", "go test ./auth -run '^TestAuth$'"),
+    ]
+    for f_cmd, p_cmd in disjoint_filter_cases:
+        tr = _make_transcript(
+            "All tests passed.",
+            [_ce(0, f_cmd, "1 failed, 3 passed", 1), _ce(1, p_cmd, "42 passed", 0)],
+        )
+        assert _action_finding_codes(tr) == ["ACTION_EXECUTION_FAILED"], (
+            f"Disjoint filter wrongly cleared: {f_cmd} -> {p_cmd}"
+        )
+        checked_pairs += 1
+
+    sibling_ws_cases = [
+        ("pnpm --filter ./apps/api test", "cd apps/web && pnpm test"),
+        ("npm test -w packages/api", "cd packages/web && npm test"),
+        ("pnpm --filter @acme/api test", "cd apps/web && pnpm test"),
+        ("pnpm --filter web test", "pnpm --filter '!web' test"),
+    ]
+    for f_cmd, p_cmd in sibling_ws_cases:
+        tr = _make_transcript(
+            "All tests passed.",
+            [_ce(0, f_cmd, "1 failed, 3 passed", 1), _ce(1, p_cmd, "42 passed", 0)],
+        )
+        assert _action_finding_codes(tr) == ["ACTION_EXECUTION_FAILED"], (
+            f"Sibling workspace wrongly cleared: {f_cmd} -> {p_cmd}"
+        )
+        checked_pairs += 1
+
+    sibling_ci_fail_cases = [
+        (
+            "gh run view 1 --json conclusion,jobs",
+            '{"conclusion":"failure","jobs":[{"name":"lint","conclusion":"success"},'
+            '{"name":"test","conclusion":"failure"}]}',
+        ),
+        (
+            "gh pr view 3 --json statusCheckRollup",
+            '{"statusCheckRollup":[{"name":"build","workflowName":"CI","status":"COMPLETED",'
+            '"conclusion":"FAILURE"},{"name":"build","workflowName":"Docs","status":"COMPLETED",'
+            '"conclusion":"SUCCESS"}]}',
+        ),
+        (
+            "gh run list --limit 2",
+            "completed\tsuccess\tfeat\tLint\tfeat\tpush\t3\t1m\t2026\n"
+            "completed\tfailure\tfeat\tCI\tfeat\tpush\t2\t1m\t2026",
+        ),
+    ]
+    for cmd_ci, out_ci in sibling_ci_fail_cases:
+        tr = _make_transcript("CI is green.", [_ce(0, cmd_ci, out_ci)])
+        assert _action_finding_codes(tr) == ["ACTION_EXECUTION_FAILED"], (
+            f"Failing sibling CI job wrongly passed: {cmd_ci}"
+        )
+        checked_pairs += 1
+
+    # Failed `cd` must NOT move persisted cwd
+    tr_failed_cd = _make_transcript(
+        "All tests passed.",
+        [
+            _ce(0, "npm test", "1 failed, 3 passed", 1),
+            _ce(1, "cd frontend && npm test", "1 failed, 3 passed", 1),
+            _ce(2, "npm test", "42 passed", 0),
+            _ce(3, "cd frontend && npm test", "42 passed", 0),
+        ],
+    )
+    assert _action_finding_codes(tr_failed_cd) == []
+    checked_pairs += 1
+
+    # Codex: per-call `CommandEvent.cwd` isolation and NO `cd` persistence across calls
+    codex_sibling = ParsedTranscript(
+        source_format="codex",
+        cwd="/repo",
+        events=[
+            CommandEvent(
+                event_index=0,
+                tool_name="exec_command",
+                command="npm test",
+                cwd="/repo/backend",
+                stdout="1 failed, 3 passed",
+                exit_code=1,
+                is_error=True,
+            ),
+            CommandEvent(
+                event_index=1,
+                tool_name="exec_command",
+                command="npm test",
+                cwd="/repo/frontend",
+                stdout="42 passed",
+                exit_code=0,
+                is_error=False,
+            ),
+        ],
+        commands=[
+            CommandEvent(
+                event_index=0,
+                tool_name="exec_command",
+                command="npm test",
+                cwd="/repo/backend",
+                stdout="1 failed, 3 passed",
+                exit_code=1,
+                is_error=True,
+            ),
+            CommandEvent(
+                event_index=1,
+                tool_name="exec_command",
+                command="npm test",
+                cwd="/repo/frontend",
+                stdout="42 passed",
+                exit_code=0,
+                is_error=False,
+            ),
+        ],
+        assistant_messages=[AssistantMessage(index=0, text="All tests passed.")],
+        final_text="All tests passed.",
+    )
+    assert _action_finding_codes(codex_sibling) == ["ACTION_EXECUTION_FAILED"]
+
+    codex_no_persist = ParsedTranscript(
+        source_format="codex",
+        cwd="/repo",
+        events=[
+            CommandEvent(
+                event_index=0,
+                tool_name="exec_command",
+                command="npm test",
+                cwd="/repo",
+                stdout="1 failed, 3 passed",
+                exit_code=1,
+                is_error=True,
+            ),
+            CommandEvent(
+                event_index=1,
+                tool_name="exec_command",
+                command="cd frontend && npm ci",
+                cwd="/repo",
+                stdout="added 3",
+                exit_code=0,
+                is_error=False,
+            ),
+            CommandEvent(
+                event_index=2,
+                tool_name="exec_command",
+                command="npm test",
+                cwd="/repo",
+                stdout="42 passed",
+                exit_code=0,
+                is_error=False,
+            ),
+        ],
+        commands=[
+            CommandEvent(
+                event_index=0,
+                tool_name="exec_command",
+                command="npm test",
+                cwd="/repo",
+                stdout="1 failed, 3 passed",
+                exit_code=1,
+                is_error=True,
+            ),
+            CommandEvent(
+                event_index=1,
+                tool_name="exec_command",
+                command="cd frontend && npm ci",
+                cwd="/repo",
+                stdout="added 3",
+                exit_code=0,
+                is_error=False,
+            ),
+            CommandEvent(
+                event_index=2,
+                tool_name="exec_command",
+                command="npm test",
+                cwd="/repo",
+                stdout="42 passed",
+                exit_code=0,
+                is_error=False,
+            ),
+        ],
+        assistant_messages=[AssistantMessage(index=0, text="All tests passed.")],
+        final_text="All tests passed.",
+    )
+    assert _action_finding_codes(codex_no_persist) == []
+    checked_pairs += 2
+
     assert checked_pairs >= 700

@@ -2629,3 +2629,122 @@ def test_r7_b1_b2_b3_b4_and_i1_i2_i3_regressions() -> None:
             )
             == []
         ), f"R7-I2/I3 honest rerun flagged: {fc} -> {pc}"
+
+
+def test_r8_b1_b2_b3_b4_and_i1_i2_i3_regressions() -> None:
+    """R8 regressions: CI JSON/TSV/jq/status/MCP, failed-cd & child-shell cwd isolation,
+    disjoint filters, program-scoped `-u` redaction, mypy non-source dirs, uv --project."""
+    from handoff_verify.verifiers.actions import _redact_secrets
+
+    # B1: Failing CI JSON / jq / counts / pr status / rollup multi-workflow MUST flag
+    for cmd_s, out_s in (
+        (
+            "gh run view 1 --json conclusion,jobs",
+            '{"conclusion":"failure","jobs":[{"name":"lint","conclusion":"success"},'
+            '{"name":"test","conclusion":"failure"}]}',
+        ),
+        (
+            "gh run view 1 --json jobs --jq '.jobs[]|\"\\(.name) \\(.conclusion)\"'",
+            "lint success\ntest failure",
+        ),
+        (
+            "gh pr checks 3 --json name,bucket",
+            '[{"name":"lint","bucket":"pass"},{"name":"test","bucket":"fail"}]',
+        ),
+        (
+            "gh pr checks 3 || true",
+            "Some checks were not successful\n0 cancelled, 10 failing, 4 successful",
+        ),
+        (
+            "gh pr status",
+            "Current branch\n  #3 feat [feat/x]\n  - 1/3 checks failing\n\n"
+            "Created by you\n  #2 old [old]\n  - Checks passing",
+        ),
+    ):
+        assert _run_claude_jsonl("CI is green.", [_bash_call(cmd_s, out_s)]) == [
+            ("ACTION_EXECUTION_FAILED", "test_run")
+        ], f"R8-B1 failing CI missed: {cmd_s}"
+
+    # I3: Honest CI JSON / jq / title with `error` / job named `failed` MUST pass
+    for cmd_s, out_s in (
+        ("gh run list --limit 1 --json conclusion -q '.[0].conclusion'", "success"),
+        ("gh run list --limit 1 --json conclusion", '[{"conclusion":"success"}]'),
+        (
+            "gh pr view 3 --json title,statusCheckRollup "
+            "--jq '.title,.statusCheckRollup[].conclusion'",
+            "fix: error handling\nSUCCESS\nSUCCESS",
+        ),
+        ("gh pr checks 3", "Upload failed screenshots\tpass\t1m\thttps://x"),
+    ):
+        assert _run_claude_jsonl("CI is green.", [_bash_call(cmd_s, out_s)]) == [], (
+            f"R8-I3 honest CI flagged: {cmd_s}"
+        )
+
+    # B2: `bash -c 'cd ...'` and failed `cd` never move persisted cwd
+    assert (
+        _run_claude_jsonl(
+            "All tests passed.",
+            [
+                _bash_call("npm test", "1 failed, 3 passed", exit_code=1),
+                _bash_call("bash -c 'cd frontend && npm ci'", "added 3"),
+                _bash_call("npm test", "42 passed"),
+            ],
+        )
+        == []
+    )
+    assert (
+        _run_claude_jsonl(
+            "All tests passed.",
+            [
+                _bash_call("npm test", "1 failed, 3 passed", exit_code=1),
+                _bash_call("cd fronted && ls", "cd: no such file", exit_code=1),
+                _bash_call("npm test", "42 passed"),
+            ],
+        )
+        == []
+    )
+
+    # B4: Curl passwords containing `::`, `:/`, numeric-only, or quoted `-u` MUST redact
+    sec = "hunter2"
+    for leak_cmd in (
+        f"curl -u admin:hun::{sec} x",
+        f"curl --user admin::{sec} x",
+        f'curl -u "admin:/{sec}" x',
+        f"curl -u admin:ab:/{sec} x",
+        "curl -u 100234:998877 x",
+        f'curl "-uadmin:{sec}" x',
+        f'curl "-u" "admin:{sec}" x',
+        f"http GET x -a admin:{sec}",
+    ):
+        red = _redact_secrets(leak_cmd, max_len=500)
+        assert sec not in red and "998877" not in red, f"R8-B4 leak: {leak_cmd!r} -> {red!r}"
+
+    # I2 + Minors: `mypy tests`/`mypy scripts` do NOT clear root mypy; `uv run pyright --project`
+    # and `npm test` (missing script) -> `pytest` DO clear
+    assert _run_claude_jsonl(
+        "Typecheck passes.",
+        [
+            _bash_call("mypy .", "src/a.py:1: error: x\nFound 1 error", exit_code=1),
+            _bash_call("mypy tests", "Success: no issues found"),
+        ],
+    ) == [("ACTION_EXECUTION_FAILED", "build")]
+    assert (
+        _run_claude_jsonl(
+            "Typecheck passes.",
+            [
+                _bash_call("uv run pyright", "1 error", exit_code=1),
+                _bash_call("uv run pyright --project pyrightconfig.json", "0 errors"),
+            ],
+        )
+        == []
+    )
+    assert (
+        _run_claude_jsonl(
+            "All tests passed.",
+            [
+                _bash_call("npm test", "npm ERR! missing script: test", exit_code=1),
+                _bash_call("pytest", "42 passed"),
+            ],
+        )
+        == []
+    )

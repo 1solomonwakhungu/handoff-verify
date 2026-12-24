@@ -599,6 +599,7 @@ class ParsedShellSegment:
     is_noop: bool = False
     active_subdir: str | None = None
     is_last_in_pipe: bool = True
+    from_child_shell: bool = False
 
 
 @dataclass(frozen=True)
@@ -1668,13 +1669,22 @@ def _parse_single_pipe_segment(
             out.extend(clause.segments)
 
     raw_tokens = _safe_shlex_split(raw_seg)
-    # Capture `uv --directory <dir>` / `uv run --directory <dir>` before stripping wrappers
+    # Capture `uv --directory <dir>` / `uv run --directory <dir>` ONLY before wrapped command
     if raw_tokens and posixpath.basename(raw_tokens[0]).lower() == "uv":
-        for ui, ut in enumerate(raw_tokens[1:], start=1):
-            if ut in ("--directory", "--project") and ui + 1 < len(raw_tokens):
+        sub_idx = _skip_wrapper_flags(
+            raw_tokens, 1, _UV_GLOBAL_VALUE_FLAGS, stop_at_double_dash=False
+        )
+        end_idx = (
+            _skip_wrapper_flags(raw_tokens, sub_idx + 1, _UV_RUN_VALUE_FLAGS)
+            if sub_idx < len(raw_tokens) and raw_tokens[sub_idx] == "run"
+            else sub_idx
+        )
+        for ui in range(1, min(end_idx, len(raw_tokens))):
+            ut = raw_tokens[ui]
+            if ut == "--directory" and ui + 1 < end_idx:
                 active_subdir = raw_tokens[ui + 1]
                 break
-            if ut.startswith(("--directory=", "--project=")):
+            if ut.startswith("--directory="):
                 active_subdir = ut.split("=", 1)[1]
                 break
 
@@ -1725,6 +1735,7 @@ def _parse_single_pipe_segment(
             is_noop=is_noop,
             active_subdir=active_subdir,
             is_last_in_pipe=is_last_in_pipe,
+            from_child_shell=(depth > 0),
         )
     )
     return out
@@ -1745,7 +1756,10 @@ def parse_shell_clauses(command: str, *, _depth: int = 0) -> list[ParsedShellCla
 
     for idx, raw_clause in enumerate(raw_clauses):
         trimmed_clause = raw_clause.strip()
+        clause_depth = _depth
         # Strip `(a; b) > log 2>&1` ONCE, then strip nested `(((pytest)))` in O(N) total time
+        if trimmed_clause.startswith("("):
+            clause_depth = max(clause_depth, 1)
         if trimmed_clause.startswith(("(", "{")) and not trimmed_clause.endswith((")", "}")):
             inner_list = _extract_subshell_and_substitution_bodies(trimmed_clause)
             if inner_list and inner_list[0] != trimmed_clause:
@@ -1753,6 +1767,8 @@ def parse_shell_clauses(command: str, *, _depth: int = 0) -> list[ParsedShellCla
         while (trimmed_clause.startswith("(") and trimmed_clause.endswith(")")) or (
             trimmed_clause.startswith("{") and trimmed_clause.endswith("}")
         ):
+            if trimmed_clause.startswith("("):
+                clause_depth = max(clause_depth, 1)
             inner = trimmed_clause[1:-1].strip()
             if not inner:
                 break
@@ -1760,7 +1776,7 @@ def parse_shell_clauses(command: str, *, _depth: int = 0) -> list[ParsedShellCla
         if ";" in trimmed_clause:
             sub_parts = _split_top_level_semicolons(trimmed_clause)
             if len(sub_parts) > 1:
-                for sub_cl in parse_shell_clauses(trimmed_clause, _depth=_depth + 1):
+                for sub_cl in parse_shell_clauses(trimmed_clause, _depth=clause_depth + 1):
                     clauses.append(sub_cl)
                 continue
 
@@ -1782,7 +1798,7 @@ def parse_shell_clauses(command: str, *, _depth: int = 0) -> list[ParsedShellCla
                 for p_idx, p_seg in enumerate(pipe_parts):
                     parsed = _parse_single_pipe_segment(
                         p_seg,
-                        depth=_depth,
+                        depth=clause_depth,
                         active_subdir=active_subdir,
                         is_last_in_pipe=(p_idx == len(pipe_parts) - 1),
                         raw_command=command,
