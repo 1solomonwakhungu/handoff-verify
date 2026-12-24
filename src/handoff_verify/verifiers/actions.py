@@ -5160,6 +5160,23 @@ _TABLE_META_COLS: frozenset[str] = frozenset(
         "exit code",
     }
 )
+_ROW_ID_COL_RE = re.compile(
+    r"\b(?:job|name|check|workflow|suite|step|platform|os|matrix|target|package|module|project|"
+    r"component|test|task|stage|env|environment|shard|arch|version|python|node)\b"
+)
+_ROW_META_COL_RE = re.compile(
+    r"\b(?:trigger(?:ed)?|actor|author|by|date|time|started?|ended?|finished|completed|"
+    r"duration|failed|passed|total|count)\b"
+)
+
+
+def _is_row_key_col(col: str, att_hdr: str) -> bool:
+    """Return True if column `col` identifies a distinct entity in an attempt table (R27-B1)."""
+    if len(col) > 80 or col in _TABLE_META_COLS or _ROW_META_COL_RE.search(col):
+        return False
+    if att_hdr in ("#", "run"):
+        return True
+    return bool(_ROW_ID_COL_RE.search(col)) and not re.search(r"\b(?:id|url|link)\b", col)
 
 
 def _parse_attempt_cell(cell: str) -> int | None:
@@ -5198,8 +5215,10 @@ def _preprocess_wf_tables(text: str) -> str:
             first_cells = _split_md_table_cells(body_lines[0]) if body_lines else []
             first_body_label = first_cells[0].strip("*` ").lower() if first_cells else ""
             first_body_val = first_cells[1].strip("*` ").lower() if len(first_cells) >= 2 else ""
-            is_metric_body = (
-                first_body_label in ("count", "total", "number", "#") or first_body_val == "0"
+            is_metric_body = first_body_label in ("count", "total", "number", "#") or (
+                first_body_val == "0"
+                and re.search(r"\b(?:jobs|steps|checks|tests|runs)$", first_body_label[-80:])
+                is not None
             )
             is_kv_status = (
                 len(hdr_cells) == 2
@@ -5219,7 +5238,7 @@ def _preprocess_wf_tables(text: str) -> str:
                 key_cols = [
                     ci
                     for ci, c in enumerate(hdr_cells)
-                    if ci != att_col and c not in _TABLE_META_COLS
+                    if ci != att_col and _is_row_key_col(c, hdr_cells[att_col])
                 ]
                 parsed_body: list[tuple[str, tuple[str, ...], int | None]] = []
                 max_att_by_key: dict[tuple[str, ...], int] = {}

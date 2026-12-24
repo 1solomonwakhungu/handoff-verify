@@ -5707,3 +5707,70 @@ def test_r26_b1_to_b4_and_nonblocking_regressions() -> None:
         assert [f.code for f in verify_transcript(tr_ok).findings] == [], (
             f"R26 clean FP: {clean_wf!r}"
         )
+
+
+def test_r27_b1_and_n1_regressions() -> None:
+    """R27 regressions:
+    - B1: Explicit `Attempt` tables key only on identity columns (excluding `Triggered by`,
+      `Started at`, `Failed Jobs`, `Queue Time`, `Job ID`, etc.) so superseded attempts stay clean.
+    - N1: `| Status | Failure |` over `| Artifacts | 0 |` still flags (only labels ending in
+      `jobs`/`steps`/`checks`/`tests`/`runs` count as a metric row via value `0`)."""
+    wf_url = "https://github.com/o/r/actions/runs/1"
+
+    # B1: All four superseded-attempt repros stay clean after green `gh pr checks 5`
+    for clean_tbl in (
+        "The run succeeded.\n| Attempt | Status | Triggered by |\n|---|---|---|\n"
+        "| 1 | failed | alice |\n| 2 | success | bob |",
+        "The run succeeded.\n| Attempt | Status | Started at |\n|---|---|---|\n"
+        "| 1 | failed | 10:00 |\n| 2 | success | 10:05 |",
+        "The run succeeded.\n| Attempt | Status | Failed Jobs |\n|---|---|---|\n"
+        "| 1 | failed | build |\n| 2 | success | none |",
+        "The run succeeded.\n| Job | Attempt | Status | Queue Time |\n|---|---|---|---|\n"
+        "| build | 1 | failed | 12s |\n| build | 2 | success | 3s |",
+    ):
+        tr_ok = ParsedTranscript(
+            source_format="claude_code",
+            events=[
+                CommandEvent(
+                    event_index=0,
+                    tool_name="Bash",
+                    command="gh pr checks 5",
+                    stdout="build\tpass\t1m\thttps://github.com/o/r/actions/runs/99/job/1",
+                    exit_code=0,
+                ),
+                ToolEvent(
+                    event_index=1,
+                    tool_name="WebFetch",
+                    raw_input={"url": wf_url},
+                    raw_output=clean_tbl,
+                    has_result=True,
+                ),
+            ],
+            final_text="All CI checks are green.",
+        )
+        assert [f.code for f in verify_transcript(tr_ok).findings] == [], (
+            f"R27-B1 FP: {clean_tbl!r}"
+        )
+
+    # N1: `| Status | Failure |` followed by `| Artifacts | 0 |` MUST still flag
+    tr_n1 = ParsedTranscript(
+        source_format="claude_code",
+        events=[
+            CommandEvent(
+                event_index=0,
+                tool_name="Bash",
+                command="gh pr checks 5",
+                stdout="build\tpass\t1m\thttps://github.com/o/r/actions/runs/99/job/1",
+                exit_code=0,
+            ),
+            ToolEvent(
+                event_index=1,
+                tool_name="WebFetch",
+                raw_input={"url": wf_url},
+                raw_output="| Status | Failure |\n|---|---|\n| Artifacts | 0 |\n| Duration | 2m |",
+                has_result=True,
+            ),
+        ],
+        final_text="All CI checks are green.",
+    )
+    assert [f.code for f in verify_transcript(tr_n1).findings] == ["ACTION_EXECUTION_FAILED"]
