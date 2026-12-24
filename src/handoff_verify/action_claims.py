@@ -917,8 +917,11 @@ def _extract_subshell_and_substitution_bodies(text: str) -> list[str]:
                     depth -= 1
                     if depth == 0:
                         tail = s[i + 1 :].strip()
-                        # Unwrap `(a; b)` AND `(a; b) > out.log 2>&1`
-                        if not tail or tail.startswith((">", "2>", "1>", "&>", "<")):
+                        # Unwrap `(a; b)` [redirects] ONLY when tail is purely redirects
+                        if not tail or (
+                            re.match(r"(?:\d*[<>]|&>)", tail)
+                            and len(_split_top_level_delims(tail, ("&&", "||", "|"))) == 1
+                        ):
                             inner = s[1:i].strip()
                             if inner:
                                 bodies.append(inner)
@@ -1653,6 +1656,7 @@ def _split_top_level_semicolons_with_bg(command: str) -> list[tuple[str, bool]]:
     in_bt = False
     escaped = False
     paren_depth = 0
+    param_brace_depth = 0
     sub_stack: list[tuple[bool, int]] = []
     i = 0
     n = len(command)
@@ -1668,6 +1672,11 @@ def _split_top_level_semicolons_with_bg(command: str) -> list[tuple[str, bool]]:
             escaped = True
             i += 1
             continue
+        # R14-NB4: `$$` is shell PID, never start of ANSI-C `$'...'`
+        if not in_sq and not in_bt and ch == "$" and i + 1 < n and command[i + 1] == "$":
+            buf.append("$$")
+            i += 2
+            continue
         if (
             not in_sq
             and not in_dq
@@ -1679,6 +1688,18 @@ def _split_top_level_semicolons_with_bg(command: str) -> list[tuple[str, bool]]:
             in_sq = True
             ansi_c_sq = True
             buf.append("$'")
+            i += 2
+            continue
+        if (
+            not in_sq
+            and not in_dq
+            and not in_bt
+            and ch == "$"
+            and i + 1 < n
+            and command[i + 1] == "{"
+        ):
+            param_brace_depth += 1
+            buf.append("${")
             i += 2
             continue
         if not in_sq and not in_bt and ch == "$" and i + 1 < n and command[i + 1] == "(":
@@ -1707,6 +1728,14 @@ def _split_top_level_semicolons_with_bg(command: str) -> list[tuple[str, bool]]:
                 i += 1
                 continue
         if not in_sq and not in_dq and not in_bt:
+            if param_brace_depth > 0:
+                if ch == "{":
+                    param_brace_depth += 1
+                elif ch == "}":
+                    param_brace_depth -= 1
+                buf.append(ch)
+                i += 1
+                continue
             if ch == "(":
                 paren_depth += 1
             elif ch == ")":
@@ -2402,7 +2431,10 @@ def _peel_outer_enclosures(text: str) -> tuple[str, bool, bool]:
         if c_idx is None or c_idx >= hi:
             break
         tail = text[c_idx + 1 : hi].strip()
-        if tail and not tail.startswith((">", "2>", "1>", "&>", "<")):
+        # R14-B2: Only peel when tail is purely redirects (never drop `| tail` or `&& pytest`)!
+        if tail and not re.match(r"(?:\d*[<>]|&>)", tail):
+            break
+        if tail and len(_split_top_level_delims(tail, ("&&", "||", "|"))) > 1:
             break
         if tail and _has_unquoted_gt(tail):
             has_outer_redir = True
@@ -2426,6 +2458,7 @@ def _split_top_level_delims(command: str, delimiters: tuple[str, ...]) -> list[s
     in_bt = False
     escaped = False
     paren_depth = 0
+    param_brace_depth = 0
     sub_stack: list[tuple[bool, int]] = []
     i = 0
     n = len(command)
@@ -2441,6 +2474,11 @@ def _split_top_level_delims(command: str, delimiters: tuple[str, ...]) -> list[s
             escaped = True
             i += 1
             continue
+        # R14-NB4: `$$` is shell PID, never start of ANSI-C `$'...'`
+        if not in_sq and not in_bt and ch == "$" and i + 1 < n and command[i + 1] == "$":
+            buf.append("$$")
+            i += 2
+            continue
         # R13-B4: ANSI-C `$'...'` single-quoted strings support `\'` and `\\` escapes
         if (
             not in_sq
@@ -2453,6 +2491,19 @@ def _split_top_level_delims(command: str, delimiters: tuple[str, ...]) -> list[s
             in_sq = True
             ansi_c_sq = True
             buf.append("$'")
+            i += 2
+            continue
+        # R14-NB1: Parameter expansion `${x%%(*}` does not open a subshell paren
+        if (
+            not in_sq
+            and not in_dq
+            and not in_bt
+            and ch == "$"
+            and i + 1 < n
+            and command[i + 1] == "{"
+        ):
+            param_brace_depth += 1
+            buf.append("${")
             i += 2
             continue
         # R12-B1: `$(...)` inside double quotes starts a fresh quote context (`echo "$(grep "(")"`)
@@ -2482,6 +2533,14 @@ def _split_top_level_delims(command: str, delimiters: tuple[str, ...]) -> list[s
                 i += 1
                 continue
         if not in_sq and not in_dq and not in_bt:
+            if param_brace_depth > 0:
+                if ch == "{":
+                    param_brace_depth += 1
+                elif ch == "}":
+                    param_brace_depth -= 1
+                buf.append(ch)
+                i += 1
+                continue
             if ch == "(":
                 paren_depth += 1
                 buf.append(ch)
@@ -2724,6 +2783,9 @@ def _parse_single_pipe_segment(
                         from_background=(has_nohup or has_docker_detach or clause.is_background),
                         is_negated=is_negated,
                         inner_exit_masked=cl_masked,
+                        cwd_in_compound=(
+                            clause.has_and_chain or clause.has_or_chain or clause.has_pipe
+                        ),
                     )
                 )
             return out
@@ -3030,16 +3092,22 @@ def parse_shell_clauses(
                         ):
                             continue
                         if s.prog == "cd":
+                            if s.is_negated:
+                                cwd_untrusted_for_archive = True
+                                continue
                             cwd_untrusted_for_archive = in_compound_cwd_scope or s.cwd_in_compound
                             if and_idx > 0:
                                 cd_was_conditional_in_clause = True
                             if (
                                 not s.args
-                                or s.args[0] in ("~", "$HOME")
+                                or s.args[0] in ("~", "$HOME", "")
                                 or s.args[0].startswith("-")
                             ):
-                                active_subdir = None
-                                cwd_unknown = True
+                                if s.args and s.args[0] == "":
+                                    cwd_untrusted_for_archive = True
+                                else:
+                                    active_subdir = None
+                                    cwd_unknown = True
                             else:
                                 target_d = s.args[0]
                                 if target_d == _START_PWD_SENTINEL:
@@ -3047,6 +3115,10 @@ def parse_shell_clauses(
                                     cwd_unknown = False
                                 elif target_d.startswith(_START_PWD_SENTINEL + "/"):
                                     active_subdir = target_d[len(_START_PWD_SENTINEL) + 1 :] or None
+                                    cwd_unknown = False
+                                elif target_d.startswith("~"):
+                                    # R14-B1: `cd ~/repo` / `cd ~user/repo` leaves `/tmp/c`!
+                                    active_subdir = target_d
                                     cwd_unknown = False
                                 elif (
                                     "$" in target_d

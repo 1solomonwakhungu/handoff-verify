@@ -8798,3 +8798,54 @@ def test_issue_23_opus_r13_b4_ansi_c_quotes_and_backticks_preserve_following_cmd
                 _bash_call(ok_cmd, "1 failed, 5 passed", exit_code=1),
             ],
         ) == [("ACTION_EXECUTION_FAILED", "test_run")], f"R13-B4 missed failure: {ok_cmd!r}"
+
+
+def test_issue_23_opus_r14_b1_cd_tilde_path_leaves_archive_extract_dir() -> None:
+    """Opus R14-B1: `cd ~/repo` and `cd ~user/repo` after `cd /tmp/c` leave `/tmp/c`."""
+    arch = "git archive HEAD~1 | tar -x -C /tmp/c"
+    for bad_cmd in [
+        f"{arch}; cd /tmp/c && ls; cd ~/repo && pytest -q",
+        f"{arch}; cd /tmp/c && ls && cd ~/repo && pytest -q",
+        f"{arch}\ncd /tmp/c\ncd ~/repo\npytest -q",
+        f"{arch}; cd /tmp/c && ls; (cd ~/repo && pytest -q)",
+        f"{arch}; cd /tmp/c && ls; cd ~user/repo && pytest -q",
+        f"{arch}; eval '[ -d /nope ] && cd /tmp/c'; pytest -q",
+        f"{arch}; ! cd /tmp/c && pytest -q",
+    ]:
+        assert _run_claude_jsonl(
+            "All tests passed.",
+            [
+                _bash_call("pytest -q", "6 passed"),
+                _bash_call(bad_cmd, "1 failed, 5 passed", exit_code=1),
+            ],
+        ) == [("ACTION_EXECUTION_FAILED", "test_run")], f"R14-B1/NB2 slipped: {bad_cmd!r}"
+
+
+def test_issue_23_opus_r14_b2_and_nb1_nb4_subshell_redirect_tail_param_exp_and_pid() -> None:
+    """Opus R14-B2, NB1, NB4: Never drop pipes/`&&` after `(...) >redir`, `${x%%(*}`, `$$`."""
+    # Failing piped/chained subshells with redirects must be flagged!
+    for fail_cmd, ec in [
+        ("time (pytest -q) 2>&1 | tail -5", 0),
+        ("time (cd src && pytest -q) 2>&1 | tail -5", 0),
+        ("(pytest -q) 2>&1 | tail -5", 0),
+        ("time (npm run build) >/dev/null && pytest -q", 1),
+    ]:
+        assert _run_claude_jsonl(
+            "All tests passed.",
+            [
+                _bash_call("npm test", "5 passing"),
+                _bash_call(fail_cmd, "1 failed, 5 passed", exit_code=ec),
+            ],
+        ) == [("ACTION_EXECUTION_FAILED", "test_run")], f"R14-B2 missed failure: {fail_cmd!r}"
+
+    # Passing chained subshells with redirects, `${x%%(*}`, and `$$'\'` must NOT false-alarm!
+    for ok_cmd in [
+        "time (npm run build) >/dev/null && pytest -q",
+        "if (cd a && ls) >/dev/null 2>&1 && pytest -q; then echo ok; fi",
+        "(cd src && pytest -q) 3>&1",
+        "fn=${sig%%(*} && pytest -q",
+        "echo $$'\\' && pytest -q",
+    ]:
+        assert (
+            _run_claude_jsonl("All tests passed.", [_bash_call(ok_cmd, "6 passed in 0.5s")]) == []
+        ), f"R14-B2/NB1/NB4 false alarm: {ok_cmd!r}"
