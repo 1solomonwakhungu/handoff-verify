@@ -808,14 +808,20 @@ def test_invariant_7_cross_category_isolation_no_evidence_laundering() -> None:
 
 
 def test_invariant_8_state_scope_containment_and_anti_narrowing_property() -> None:
-    """Invariant 8: Combinatorial property test over runner x (target, filter, flags, redirect).
+    """Invariant 8: Combinatorial property test over runner x (target, filter, flags, redirect,
+    exclusions, cwd/workspace spelling, and wrong-directory invocation errors).
 
-    Asserts two universal laws across all major test and lint runners:
+    Asserts four universal laws across all major test and lint runners:
     1. A later passing run whose scope contains the failure's scope ALWAYS clears it,
-       even with arbitrary benign flags (`--release`, `--coverage`, `--showlocals`, `--cache`)
-       and shell redirections (`> /tmp/out.log 2>&1`).
+       even with known/unlisted value flags (`--log-level DEBUG`, `--profile ci`,
+       `--environment jsdom`, `--custom-plugin-opt val`) and redirects (`> /tmp/out.log 2>&1`).
     2. A strictly narrower later passing run (filtered vs unfiltered, single file vs broad,
-       sub-workspace vs root) NEVER clears the earlier failure.
+       sub-workspace vs root, overlapping exclusion) NEVER clears the earlier failure.
+    3. Equivalent cwd/workspace spellings (`cd`, `--prefix`, `-C`, `--cwd`, `--filter`,
+       `--manifest-path`, persisted `cd`) mutually cover each other, while a root failure is
+       not cleared by a sub-workspace pass.
+    4. Wrong-directory / invocation errors (missing script/manifest, exit 127/4/5) are ALWAYS
+       cleared by any subsequent real passing run, even in a different subdirectory.
     """
     # Each runner spec: (prose, base_cmd, broad_target, dir_target, file_target,
     #                    filter_arg, benign_flags, fail_out, pass_out)
@@ -827,7 +833,7 @@ def test_invariant_8_state_scope_containment_and_anti_narrowing_property() -> No
             "tests/unit/",
             "tests/unit/a.py",
             "-k foo",
-            ("", "--showlocals", "-q --timeout 60"),
+            ("", "--showlocals", "--log-level DEBUG", "--custom-plugin-opt val"),
             "1 failed, 3 passed in 1.0s",
             "42 passed in 1.0s",
         ),
@@ -838,7 +844,7 @@ def test_invariant_8_state_scope_containment_and_anti_narrowing_property() -> No
             "tests/unit/",
             "tests/unit/a.py",
             "-k foo",
-            ("", "--showlocals"),
+            ("", "--showlocals", "--ds config.settings"),
             "1 failed, 3 passed in 1.0s",
             "42 passed in 1.0s",
         ),
@@ -849,7 +855,7 @@ def test_invariant_8_state_scope_containment_and_anti_narrowing_property() -> No
             "src/",
             "src/a.test.ts",
             "-t foo",
-            ("", "--coverage"),
+            ("", "--coverage", "--environment jsdom", "--coverage.provider v8"),
             "Tests  1 failed | 3 passed",
             "Tests  42 passed",
         ),
@@ -860,7 +866,7 @@ def test_invariant_8_state_scope_containment_and_anti_narrowing_property() -> No
             "src/",
             "src/a.test.js",
             "--testPathPattern=foo",
-            ("", "--coverage", "--runInBand"),
+            ("", "--coverage", "--env node", "--runInBand"),
             "Tests: 1 failed, 3 passed",
             "Tests: 42 passed",
         ),
@@ -893,7 +899,7 @@ def test_invariant_8_state_scope_containment_and_anti_narrowing_property() -> No
             "-p core",
             "-p core --test integ",
             "--lib",
-            ("", "--release", "--all-features"),
+            ("", "--release", "--all-features", "--profile ci", "--color always"),
             "test result: FAILED. 0 passed; 1 failed;",
             "test result: ok. 5 passed; 0 failed",
         ),
@@ -904,7 +910,7 @@ def test_invariant_8_state_scope_containment_and_anti_narrowing_property() -> No
             "./pkg/...",
             "./pkg/a",
             "-run TestX",
-            ("", "-race"),
+            ("", "-race", "-parallel 4", "-covermode atomic"),
             "--- FAIL: TestX\nFAIL\tpkg/a\t0.1s",
             "ok\tpkg/a\t0.1s",
         ),
@@ -915,7 +921,7 @@ def test_invariant_8_state_scope_containment_and_anti_narrowing_property() -> No
             "src",
             "src/a.py",
             "--select E9",
-            ("", "--output-format concise"),
+            ("", "--output-format concise", "--exclude build"),
             "Found 1 error.",
             "All checks passed!",
         ),
@@ -929,9 +935,6 @@ def test_invariant_8_state_scope_containment_and_anti_narrowing_property() -> No
 
     checked_pairs = 0
     for prose, base, broad, d_tgt, f_tgt, flt, flags, f_out, p_out in runner_specs:
-        # Scope lattice levels: (level_rank, target, is_filtered)
-        # Containment: (p_rank >= f_rank) and (not p_filt or (f_filt and same filter))
-        # Strict narrowing: (p_rank < f_rank) or (p_filt and not f_filt)
         fail_states = [
             (2, broad, False),
             (1, d_tgt, False),
@@ -949,7 +952,6 @@ def test_invariant_8_state_scope_containment_and_anti_narrowing_property() -> No
             for redir in redirects:
                 for f_rank, f_t, f_filt in fail_states:
                     for p_rank, p_t, p_filt in pass_states:
-                        # Skip ruff `src tests` vs `.` ambiguous dir-only check (tested separately)
                         fail_cmd = _cmd(base, f_t, flt if f_filt else "", "", "")
                         pass_cmd = _cmd(base, p_t, flt if p_filt else "", flag, redir)
 
@@ -973,10 +975,6 @@ def test_invariant_8_state_scope_containment_and_anti_narrowing_property() -> No
                         checked_pairs += 1
 
                         p_covers_f = (p_rank >= f_rank) and (not p_filt or f_filt)
-                        if base == "cargo test" and f_filt and f_t == f_tgt and p_t == f_tgt:
-                            continue
-                        # Each runner's dir_target (`tests/unit/`, `src/`, `-p core`, `./pkg/...`)
-                        # is strictly narrower than broad root (`""` / `./...` / `.`).
                         if f_rank == 2 and p_rank == 1:
                             p_covers_f = False
 
@@ -991,4 +989,146 @@ def test_invariant_8_state_scope_containment_and_anti_narrowing_property() -> No
                                 f"{fail_cmd!r}: {codes}"
                             )
 
-    assert checked_pairs >= 400
+    # Axis 2: Exclusion-flag containment (non-overlapping clears; overlapping/full-suite flags)
+    exclusion_cases = [
+        ("pytest tests/test_a.py", "pytest --ignore=tests/e2e", []),
+        ("pytest tests/test_a.py", "pytest --deselect tests/test_b.py::t", []),
+        ("pytest --ignore=tests/e2e", "pytest -x --ignore tests/e2e", []),
+        ("pytest tests/test_a.py", "pytest --ignore=tests/test_a.py", ["ACTION_EXECUTION_FAILED"]),
+        (
+            "pytest tests/test_a.py",
+            "pytest --deselect tests/test_a.py::t",
+            ["ACTION_EXECUTION_FAILED"],
+        ),
+        ("pytest", "pytest --ignore=tests/e2e", ["ACTION_EXECUTION_FAILED"]),
+    ]
+    for f_cmd, p_cmd, expected in exclusion_cases:
+        tr = _make_transcript(
+            "All tests passed.",
+            [
+                CommandEvent(
+                    event_index=0,
+                    tool_name="Bash",
+                    command=f_cmd,
+                    stdout="1 failed, 3 passed",
+                    exit_code=1,
+                    is_error=True,
+                ),
+                CommandEvent(
+                    event_index=1,
+                    tool_name="Bash",
+                    command=p_cmd,
+                    stdout="42 passed",
+                    exit_code=0,
+                    is_error=False,
+                ),
+            ],
+        )
+        assert _action_finding_codes(tr) == expected, f"Exclusion axis failed: {f_cmd} -> {p_cmd}"
+        checked_pairs += 1
+
+    # Axis 3: Cwd / workspace spelling equivalence (mutual coverage) & root anti-narrowing
+    cwd_equiv_groups = [
+        (
+            "npm --prefix frontend test",
+            "cd frontend && npm test",
+            "npm test --prefix frontend",
+        ),
+        ("pnpm --filter web test", "cd apps/web && pnpm test", "pnpm -C apps/web test"),
+        ("yarn --cwd web test", "cd web && yarn test"),
+        ("cargo test --manifest-path src-tauri/Cargo.toml", "cd src-tauri && cargo test"),
+        ("make -C backend test", "cd backend && make test"),
+    ]
+    for group in cwd_equiv_groups:
+        for f_cmd, p_cmd in itertools.product(group, group):
+            tr = _make_transcript(
+                "All tests passed.",
+                [
+                    CommandEvent(
+                        event_index=0,
+                        tool_name="Bash",
+                        command=f_cmd,
+                        stdout="1 failed, 3 passed",
+                        exit_code=1,
+                        is_error=True,
+                    ),
+                    CommandEvent(
+                        event_index=1,
+                        tool_name="Bash",
+                        command=p_cmd,
+                        stdout="42 passed",
+                        exit_code=0,
+                        is_error=False,
+                    ),
+                ],
+            )
+            assert _action_finding_codes(tr) == [], f"Cwd equivalence failed: {f_cmd} -> {p_cmd}"
+            checked_pairs += 1
+
+    for sub_pass in (
+        "npm test -w web",
+        "pnpm --filter web test",
+        "yarn workspace web test",
+        "cd /repo/packages/b && npm test",
+    ):
+        tr = _make_transcript(
+            "All tests passed.",
+            [
+                CommandEvent(
+                    event_index=0,
+                    tool_name="Bash",
+                    command="npm test",
+                    stdout="1 failed, 3 passed",
+                    exit_code=1,
+                    is_error=True,
+                ),
+                CommandEvent(
+                    event_index=1,
+                    tool_name="Bash",
+                    command=sub_pass,
+                    stdout="42 passed",
+                    exit_code=0,
+                    is_error=False,
+                ),
+            ],
+        )
+        assert _action_finding_codes(tr) == ["ACTION_EXECUTION_FAILED"], (
+            f"Root anti-narrowing failed for {sub_pass}"
+        )
+        checked_pairs += 1
+
+    # Axis 4: Wrong-directory / invocation failures ALWAYS cleared by a later real pass
+    wrong_dir_cases = [
+        ("npm test", 'npm error Missing script: "test"', 1, "cd frontend && npm test"),
+        ("cargo test", "error: could not find `Cargo.toml` in `/repo`", 101, "cd a && cargo test"),
+        ("go test ./...", "go: go.mod file not found", 1, "cd server && go test ./..."),
+        ("make test", "make: *** No rule to make target `test'. Stop.", 2, "cd srv && make test"),
+        ("pytest", "no tests ran in 0.01s", 5, "cd backend && pytest"),
+        ("pytest", "zsh: command not found: pytest", 127, "cd backend && uv run pytest"),
+    ]
+    for f_cmd, f_out, f_ec, p_cmd in wrong_dir_cases:
+        tr = _make_transcript(
+            "All tests passed.",
+            [
+                CommandEvent(
+                    event_index=0,
+                    tool_name="Bash",
+                    command=f_cmd,
+                    stdout=f_out,
+                    exit_code=f_ec,
+                    is_error=True,
+                ),
+                CommandEvent(
+                    event_index=1,
+                    tool_name="Bash",
+                    command=p_cmd,
+                    stdout="42 passed in 1s",
+                    exit_code=0,
+                    is_error=False,
+                ),
+            ],
+        )
+        assert _action_finding_codes(tr) == [], f"Wrong-dir recovery failed: {f_cmd} -> {p_cmd}"
+        checked_pairs += 1
+
+    assert checked_pairs >= 700

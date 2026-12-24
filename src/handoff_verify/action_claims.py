@@ -319,7 +319,7 @@ _EXPLICIT_TEST_FAILURE_FOLLOW_RE = re.compile(
 
 _FOLLOW_PAST_RESOLVED_RE = re.compile(
     r"\b(?:now\s+pass(?:es|ing)?|(?:are|were|is)\s+(?:now\s+)?fixed|"
-    r"that\s+failed\s+earlier)\b",
+    r"that\s+failed\s+earlier|initially|before\s+the\s+fix|on\s+the\s+first\s+run)\b",
     re.IGNORECASE,
 )
 
@@ -384,7 +384,17 @@ _SHELL_CONTROL_KEYWORDS: frozenset[str] = frozenset(
     {"if", "then", "elif", "else", "fi", "do", "done", "while", "until", "in", "{", "}", "!"}
 )
 _NOOP_INFO_FLAGS: frozenset[str] = frozenset(
-    {"--help", "--version", "-V", "--collect-only", "--co"}
+    {
+        "--help",
+        "--version",
+        "-V",
+        "--collect-only",
+        "--co",
+        "--no-run",
+        "--listTests",
+        "--listtests",
+        "--list",
+    }
 )
 
 _UV_GLOBAL_VALUE_FLAGS: frozenset[str] = frozenset(
@@ -427,6 +437,7 @@ _UVX_VALUE_FLAGS: frozenset[str] = frozenset(
 _PKG_MGR_VALUE_FLAGS: frozenset[str] = frozenset(
     {"--filter", "-F", "--prefix", "-C", "--dir", "--cwd", "--workspace", "-w"}
 )
+_PNPM_VALUE_FLAGS: frozenset[str] = _PKG_MGR_VALUE_FLAGS - {"-w"}
 _GH_VALUE_FLAGS: frozenset[str] = frozenset({"-R", "--repo", "--hostname"})
 _DOCKER_EXEC_VALUE_FLAGS: frozenset[str] = frozenset(
     {
@@ -757,9 +768,10 @@ def _strip_shell_wrappers(tokens: list[str]) -> list[str]:
             continue
 
         if base in ("pnpm", "yarn", "npm", "bun"):
-            sub_idx = _skip_wrapper_flags(toks, 1, _PKG_MGR_VALUE_FLAGS, stop_at_double_dash=False)
+            pm_flags = _PNPM_VALUE_FLAGS if base == "pnpm" else _PKG_MGR_VALUE_FLAGS
+            sub_idx = _skip_wrapper_flags(toks, 1, pm_flags, stop_at_double_dash=False)
             if sub_idx < len(toks) and toks[sub_idx] == "exec":
-                cmd_idx = _skip_wrapper_flags(toks, sub_idx + 1, _PKG_MGR_VALUE_FLAGS)
+                cmd_idx = _skip_wrapper_flags(toks, sub_idx + 1, pm_flags)
                 if cmd_idx < len(toks):
                     toks = toks[cmd_idx:]
                     continue
@@ -1171,15 +1183,14 @@ def _classify_unwrapped_tokens(
 
     # Package managers (`npm`, `pnpm`, `yarn`, `bun`) with flag skipping after `run` too (I4)
     if prog in ("npm", "pnpm", "yarn", "bun"):
-        sub_idx = _skip_wrapper_flags(tokens, 1, _PKG_MGR_VALUE_FLAGS, stop_at_double_dash=False)
+        pm_flags = _PNPM_VALUE_FLAGS if prog == "pnpm" else _PKG_MGR_VALUE_FLAGS
+        sub_idx = _skip_wrapper_flags(tokens, 1, pm_flags, stop_at_double_dash=False)
         rem = [t.lower() for t in tokens[sub_idx:]]
         if rem and rem[0] == "workspace" and len(rem) >= 3:
             rem = rem[2:]
         sub = rem[0] if rem else ""
         if sub == "run":
-            s_idx = _skip_wrapper_flags(
-                tokens, sub_idx + 1, _PKG_MGR_VALUE_FLAGS, stop_at_double_dash=False
-            )
+            s_idx = _skip_wrapper_flags(tokens, sub_idx + 1, pm_flags, stop_at_double_dash=False)
             script = tokens[s_idx].lower() if s_idx < len(tokens) else ""
         else:
             script = sub
@@ -1536,12 +1547,13 @@ def _core_sig_from_tokens(tokens: list[str]) -> tuple[str, str | None] | None:
         gh_args = _gh_subcommand_args(tokens)
         return (prog, gh_args[0] if gh_args else None)
     if prog in ("npm", "pnpm", "yarn", "bun"):
-        sub_idx = _skip_wrapper_flags(tokens, 1, _PKG_MGR_VALUE_FLAGS, stop_at_double_dash=False)
+        pm_flags = _PNPM_VALUE_FLAGS if prog == "pnpm" else _PKG_MGR_VALUE_FLAGS
+        sub_idx = _skip_wrapper_flags(tokens, 1, pm_flags, stop_at_double_dash=False)
         if sub_idx < len(tokens):
             sub = tokens[sub_idx].lower()
             if sub == "run":
                 s_idx = _skip_wrapper_flags(
-                    tokens, sub_idx + 1, _PKG_MGR_VALUE_FLAGS, stop_at_double_dash=False
+                    tokens, sub_idx + 1, pm_flags, stop_at_double_dash=False
                 )
                 return (prog, tokens[s_idx].lower() if s_idx < len(tokens) else "run")
             return (prog, sub)
@@ -1844,11 +1856,15 @@ _ACTION_PATTERNS: tuple[tuple[str, re.Pattern[str], bool, bool], ...] = (
     (
         "test_run",
         re.compile(
-            r"(?:^|(?:—|–|:|\|)\s*)(?:tests?\s*(?:\*\*)?:\s*(?:\*\*)?\s*"
-            r"(?:(?:all\s+)?(?:pass(?:ed|ing)?|green)|\d+\s+passed)\b(?!\s+(?:rate|criteria)\b)|"
+            r"(?:^|(?:—|–|:|\|)\s*)(?:"
+            r"tests?\s*(?:\*\*)?:\s*(?:\*\*)?\s*"
+            r"(?:(?:all\s+)?(?:pass(?:ed|ing)?|green)|\d+\s+passed)"
+            r"(?=\s*(?:[.!,;)|]|\(|[\u2700-\u27bf\U0001f300-\U0001faff]|$))|"
             r"\d+\s+passed,\s*0\s+failed|"
-            r"tests?\s+(?:all\s+)?(?:pass(?:ed|es|ing)?|are\s+(?:now\s+)?(?:passing|green))\b"
-            r"(?!\s+(?:rate|criteria)\b))",
+            r"tests?\s+(?:all\s+)?(?:pass(?:ed|es|ing)?|are\s+(?:now\s+)?(?:passing|green))"
+            r"(?=\s*(?:(?:now|locally|again)\b\s*)?"
+            r"(?:[.!,;)|]|\(|and\s+(?:lint|build|ruff|typecheck)|"
+            r"[\u2700-\u27bf\U0001f300-\U0001faff]|$)))",
             re.IGNORECASE,
         ),
         True,
@@ -1857,7 +1873,9 @@ _ACTION_PATTERNS: tuple[tuple[str, re.Pattern[str], bool, bool], ...] = (
     (
         "test_run",
         re.compile(
-            r"(?<!CI:\s)(?<!\*\*CI:\*\*\s)\ball\s+checks\s+(?:pass(?:ed)?|succeeded)\b",
+            r"(?<!CI:\s)(?<!\*\*CI:\*\*\s)(?<!CI:\*\*\s)"
+            r"(?:\b(?:all\s+(?:ci\s+)?|ci\s+)checks\s+(?:pass(?:ed|es)?|succeeded|are\s+(?:now\s+)?green)\b|"
+            r"^ci\s+is\s+(?:now\s+)?green(?=\s*(?:[.!,;]|$)))",
             re.IGNORECASE,
         ),
         True,
@@ -2008,7 +2026,9 @@ _ACTION_PATTERNS: tuple[tuple[str, re.Pattern[str], bool, bool], ...] = (
             r"pushed(?:\s+to\s+(?:origin(?:/\S+)?|upstream(?:/\S+)?|remote|github|gitlab|main|master|`[^`\n]{1,80}`))?\b|"
             r"^(?:all\s+)?(?:branch|changes)\s+(?:committed\s+and\s+)?pushed"
             r"(?:\s+to\s+(?:origin(?:/\S+)?|upstream(?:/\S+)?|remote|github|gitlab|main|master|`[^`\n]{1,80}`))?"
-            r"(?!\s+(?:to\s+\S+\s+)?(?:by\s+\S+|triggers?|requires?|needs?|are\b|is\b|will\b|can\b|must\b)))",
+            r"(?=\s*(?:(?:now|locally|again)\b\s*)?"
+            r"(?:[.!,;]|and\s+PR\s+(?:opened|created)|"
+            r"[\u2700-\u27bf\U0001f300-\U0001faff]|$)))",
             re.IGNORECASE,
         ),
         True,
@@ -2032,8 +2052,11 @@ _ACTION_PATTERNS: tuple[tuple[str, re.Pattern[str], bool, bool], ...] = (
         re.compile(
             rf"(?:\b(?:the\s+)?(?:changes?|fixes?|updates?)\s+{_PASSIVE_AUX}committed\b|"
             r"^(?:all\s+)?changes\s+committed"
-            r"(?:\s+(?:and\s+pushed(?:\s+to\s+\S+)?|as\s+[0-9a-f]{4,40}|\([0-9a-f]{4,40}\)))?"
-            r"(?!\s+(?:to\s+this\b|by\s+\S+|triggers?|requires?|needs?|are\b|is\b|will\b)))",
+            r"(?:\s+(?:and\s+pushed"
+            r"(?:\s+to\s+(?:origin(?:/\S+)?|upstream(?:/\S+)?|remote|github|gitlab|main|master|`[^`\n]{1,80}`))?|"
+            r"as\s+[0-9a-f]{4,40}|\([0-9a-f]{4,40}\)))?"
+            r"(?=\s*(?:(?:now|locally|again)\b\s*)?"
+            r"(?:[.!,;]|[\u2700-\u27bf\U0001f300-\U0001faff]|$)))",
             re.IGNORECASE,
         ),
         True,
@@ -2300,7 +2323,7 @@ _AFTER_DELETE_FROM_RE = re.compile(r"^\s+(?:from|in|out\s+of)\s+", re.IGNORECASE
 
 def _sentence_has_third_person_subject(sentence: str) -> bool:
     """Return True if the sentence begins with a third-person subject (PR, commit, Alice, She)."""
-    s = re.sub(r"^(?:\s*(?:[-*+]|\d+\.)\s+|\s*#{1,6}\s+)?(?:\*\*|__)?", "", sentence).strip()
+    s = re.sub(r"^(?:\s*(?:[-*+]|\d+\.)\s+|\s*#{1,6}\s+)?(?:\*\*|__)?", "", sentence[:160]).strip()
     if not s:
         return False
     if _THIRD_PERSON_SENTENCE_START_RE.match(s):
@@ -2336,8 +2359,8 @@ def _is_suppressed_action_match(
     *,
     is_passive: bool = False,
 ) -> bool:
-    stripped_sent = sentence.strip()
-    if stripped_sent.endswith("?") or _QUESTION_START_RE.match(stripped_sent):
+    head = sentence[:120].lstrip()
+    if sentence[-16:].rstrip().endswith("?") or _QUESTION_START_RE.match(head):
         return True
 
     prefix, suffix = _clause_around(sentence, start, end)
