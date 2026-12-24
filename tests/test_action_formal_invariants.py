@@ -2093,4 +2093,45 @@ def test_invariant_11_jq_projection_and_output_coupled_generator() -> None:
     assert _classify_ci_output("a " * 900 + "failure", mode="run_list", raw_cmd=tpl_cmd) == "fail"
     assert (time.perf_counter() - t0) < 0.1
 
+    # R17-B2: Coupled PR title projection matrix (projection form x title x position)
+    title_variants = ("Notify on failure", "CI failure", "Handle ERROR", "PENDING cleanup")
+    title_projs = (
+        (
+            "leading",
+            '--jq \'"#\\(.number) \\(.title)", '
+            '(.statusCheckRollup[]|"\\(.name): \\(.conclusion)")\'',
+            lambda t, st: f"#3 {t}\nbuild: {st}\nlint: SUCCESS",
+        ),
+        (
+            "leading",
+            '--jq \'.title // "", (.statusCheckRollup[]|"\\(.name): \\(.conclusion)")\'',
+            lambda t, st: f"{t}\nbuild: {st}\nlint: SUCCESS",
+        ),
+        (
+            "leading",
+            '--template \'{{.title}}{{"\\n"}}'
+            '{{range .statusCheckRollup}}{{.name}}: {{.conclusion}}{{"\\n"}}{{end}}\'',
+            lambda t, st: f"{t}\nbuild: {st}\nlint: SUCCESS",
+        ),
+        (
+            "trailing",
+            "--jq '(.statusCheckRollup[]|\"\\(.name): \\(.conclusion)\"), .title'",
+            lambda t, st: f"lint: SUCCESS\nbuild: {st}\n{t}",
+        ),
+    )
+    ok_seed = _ce(0, "gh pr checks 3", "build\tpass\t1m\thttps://x")
+    for _, proj_flag, render_t in title_projs:
+        cmd_t = f"gh pr view 3 --json number,title,statusCheckRollup {proj_flag}"
+        for ti in title_variants:
+            assert (
+                _action_finding_codes(
+                    _make_transcript("CI is green.", [_ce(0, cmd_t, render_t(ti, "SUCCESS"))])
+                )
+                == []
+            )
+            assert _action_finding_codes(
+                _make_transcript("CI is green.", [ok_seed, _ce(1, cmd_t, render_t(ti, "FAILURE"))])
+            ) == ["ACTION_EXECUTION_FAILED"]
+            generated += 2
+
     assert generated >= 1500

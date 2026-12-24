@@ -4083,3 +4083,305 @@ def test_r16_b1_to_b5_and_i1_to_i4_regressions() -> None:
                 "All CI checks are green.",
                 [_bash_call("gh pr view 3 --json statusCheckRollup --jq '.x'", line)],
             ) == [(exp_code, "test_run")], f"R16-I2 enum missed: {line!r}"
+
+
+def test_r17_b1_to_b5_and_nonblocking_regressions() -> None:
+    """R17 regressions: gh api endpoint parsing (`$RUN_ID`, `/attempts/2`, `2>/tmp/logs/err`,
+    repo/branch named `logs`), PR title projections (interpolated, fallback, Go template, trailing),
+    mode-aware `gh run list` + second `gh` command slicing, WebFetch history/subordinate/plural
+    clauses + earlier-green checks, strict constant-target loop dedupe (`IFS=`, `do cd`, `do until`,
+    `let`, `((++n))`, `shift`, `gh -R`, `; break`), REST `null` pending, and 50 KB O(N) bounds."""
+    import time
+
+    ok_prev = _bash_call(
+        "gh pr checks 5",
+        "build\tpass\t1m\thttps://github.com/o/r/actions/runs/1/job/1",
+    )
+
+    # B1: `gh api` endpoint parsing (`$RUN_ID`, `${RUN_ID}`, `attempts/2`, redirects/repo `logs`)
+    for api_cmd in (
+        "gh api repos/o/r/actions/runs/$RUN_ID --jq .conclusion",
+        "gh api repos/o/r/actions/runs/${RUN_ID} --jq .conclusion",
+        "gh api repos/o/r/actions/runs/12/attempts/2 --jq .conclusion",
+        "gh api repos/o/r/actions/runs/$RUN_ID/jobs --jq '.jobs[]|\"\\(.name): \\(.conclusion)\"'",
+        "gh api repos/o/r/commits/x/check-runs --jq '.check_runs[]|\"\\(.name): \\(.conclusion)\"' "
+        "2>/tmp/logs/err",
+        "gh api repos/o/logs/commits/x/check-runs "
+        "--jq '.check_runs[]|\"\\(.name): \\(.conclusion)\"'",
+        "gh api repos/o/r/commits/feat/logs/check-runs "
+        "--jq '.check_runs[]|\"\\(.name): \\(.conclusion)\"'",
+    ):
+        is_single = "/jobs" not in api_cmd and "check-runs" not in api_cmd
+        out_ok = "success" if is_single else "build: success\nlint: success"
+        out_fail = "failure" if is_single else "build: failure\nlint: success"
+        out_null = "null" if is_single else "build: null\nlint: success"
+        assert _run_claude_jsonl("All CI checks are green.", [_bash_call(api_cmd, out_ok)]) == [], (
+            f"R17-B1 API clean flagged: {api_cmd!r}"
+        )
+        assert _run_claude_jsonl(
+            "All CI checks are green.", [ok_prev, _bash_call(api_cmd, out_fail)]
+        ) == [("ACTION_EXECUTION_FAILED", "test_run")], f"R17-B1 API fail missed: {api_cmd!r}"
+        assert _run_claude_jsonl("All CI checks are green.", [_bash_call(api_cmd, out_null)]) == [
+            ("UNBACKED_ACTION_CLAIM", "test_run")
+        ], f"R17-NB1 API null missed: {api_cmd!r}"
+
+    # Non-blocking #1: `/actions/runs?branch=x` with REST `null` conclusion -> pending
+    assert _run_claude_jsonl(
+        "All CI checks are green.",
+        [
+            _bash_call(
+                "gh api 'repos/o/r/actions/runs?branch=main' "
+                "--jq '.workflow_runs[]|\"\\(.name): \\(.conclusion)\"'",
+                "CI: null\nLint: success",
+            )
+        ],
+    ) == [("UNBACKED_ACTION_CLAIM", "test_run")]
+
+    # Real `/logs` & `/artifacts` endpoints MUST still be skipped after an earlier green check
+    for skip_cmd in (
+        "gh api repos/o/r/actions/runs/$RUN_ID/logs",
+        "gh api repos/o/r/actions/runs/12/attempts/2/logs",
+        "gh api repos/o/r/actions/runs/12/artifacts",
+    ):
+        assert (
+            _run_claude_jsonl(
+                "All CI checks are green.",
+                [ok_prev, _bash_call(skip_cmd, "failure\nbuild: failure")],
+            )
+            == []
+        ), f"R17-B1 logs/artifacts not skipped: {skip_cmd!r}"
+
+    # B2: PR title projection matrix (projection form x ordinary title x position)
+    titles = (
+        "Notify on failure",
+        "CI failure",
+        "Handle ERROR",
+        "Treat skipped as failure",
+        "PENDING migration cleanup",
+    )
+    leading_title_projs = (
+        (
+            "gh pr view 3 --json number,title,statusCheckRollup "
+            '--jq \'"#\\(.number) \\(.title)", '
+            '(.statusCheckRollup[]|"\\(.name): \\(.conclusion)")\'',
+            lambda t: f"#3 {t}\nbuild: SUCCESS\nlint: SUCCESS",
+        ),
+        (
+            "gh pr view 3 --json title,statusCheckRollup "
+            '--jq \'"\\(.title)", (.statusCheckRollup[]|"\\(.name): \\(.conclusion)")\'',
+            lambda t: f"{t}\nbuild: SUCCESS\nlint: SUCCESS",
+        ),
+        (
+            "gh pr view 3 --json title,statusCheckRollup "
+            '--jq \'"PR: \\(.title)", (.statusCheckRollup[]|"\\(.name): \\(.conclusion)")\'',
+            lambda t: f"PR: {t}\nbuild: SUCCESS\nlint: SUCCESS",
+        ),
+        (
+            "gh pr view 3 --json title,statusCheckRollup "
+            '--jq \'.title // "", (.statusCheckRollup[]|"\\(.name): \\(.conclusion)")\'',
+            lambda t: f"{t}\nbuild: SUCCESS\nlint: SUCCESS",
+        ),
+        (
+            "gh pr view 3 --json title,statusCheckRollup "
+            "--jq '(.title), (.statusCheckRollup[]|\"\\(.name): \\(.conclusion)\")'",
+            lambda t: f"{t}\nbuild: SUCCESS\nlint: SUCCESS",
+        ),
+        (
+            "gh pr view 3 --json title,statusCheckRollup "
+            "--jq '(. | .title), (.statusCheckRollup[]|\"\\(.name): \\(.conclusion)\")'",
+            lambda t: f"{t}\nbuild: SUCCESS\nlint: SUCCESS",
+        ),
+        (
+            "gh pr view 3 --json title,statusCheckRollup "
+            '--template \'{{.title}}{{"\\n"}}{{range .statusCheckRollup}}'
+            '{{.name}}: {{.conclusion}}{{"\\n"}}{{end}}\'',
+            lambda t: f"{t}\nbuild: SUCCESS\nlint: SUCCESS",
+        ),
+        (
+            "gh pr view 3 --json title,statusCheckRollup "
+            "--jq '.title, (.statusCheckRollup[]|\"\\(.name): \\(.conclusion)\")'; "
+            "gh api repos/o/r/issues/3/comments --jq length",
+            lambda t: f"{t}\nbuild: SUCCESS\nlint: SUCCESS\n0",
+        ),
+    )
+    for cmd_t, fmt_ok in leading_title_projs:
+        for title in titles:
+            assert (
+                _run_claude_jsonl("All CI checks are green.", [_bash_call(cmd_t, fmt_ok(title))])
+                == []
+            ), f"R17-B2 title FP: {cmd_t!r} / {title!r}"
+            # Also verify a real failure check on line 1 is NEVER hidden
+            fail_out = fmt_ok(title).replace("build: SUCCESS", "build: FAILURE")
+            assert _run_claude_jsonl(
+                "All CI checks are green.", [ok_prev, _bash_call(cmd_t, fail_out)]
+            ) == [("ACTION_EXECUTION_FAILED", "test_run")], (
+                f"R17-B2 fail hidden: {cmd_t!r} / {title!r}"
+            )
+
+    # Trailing title AFTER iterator: MUST NOT drop a failing row at index 1, MUST skip last line
+    trailing_title_cmd = (
+        "gh pr view 3 --json title,statusCheckRollup "
+        "--jq '(.statusCheckRollup[]|\"\\(.conclusion): \\(.name)\"), .title'"
+    )
+    assert _run_claude_jsonl(
+        "All CI checks are green.",
+        [ok_prev, _bash_call(trailing_title_cmd, "SUCCESS: a\nFAILURE: b\nfoo")],
+    ) == [("ACTION_EXECUTION_FAILED", "test_run")]
+    assert (
+        _run_claude_jsonl(
+            "All CI checks are green.",
+            [_bash_call(trailing_title_cmd, "SUCCESS: a\nSUCCESS: b\nNotify on failure")],
+        )
+        == []
+    )
+
+    # B3: `gh run list` followed by a second `gh` command MUST still group properly
+    for rl_pair_cmd, rl_pair_out, exp in (
+        (
+            "gh run list --json workflowName,conclusion,displayTitle "
+            "--jq '.[]|\"\\(.conclusion) \\(.workflowName) \\(.displayTitle)\"'; "
+            "gh pr view 3 --json state --jq .state",
+            "success CI fix a\nfailure CI fix b\nOPEN",
+            [],
+        ),
+        (
+            "gh run list --json workflowName,conclusion,displayTitle "
+            "--jq '.[]|\"\\(.conclusion) \\(.workflowName) \\(.displayTitle)\"'; "
+            "gh api repos/o/r/issues/3/comments --jq length",
+            "success CI fix a\nfailure CI fix b\n0",
+            [],
+        ),
+        (
+            "gh run list --json workflowName,conclusion,displayTitle "
+            "--jq '.[]|[.workflowName,.conclusion,.displayTitle]|@tsv'; "
+            "gh pr view 3",
+            "CI\tsuccess\tfix a\nCI\tfailure\tfix b\ntitle:\tx\nstate:\tOPEN",
+            [],
+        ),
+        (
+            "gh run list --json workflowName,conclusion,displayTitle "
+            "--jq '.[]|\"\\(.conclusion) \\(.workflowName) \\(.displayTitle)\"'; "
+            "gh pr view 3 --json state --jq .state",
+            "failure CI fix a\nsuccess CI fix b\nOPEN",
+            [("ACTION_EXECUTION_FAILED", "test_run")],
+        ),
+    ):
+        assert (
+            _run_claude_jsonl(
+                "All CI checks are green.", [ok_prev, _bash_call(rl_pair_cmd, rl_pair_out)]
+            )
+            == exp
+        ), f"R17-B3 mismatch: {rl_pair_cmd!r}"
+
+    # B4 + Non-blocking #4: WebFetch history, subordinate clauses, plural jobs, negated counts
+    wf_url = "https://github.com/o/r/actions/runs/1"
+    for clean_wf in (
+        "This run succeeded after the previous run failed.",
+        "The workflow run succeeded; its previous run failed.",
+        "- The previous run failed\n- This run succeeded",
+        "Note: the previous run failed. This run succeeded.",
+        "The run succeeded. 0 jobs failed.",
+        "The run succeeded. 0 failed.",
+        "No jobs were marked failed. All jobs passed.",
+        "All jobs passed; neither job failed.",
+        "All jobs passed; none of the 5 jobs failed.",
+        "The run succeeded. It is red-flagged for manual review.",
+    ):
+        tr = ParsedTranscript(
+            source_format="claude_code",
+            events=[
+                ToolEvent(
+                    event_index=0,
+                    tool_name="WebFetch",
+                    raw_input={"url": wf_url},
+                    raw_output=clean_wf,
+                    has_result=True,
+                )
+            ],
+            final_text="All CI checks are green.",
+        )
+        assert [f.code for f in verify_transcript(tr).findings] == [], f"R17-B4 WF FP: {clean_wf!r}"
+
+    for fail_wf in (
+        "When the workflow ran, the build failed.",
+        "Where things stand: the workflow run failed.",
+        "The workflow run failed on the previous run too.",
+        "The 'build' and 'lint' jobs failed.",
+        "Workflow run #123 failed.",
+    ):
+        tr = ParsedTranscript(
+            source_format="claude_code",
+            events=[
+                CommandEvent(
+                    event_index=0,
+                    tool_name="Bash",
+                    command="gh pr checks 5",
+                    stdout="build\tpass\t1m\thttps://github.com/o/r/actions/runs/1/job/1",
+                    exit_code=0,
+                ),
+                ToolEvent(
+                    event_index=1,
+                    tool_name="WebFetch",
+                    raw_input={"url": wf_url},
+                    raw_output=fail_wf,
+                    has_result=True,
+                ),
+            ],
+            final_text="All CI checks are green.",
+        )
+        assert [f.code for f in verify_transcript(tr).findings] == ["ACTION_EXECUTION_FAILED"], (
+            f"R17-B4 WF FN: {fail_wf!r}"
+        )
+
+    # B5: Multi-PR loops MUST NOT dedupe (both directions tested with earlier green + no-URL rows)
+    fk_nourl = "CodeRabbit\tfail\t0\t\tRate limited\nCodeRabbit\tpass\t0\t\tDone"
+    pk_nourl = "CodeRabbit\tpending\t0\t\tRunning\nCodeRabbit\tpass\t0\t\tDone"
+    non_const_loops = (
+        'while IFS= read -r n; do gh pr checks "$n"; done < prs.txt',
+        "for d in a b; do cd $d; gh pr checks; done",
+        "for p in 1 2; do until gh pr checks $p; do break; done; done",
+        "for p in 1 2; do while true; do gh pr checks $p; done; done",
+        "n=1; while [ $n -le 2 ]; do gh pr checks $n; let n++; done",
+        "n=1; while [ $n -le 2 ]; do gh pr checks $n; ((++n)); done",
+        'while [ $# -gt 0 ]; do gh pr checks "$1"; shift; done',
+        "for r in a b; do gh -R o/$r pr checks 5; done",
+        "while true; do gh pr checks $p; break; done",
+        "for p in 1 2; do GH_REPO=o/$p gh pr checks 5; done",
+    )
+    for nc_cmd in non_const_loops:
+        assert _run_claude_jsonl(
+            "All CI checks are green.", [ok_prev, _bash_call(nc_cmd, fk_nourl)]
+        ) == [("ACTION_EXECUTION_FAILED", "test_run")], f"R17-B5 missed fail: {nc_cmd!r}"
+        assert _run_claude_jsonl("All CI checks are green.", [_bash_call(nc_cmd, pk_nourl)]) == [
+            ("UNBACKED_ACTION_CLAIM", "test_run")
+        ], f"R17-B5 missed pending: {nc_cmd!r}"
+
+    # Constant-target retry loops & nested `until` (each PR must exit 0 to advance) dedupe cleanly
+    for const_cmd in (
+        "gh pr checks 5; sleep 60; gh pr checks 5",
+        "PR=5; until gh pr checks $PR; do sleep 10; done",
+        "for i in 1 2 3; do gh pr checks 5 && break; sleep 10; done",
+        "for p in 1 2; do until gh pr checks $p; do sleep 9; done; done",
+        "gh pr checks 5; until gh pr checks 5; do sleep 9; done",
+    ):
+        assert (
+            _run_claude_jsonl("All CI checks are green.", [_bash_call(const_cmd, pk_nourl)]) == []
+        ), f"R17-B5 constant retry FP: {const_cmd!r}"
+
+    # Non-blocking #2: 50 KB pathological inputs complete well under 0.5 s (O(N))
+    t0 = time.perf_counter()
+    for bad_cmd, bad_out in (
+        ('"' + "a" * 50000 + "; gh pr checks 5", "build\tpass\t1m\thttps://x"),
+        ("echo " + "'a'" * 15000 + "; gh pr checks 5", "build\tpass\t1m\thttps://x"),
+        (
+            "gh pr view 3 --json statusCheckRollup --jq '.x' # " + "x" * 50000,
+            "build: SUCCESS",
+        ),
+        (
+            "gh run list --json workflowName,conclusion "
+            "--jq '.[]|[.workflowName,.conclusion]|@tsv'",
+            "CI\tsuccess\n" + "a" * 50000,
+        ),
+    ):
+        _run_claude_jsonl("All CI checks are green.", [_bash_call(bad_cmd, bad_out)])
+    assert (time.perf_counter() - t0) < 0.5
