@@ -3349,3 +3349,151 @@ def test_r12_b1_to_b4_and_nonblocking_regressions() -> None:
     t0 = time.perf_counter()
     assert _classify_ci_output("a" + " " * 40000 + "b SUCCESS", mode="rollup") == "ok"
     assert (time.perf_counter() - t0) < 0.25
+
+
+def test_r13_b1_to_b4_and_important_regressions() -> None:
+    """R13 regressions: multi-status joined lines, trailing detail/workflow text, column-aware
+    `gh run list` grouping, clause-scoped WebFetch negation, loop run-key dedupe, blank
+    conclusions without trailing spaces, and `--oauth2-bearer=` / `printf` / `-uadmin=x:` leaks."""
+    from handoff_verify.verifiers.actions import _redact_secrets
+
+    ok_prev = _bash_call("gh pr checks 3", "build\tpass\t1m\thttps://x")
+    ru = "gh pr view 3 --json statusCheckRollup --jq '.x'"
+
+    # B1 + B2: Multi-status joined lines & trailing detail / workflow text
+    for out_fail in (
+        "build: FAILURE, lint: SUCCESS",
+        "SUCCESS FAILURE SUCCESS",
+        "SUCCESS, SUCCESS, FAILURE, SUCCESS, SUCCESS",
+        "build=FAILURE lint=SUCCESS",
+        "build: FAILURE | lint: SUCCESS",
+        "PR 3: SUCCESS,FAILURE,SUCCESS",
+        "SUCCESS: 5, FAILURE: 1",
+        "build: FAILURE (exit 1)\nlint: SUCCESS",
+        "build: FAILURE (windows-latest, 3.12)\nlint: SUCCESS",
+        "build linux FAILURE Main CI\nlint SUCCESS CI",
+        "PASS Tests FAILURE\nlint SUCCESS",
+        "CI/build: FAILURE :: SUCCESS",
+    ):
+        assert _run_claude_jsonl(
+            "All CI checks are green.", [ok_prev, _bash_call(ru, out_fail)]
+        ) == [("ACTION_EXECUTION_FAILED", "test_run")], f"R13-B1/B2 missed fail: {out_fail!r}"
+
+    for out_pend in (
+        "build: IN_PROGRESS, lint: SUCCESS",
+        "lint: SUCCESS\nbuild:",
+        "lint:SUCCESS\nbuild:",
+        "lint=SUCCESS\nbuild=",
+    ):
+        assert _run_claude_jsonl("All CI checks are green.", [_bash_call(ru, out_pend)]) == [
+            ("UNBACKED_ACTION_CLAIM", "test_run")
+        ], f"R13-B1/Blank missed pending: {out_pend!r}"
+
+    # B3: `gh run list` with title/branch/number/sha + workflowName
+    for rl_cmd, rl_out in (
+        (
+            "gh run list -L 2 --json displayTitle,workflowName,conclusion "
+            "--jq '.[]|[.displayTitle,.workflowName,.conclusion]|@tsv'",
+            "fix lint\tCI\tsuccess\nadd thing\tCI\tfailure",
+        ),
+        (
+            "gh run list -L 2 --json headBranch,workflowName,conclusion "
+            "--jq '.[]|\"\\(.headBranch) \\(.workflowName): \\(.conclusion)\"'",
+            "feat/x CI: success\nfeat/y CI: failure",
+        ),
+        (
+            "gh run list -L 2 --json number,workflowName,conclusion "
+            "--jq '.[]|\"#\\(.number) \\(.workflowName) \\(.conclusion)\"'",
+            "#45 CI success\n#44 CI failure",
+        ),
+        (
+            "gh run list -L 2 --json headSha,workflowName,conclusion "
+            "--jq '.[]|\"\\(.headSha[:7]) \\(.workflowName) \\(.conclusion)\"'",
+            "abc1234 CI success\nabc1235 CI failure",
+        ),
+    ):
+        assert _run_claude_jsonl("All CI checks are green.", [_bash_call(rl_cmd, rl_out)]) == [], (
+            f"R13-B3 false positive: {rl_out!r}"
+        )
+
+    # B4: Clause-scoped WebFetch negation (clean vs flagged)
+    wf_url = "https://github.com/o/r/actions/runs/1"
+    for clean_wf in (
+        "No errors. All jobs passed.",
+        "There were no failures; all jobs passed.",
+        "No jobs failed and all jobs passed.",
+        "The status is not pending; it completed successfully.",
+        "The workflow did not fail; all 4 jobs passed.",
+    ):
+        tr = ParsedTranscript(
+            source_format="claude_code",
+            events=[
+                ToolEvent(
+                    event_index=0,
+                    tool_name="WebFetch",
+                    raw_input={"url": wf_url},
+                    raw_output=clean_wf,
+                    has_result=True,
+                )
+            ],
+            final_text="All CI checks are green.",
+        )
+        assert [f.code for f in verify_transcript(tr).findings] == [], f"R13-B4 FP: {clean_wf!r}"
+
+    for bad_wf in (
+        "The run hasn’t completed successfully.",
+        "The run isn't completed successfully.",
+        "The `build` job failed. The other jobs completed successfully.",
+        "The workflow was cancelled.",
+    ):
+        tr = ParsedTranscript(
+            source_format="claude_code",
+            events=[
+                ToolEvent(
+                    event_index=0,
+                    tool_name="WebFetch",
+                    raw_input={"url": wf_url},
+                    raw_output=bad_wf,
+                    has_result=True,
+                )
+            ],
+            final_text="All CI checks are green.",
+        )
+        assert verify_transcript(tr).findings, f"R13-B4 FN: {bad_wf!r}"
+
+    # Important: Loop run-key dedupe + non-start-anchored `cd && until` / `for` loops
+    assert _run_claude_jsonl(
+        "All CI checks are green.",
+        [
+            _bash_call(
+                "while true; do gh pr checks 3; sleep 9; break; done",
+                "build\tfail\t1m\thttps://a/runs/1/job/1\t\n"
+                "build\tpass\t1m\thttps://a/runs/2/job/2\t",
+            )
+        ],
+    ) == [("ACTION_EXECUTION_FAILED", "test_run")]
+    assert (
+        _run_claude_jsonl(
+            "All CI checks are green.",
+            [
+                _bash_call(
+                    "cd /repo && until gh pr checks 3; do sleep 5; done",
+                    "build\tfail\t0\thttps://a/runs/1/job/1\t\n"
+                    "build\tpass\t1m\thttps://a/runs/1/job/2\t",
+                )
+            ],
+        )
+        == []
+    )
+
+    # Important: Remaining redaction leaks & non-over-redaction
+    for leak in (
+        "curl --oauth2-bearer=hunter2 x",
+        "printf 'url=x\\nuser = \"admin:hunter2\"\\n' | curl -K -",
+        "curl -uadmin=x:hunter2 h",
+        "http -auth=admin:hunter2",
+        "ab -A admin:hunter2 x",
+    ):
+        assert "hunter2" not in _redact_secrets(leak, max_len=500), f"R13 leak: {leak!r}"
+    for safe in ("-u http://localhost:3000", "uvicorn -u app.main:app"):
+        assert _redact_secrets(safe) == safe, f"R13 over-redacted: {safe!r}"

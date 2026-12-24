@@ -1637,6 +1637,8 @@ def test_invariant_9_ci_format_space_generator() -> None:
         " 2026-12-01T00:00:00Z",
         " abc1234",
         " null",
+        " (exit 1)",
+        " (windows-latest, 3.12)",
     )
     names = (
         "lint",
@@ -1714,6 +1716,61 @@ def test_invariant_9_ci_format_space_generator() -> None:
                             f"CI gen FN pend: {order}/{sep!r}/{tail!r} -> {pend_out!r}"
                         )
                         generated += 1
+
+    # R13-B1: Joined multi-check lines (failure in every position, 2..5 checks, `, `/space/`|`/`,`)
+    for n_checks in (2, 3, 5):
+        for fail_pos in range(n_checks):
+            vals = ["SUCCESS"] * n_checks
+            vals[fail_pos] = "FAILURE"
+            for joiner in (", ", " ", " | ", ","):
+                joined_bare = joiner.join(vals)
+                assert _action_finding_codes(
+                    _make_transcript("CI is green.", [ok_prev, _ce(1, gh_cmd, joined_bare)])
+                ) == ["ACTION_EXECUTION_FAILED"], f"Joined bare missed: {joined_bare!r}"
+                joined_kv = joiner.join(f"chk{i}: {v}" for i, v in enumerate(vals))
+                assert _action_finding_codes(
+                    _make_transcript("CI is green.", [ok_prev, _ce(1, gh_cmd, joined_kv)])
+                ) == ["ACTION_EXECUTION_FAILED"], f"Joined kv missed: {joined_kv!r}"
+                generated += 2
+
+    # R13-B3: `gh run list` with title/branch/number/id/sha alongside workflowName
+    rl_matrix = [
+        (
+            "gh run list -L 2 --json displayTitle,workflowName,conclusion "
+            "--jq '.[]|[.displayTitle,.workflowName,.conclusion]|@tsv'",
+            "fix lint\tCI\tsuccess\nadd thing\tCI\tfailure",
+            [],
+        ),
+        (
+            "gh run list -L 2 --json displayTitle,workflowName,conclusion "
+            "--jq '.[]|[.displayTitle,.workflowName,.conclusion]|@tsv'",
+            "fix lint\tCI\tsuccess\nfix lint\tDeploy\tfailure",
+            ["ACTION_EXECUTION_FAILED"],
+        ),
+        (
+            "gh run list -L 2 --json headBranch,workflowName,conclusion "
+            "--jq '.[]|\"\\(.headBranch) \\(.workflowName): \\(.conclusion)\"'",
+            "feat/x CI: success\nfeat/y CI: failure",
+            [],
+        ),
+        (
+            "gh run list -L 2 --json headBranch,workflowName,conclusion "
+            "--jq '.[]|\"\\(.headBranch) \\(.workflowName): \\(.conclusion)\"'",
+            "feat/x CI: success\nfeat/x Deploy: failure",
+            ["ACTION_EXECUTION_FAILED"],
+        ),
+        (
+            "gh run list -L 2 --json number,workflowName,conclusion "
+            "--jq '.[]|\"#\\(.number) \\(.workflowName) \\(.conclusion)\"'",
+            "#45 CI success\n#44 CI failure",
+            [],
+        ),
+    ]
+    for rl_c, rl_o, rl_exp in rl_matrix:
+        assert (
+            _action_finding_codes(_make_transcript("CI is green.", [_ce(0, rl_c, rl_o)])) == rl_exp
+        )
+        generated += 1
 
     assert generated >= 10000
 
