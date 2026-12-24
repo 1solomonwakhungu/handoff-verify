@@ -8647,7 +8647,7 @@ class _ActionEvidenceIndex:
             and bool(_INVOCATION_ERROR_OUTPUT_RE.search(combined_out))
         )
 
-        # B1/N5/R3-4/R4-B4/R5-B1/R6-B3/R7-B2/R9-NB2: Linear O(N) strict-ancestor regex (no `HEAD^0`)
+        # B1/N5/R3-4/R4-B4/R5-B1/R6-B3/R7-B2/R9-NB2/R10-NB3: Linear O(N) strict-ancestor regex
         archive_relative_prior_re = re.compile(r"^(?:HEAD|@)(?:~[1-9]\d*|\^(?:[1-9]\d*)?)+$")
         _HEAD_SAFE_NON_GIT_PROGS = frozenset(
             {
@@ -8691,24 +8691,42 @@ class _ActionEvidenceIndex:
                 "ruff",
                 "pytest",
                 "py.test",
-                "python",
-                "python3",
-                "py",
                 "handoff-verify",
-                "uv",
                 "mypy",
                 "flake8",
                 "eslint",
             }
         )
+        _HEAD_SAFE_PY_MODS = frozenset(
+            {"pytest", "py.test", "unittest", "ruff", "mypy", "flake8", "handoff_verify"}
+        )
+        _HEAD_SAFE_UV_RUN_PROGS = frozenset(
+            {"pytest", "py.test", "ruff", "mypy", "flake8", "handoff-verify"}
+        )
 
         def _is_head_moving_seg(gseg: ParsedShellSegment) -> bool:
-            """Fail closed on any command not known to leave HEAD untouched (R8-B1/R9-NB2)."""
+            """Fail closed on any command not known to leave HEAD untouched (R8-R10)."""
             if not gseg.prog or gseg.prog.startswith("-"):
                 return False
             if gseg.prog == "git":
                 sub_g = gseg.core_sig[1] if gseg.core_sig else ""
                 return sub_g not in _DELTA_GIT_READONLY_SUBS and sub_g != "archive"
+            if gseg.prog == "uv":
+                clean_u = _strip_shell_redirects(gseg.args)
+                if clean_u in (["--version"], ["-V"]):
+                    return False
+                if clean_u and clean_u[0] == "run":
+                    for ua in clean_u[1:]:
+                        if not ua.startswith("-"):
+                            return ua not in _HEAD_SAFE_UV_RUN_PROGS
+                return True
+            if gseg.prog in ("python", "python3", "py"):
+                clean_py = _strip_shell_redirects(gseg.args)
+                if clean_py in (["--version"], ["-V"]):
+                    return False
+                if len(clean_py) >= 2 and clean_py[0] == "-m":
+                    return clean_py[1] not in _HEAD_SAFE_PY_MODS
+                return True
             return gseg.prog not in _HEAD_SAFE_NON_GIT_PROGS
 
         def _git_has_other_repo_flag(gseg: ParsedShellSegment) -> bool:
@@ -8877,37 +8895,187 @@ class _ActionEvidenceIndex:
             }
         )
 
+        def _split_archive_shell_words_with_off(text: str) -> list[tuple[int, str]]:
+            """Strictly O(N) quote- and `$(...)`-aware shell word splitter with start offsets."""
+            words: list[tuple[int, str]] = []
+            buf: list[str] = []
+            w_start = -1
+            in_sq = False
+            in_dq = False
+            esc = False
+            sub_depth = 0
+            i_w = 0
+            n_w = len(text)
+            while i_w < n_w:
+                ch = text[i_w]
+                if esc:
+                    buf.append(ch)
+                    esc = False
+                    i_w += 1
+                    continue
+                if ch == "\\" and not in_sq:
+                    if w_start < 0:
+                        w_start = i_w
+                    buf.append(ch)
+                    esc = True
+                    i_w += 1
+                    continue
+                if ch == "'" and not in_dq:
+                    if w_start < 0:
+                        w_start = i_w
+                    in_sq = not in_sq
+                    buf.append(ch)
+                    i_w += 1
+                    continue
+                if ch == '"' and not in_sq:
+                    if w_start < 0:
+                        w_start = i_w
+                    in_dq = not in_dq
+                    buf.append(ch)
+                    i_w += 1
+                    continue
+                if not in_sq:
+                    if ch == "$" and i_w + 1 < n_w and text[i_w + 1] == "(":
+                        if w_start < 0:
+                            w_start = i_w
+                        sub_depth += 1
+                        buf.append("$(")
+                        i_w += 2
+                        continue
+                    if ch == ")" and sub_depth > 0:
+                        sub_depth -= 1
+                        buf.append(ch)
+                        i_w += 1
+                        continue
+                if not in_sq and not in_dq and sub_depth == 0 and ch in " \t\r\n;|&":
+                    if buf:
+                        words.append((w_start, "".join(buf)))
+                        buf = []
+                        w_start = -1
+                    i_w += 1
+                    continue
+                if w_start < 0:
+                    w_start = i_w
+                buf.append(ch)
+                i_w += 1
+            if buf:
+                words.append((w_start, "".join(buf)))
+            return words
+
+        def _split_archive_shell_words(text: str) -> list[str]:
+            return [w for _, w in _split_archive_shell_words_with_off(text)]
+
         def _path_inside_extract(val: str, ex_dir: str) -> bool:
             nv = _norm_archive_var(val.strip("'\""))
             if not nv or nv == ".":
                 return True
-            if nv == ex_dir or nv.startswith(ex_dir + "/"):
+            if nv == ".." or "/../" in nv or nv.endswith("/.."):
+                return False
+            if nv == ex_dir:
                 return True
-            if nv.startswith(("/", "~", "..")) or "/../" in nv or nv.endswith("/.."):
+            if nv.startswith(ex_dir + "/"):
+                rest = nv[len(ex_dir) + 1 :]
+                return not ("$" in rest or "`" in rest)
+            if nv.startswith(("/", "~", "..")):
                 return False
             return not ("$" in nv or "`" in nv)
 
-        def _env_paths_ok(text: str, ex_dir: str) -> bool:
+        def _token_escapes_extract(tok: str, ex_dir: str) -> bool:
+            st = tok.strip("'\"")
+            if not st:
+                return False
+            if (
+                st.startswith(("/", "~", "..", "$", "`"))
+                or "/../" in st
+                or st.endswith("/..")
+                or "$" in st
+                or "`" in st
+            ):
+                return not _path_inside_extract(st, ex_dir)
+            return False
+
+        def _arg_escapes_extract(tok: str, ex_dir: str) -> bool:
+            """Return True if a shell arg/flag/quoted value can reference paths outside `ex_dir`."""
+            s = tok.strip("'\"")
+            if not s:
+                return False
+            if "=" in s:
+                _, rhs = s.split("=", 1)
+                rhs_s = rhs.strip("'\"")
+                for piece in rhs_s.split():
+                    ps = piece.strip("'\"")
+                    if (
+                        ps.startswith("-")
+                        and not ps.startswith("--")
+                        and len(ps) > 2
+                        and _token_escapes_extract(ps[2:], ex_dir)
+                    ):
+                        return True
+                    for sub_p in re.split(r"[:,=]", ps):
+                        if _token_escapes_extract(sub_p, ex_dir):
+                            return True
+                return False
+            if s.startswith("-") and not s.startswith("--") and len(s) > 2:
+                return _token_escapes_extract(s[2:], ex_dir)
+            if " " in s or "\t" in s:
+                return any(_arg_escapes_extract(piece, ex_dir) for piece in s.split())
+            return _token_escapes_extract(s, ex_dir)
+
+        _ENV_ASSIGN_WORD_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)(\+?)=(.*)$", re.S)
+        _SAFE_TMP_MKTEMP_RE = re.compile(
+            r"^\$\(\s*mktemp(?:\s+-[a-zA-Z0-9]+|\s+(?:/tmp|/private/tmp|/var/tmp)/[A-Za-z0-9._-]+)*\s*\)$"
+        )
+
+        def _env_assign_ok(
+            k_ev: str, raw_val: str, ex_dir: str, skip_var: str | None = None
+        ) -> bool:
+            if k_ev in ("PATH", "VIRTUAL_ENV", "HOME", "TMPDIR", "W", "P"):
+                return True
+            val_s = raw_val.strip("'\"")
+            if skip_var is not None and k_ev == skip_var:
+                return bool(
+                    _SAFE_TMP_MKTEMP_RE.fullmatch(val_s)
+                    or (
+                        val_s.startswith(("/tmp/", "/private/tmp/", "/var/tmp/"))
+                        and "/../" not in val_s
+                        and not val_s.endswith("/..")
+                        and "$" not in val_s
+                        and "`" not in val_s
+                    )
+                )
+            if k_ev == "PYTHONPATH":
+                return all(_path_inside_extract(part, ex_dir) for part in val_s.split(":") if part)
+            return all(not _arg_escapes_extract(piece, ex_dir) for piece in val_s.split())
+
+        def _env_paths_ok(text: str, ex_dir: str, skip_var: str | None = None) -> bool:
             """Verify env assignments (`PYTHONPATH=`, `PYTEST_ADDOPTS=`, etc.) stay in `ex_dir`."""
-            for m_ev in re.finditer(r"(?:^|[\s;&|])([A-Za-z_][A-Za-z0-9_]*)=([^\s;&|]+)", text):
-                k_ev = m_ev.group(1)
-                if k_ev in ("PATH", "VIRTUAL_ENV", "HOME", "TMPDIR", "W", "P"):
-                    continue
-                raw_val = m_ev.group(2).strip("'\"")
-                if k_ev == "PYTHONPATH":
-                    for part in raw_val.split(":"):
-                        if part and not _path_inside_extract(part, ex_dir):
-                            return False
-                elif any(tok in raw_val for tok in ("/", "~", "..")):
-                    for sub_tok in re.split(r"[:=,]", raw_val):
-                        st = sub_tok.strip("'\"")
-                        if (
-                            st
-                            and (st.startswith(("/", "~", "..")) or "/../" in st)
-                            and not _path_inside_extract(st, ex_dir)
-                        ):
-                            return False
+            for w_ev in _split_archive_shell_words(text):
+                m_ev = _ENV_ASSIGN_WORD_RE.match(w_ev)
+                if m_ev and not _env_assign_ok(m_ev.group(1), m_ev.group(3), ex_dir, skip_var):
+                    return False
             return True
+
+        # Lazy O(N) caches across all archive test checks in this command (R10-NB1)
+        archive_env_indexed = False
+        cmd_env_assigns: list[tuple[str, str]] = []
+        last_var_assign_off: dict[str, int] = {}
+        first_git_archive_off = -1
+        env_ok_by_dir: dict[tuple[str, str | None], bool] = {}
+        # `(ex_ci, ex_si, ex_dir)` -> `[checked_outer_ci, next_ci, next_si, first_bad, first_ov]`
+        extract_scan_cache: dict[tuple[int, int, str], list[Any]] = {}
+
+        def _ensure_archive_env_index() -> None:
+            nonlocal archive_env_indexed, first_git_archive_off
+            if archive_env_indexed:
+                return
+            archive_env_indexed = True
+            first_git_archive_off = raw_cmd.find("git archive")
+            for w_off, w_e in _split_archive_shell_words_with_off(raw_cmd):
+                m_e = _ENV_ASSIGN_WORD_RE.match(w_e)
+                if m_e:
+                    k_e = m_e.group(1)
+                    cmd_env_assigns.append((k_e, m_e.group(3)))
+                    last_var_assign_off[k_e] = w_off
 
         def _archive_extract_intact(
             ex_ci: int,
@@ -8919,49 +9087,50 @@ class _ActionEvidenceIndex:
             *,
             require_test_overlay: bool = False,
         ) -> bool:
-            """Strict allowlist verifying `ex_dir` wasn't overlaid or redirected (N5/R3-4/R6-B3)."""
+            """Strict allowlist verifying `ex_dir` wasn't overlaid or redirected (N5/R3-R10)."""
+            _ensure_archive_env_index()
             var_name: str | None = None
             if ex_dir.startswith("$"):
                 m_vn = re.match(r"^\$([A-Za-z_][A-Za-z0-9_]*)(?:/|$)", ex_dir)
                 if m_vn:
                     var_name = m_vn.group(1)
             if var_name:
-                assign_re = re.compile(rf"(?:^|[;\n&|])\s*(?:export\s+)?{re.escape(var_name)}\+?=")
-                ga_idx = raw_cmd.find("git archive")
-                if ga_idx >= 0 and assign_re.search(raw_cmd[ga_idx:]):
+                last_off = last_var_assign_off.get(var_name, -1)
+                if first_git_archive_off >= 0 and last_off > first_git_archive_off:
                     return False
 
-            # Check `PYTHONPATH`, `PYTEST_ADDOPTS`, etc. anywhere in the command and test segment!
-            if not _env_paths_ok(raw_cmd, ex_dir) or not _env_paths_ok(
-                test_seg.raw_segment, ex_dir
-            ):
+            # Check `PYTHONPATH`, `PYTEST_ADDOPTS`, etc. (cached per `ex_dir` -> O(N) total!)
+            ekey = (ex_dir, var_name)
+            env_ok = env_ok_by_dir.get(ekey)
+            if env_ok is None:
+                env_ok = all(
+                    _env_assign_ok(k_a, v_a, ex_dir, var_name) for k_a, v_a in cmd_env_assigns
+                )
+                env_ok_by_dir[ekey] = env_ok
+            if not env_ok or not _env_paths_ok(test_seg.raw_segment, ex_dir, var_name):
                 return False
 
-            # Reject ANY test arg containing an absolute, `~`, or `..` path outside `ex_dir`
-            # (covers `--rootdir`, `-c/repo/...`, `--manifest-path`, `--directory=`, `-o`, etc.)!
+            # Check wrapper flags in `test_seg.raw_segment` (`uv run --project /repo pytest`,
+            # `env -C /repo pytest`, etc.) — skip leading env assigns and the executable itself!
+            raw_t_words = _strip_shell_redirects(_split_archive_shell_words(test_seg.raw_segment))
+            wi_t = 0
+            while wi_t < len(raw_t_words) and _ENV_ASSIGN_WORD_RE.match(raw_t_words[wi_t]):
+                wi_t += 1
+            if wi_t < len(raw_t_words):
+                wi_t += 1  # skip executable word (`$P`, `/repo/.venv/bin/pytest`, `uv`, `pytest`)
+            for rw_t in raw_t_words[wi_t:]:
+                m_rw = _ENV_ASSIGN_WORD_RE.match(rw_t)
+                if m_rw:
+                    if not _env_assign_ok(m_rw.group(1), m_rw.group(3), ex_dir, var_name):
+                        return False
+                elif _arg_escapes_extract(rw_t, ex_dir):
+                    return False
+
+            # Reject ANY test arg containing `/`, `~`, `..`, `$`, or `` ` `` outside `ex_dir`
             t_clean = _strip_shell_redirects(test_seg.args)
             for ta_p in t_clean:
-                if "=" in ta_p:
-                    rhs_p = ta_p.split("=", 1)[1].strip("'\"")
-                    for part_p in rhs_p.split(":"):
-                        if (
-                            part_p
-                            and (part_p.startswith(("/", "~", "..")) or "/../" in part_p)
-                            and not _path_inside_extract(part_p, ex_dir)
-                        ):
-                            return False
-                elif ta_p.startswith("-") and not ta_p.startswith("--") and len(ta_p) > 2:
-                    att_p = ta_p[2:].strip("'\"")
-                    if (att_p.startswith(("/", "~", "..")) or "/../" in att_p) and not (
-                        _path_inside_extract(att_p, ex_dir)
-                    ):
-                        return False
-                elif not ta_p.startswith("-"):
-                    s_p = ta_p.strip("'\"")
-                    if (s_p.startswith(("/", "~", "..")) or "/../" in s_p) and not (
-                        _path_inside_extract(s_p, ex_dir)
-                    ):
-                        return False
+                if _arg_escapes_extract(ta_p, ex_dir):
+                    return False
             t_pos, _, _, _ = _extract_runner_positional_and_filter(test_seg.prog, tuple(t_clean))
             for tp in t_pos:
                 if tp in ("-m", "pytest", "py.test", "unittest"):
@@ -8969,30 +9138,47 @@ class _ActionEvidenceIndex:
                 if not _path_inside_extract(tp, ex_dir):
                     return False
 
-            ex_pos = (ex_ci, ex_si)
+            # Incremental O(N) frontier scan of intervening clauses/segments (R10-NB1)
             test_pos = (test_ci, test_si)
-            saw_test_overlay_cp = False
-            for mid_ci in range(ex_ci, test_ci + 1):
-                mid_cl = clauses[mid_ci]
-                if mid_cl.has_outer_redirect:
-                    return False
-                for mid_si, mid_seg in enumerate(mid_cl.segments):
-                    cur = (mid_ci, mid_si)
-                    if cur <= ex_pos or cur >= test_pos:
-                        continue
-                    if mid_seg.has_outer_redirect:
-                        return False
-                    if _extract_raw_redirect_words(mid_seg.raw_segment):
-                        return False
+            skey = (ex_ci, ex_si, ex_dir)
+            st_ex = extract_scan_cache.get(skey)
+            if st_ex is None:
+                st_ex = [ex_ci - 1, ex_ci, ex_si + 1, None, None]
+                extract_scan_cache[skey] = st_ex
+
+            checked_outer_ci: int = st_ex[0]
+            while checked_outer_ci < test_ci and st_ex[3] is None:
+                checked_outer_ci += 1
+                if clauses[checked_outer_ci].has_outer_redirect:
+                    st_ex[3] = (checked_outer_ci, -1)
+            st_ex[0] = checked_outer_ci
+
+            if st_ex[3] is not None and st_ex[3] <= test_pos:
+                return False
+
+            cur_ci: int = st_ex[1]
+            cur_si: int = st_ex[2]
+            while (cur_ci, cur_si) < test_pos:
+                if cur_ci >= len(clauses):
+                    break
+                mid_cl = clauses[cur_ci]
+                if cur_si >= len(mid_cl.segments):
+                    cur_ci += 1
+                    cur_si = 0
+                    continue
+                mid_seg = mid_cl.segments[cur_si]
+                seg_ok = False
+                is_overlay = False
+                if not mid_seg.has_outer_redirect and not _extract_raw_redirect_words(
+                    mid_seg.raw_segment
+                ):
                     if mid_seg.prog in _ARCHIVE_ALLOW_RO_PROGS:
-                        continue
-                    if mid_seg.prog == "export":
-                        if not _env_paths_ok(mid_seg.raw_segment, ex_dir):
-                            return False
-                        continue
-                    if mid_seg.prog == "git" and mid_seg.core_sig[1] in _DELTA_GIT_READONLY_SUBS:
-                        continue
-                    if mid_seg.prog == "cp":
+                        seg_ok = True
+                    elif mid_seg.prog == "export":
+                        seg_ok = _env_paths_ok(mid_seg.raw_segment, ex_dir, var_name)
+                    elif mid_seg.prog == "git" and mid_seg.core_sig[1] in _DELTA_GIT_READONLY_SUBS:
+                        seg_ok = True
+                    elif mid_seg.prog == "cp":
                         clean_cp = _strip_shell_redirects(mid_seg.args)
                         cp_pos: list[str] = []
                         cp_target_dir: str | None = None
@@ -9011,27 +9197,39 @@ class _ActionEvidenceIndex:
                                 cp_pos.append(ca)
                             ci_cp += 1
                         srcs_m = cp_pos if cp_target_dir is not None else cp_pos[:-1]
-                        if not srcs_m:
-                            return False
-                        # Allow ONLY literal test-file copies (`tests/...`, `test/...`, `*test*`)
-                        for src_m in srcs_m:
-                            s_raw = src_m.strip("'\"")
-                            if any(ch in s_raw for ch in ("$", "*", "?", "[", "`")):
-                                return False
-                            s_low = s_raw.lower()
-                            base_m = posixpath.basename(s_low.rstrip("/"))
-                            if not (
-                                s_low.startswith(("tests/", "test/"))
-                                or base_m.startswith("test_")
-                                or base_m.endswith(("_test.py", ".test.ts", ".test.js"))
-                            ):
-                                return False
-                        saw_test_overlay_cp = True
-                        continue
-                    # Fail closed on ALL other intervening commands (`git apply`, `patch`, `ln`,
-                    # `ditto`, `rsync`, `mv`, `tar`, `sed`, `python3`, etc.)!
+                        if srcs_m:
+                            all_tests_cp = True
+                            for src_m in srcs_m:
+                                s_raw = src_m.strip("'\"")
+                                if any(ch in s_raw for ch in ("$", "*", "?", "[", "`")):
+                                    all_tests_cp = False
+                                    break
+                                s_low = s_raw.lower()
+                                base_m = posixpath.basename(s_low.rstrip("/"))
+                                if not (
+                                    s_low.startswith(("tests/", "test/"))
+                                    or base_m.startswith("test_")
+                                    or base_m.endswith(("_test.py", ".test.ts", ".test.js"))
+                                ):
+                                    all_tests_cp = False
+                                    break
+                            if all_tests_cp:
+                                seg_ok = True
+                                is_overlay = True
+                if not seg_ok:
+                    st_ex[1] = cur_ci
+                    st_ex[2] = cur_si
+                    st_ex[3] = (cur_ci, cur_si)
                     return False
-            return (not require_test_overlay) or saw_test_overlay_cp
+                if is_overlay and st_ex[4] is None:
+                    st_ex[4] = (cur_ci, cur_si)
+                cur_si += 1
+            st_ex[1] = cur_ci
+            st_ex[2] = cur_si
+            first_overlay = st_ex[4]
+            return (not require_test_overlay) or (
+                first_overlay is not None and first_overlay < test_pos
+            )
 
         ruff_check_seg_count = sum(
             1
@@ -9447,12 +9645,25 @@ class _ActionEvidenceIndex:
                     and gseg.core_sig == ("git", "commit")
                     and not _git_has_other_repo_flag(gseg)
                     and _seg_at_repo_root(gseg)
+                    and not any(
+                        a in ("-q", "--quiet")
+                        or (
+                            a.startswith("-")
+                            and not a.startswith("--")
+                            and "q" in a[1:]
+                            and not a.startswith(("-m", "-F", "-C", "-c", "-t", "-u", "-S"))
+                        )
+                        for a in gseg.args
+                    )
                 ):
-                    # R9-B1: Line-anchored O(N) pattern; require unique match so pre-commit
-                    # hook output (`[lint deadbeef] ok\n[main ccccccc] x`) never poisons HEAD!
-                    shas = re.findall(r"(?m)^\[[^\]\n]*[ \t]([0-9a-fA-F]{7,40})\]", combined_out)
-                    if len(shas) == 1:
-                        self._known_head_shas = {shas[0].lower()}
+                    # R9-B1 / R10-NB2: Strictly O(N) non-overlapping `[^\[\]\n]*` pattern; require
+                    # unique bracketed SHA anywhere AND anchored at line start (no `-q` / hooks)!
+                    all_shas = re.findall(r"\[[^\[\]\n]*[ \t]([0-9a-fA-F]{7,40})\]", combined_out)
+                    anchored_shas = re.findall(
+                        r"(?m)^\[[^\[\]\n]*[ \t]([0-9a-fA-F]{7,40})\]", combined_out
+                    )
+                    if len(all_shas) == 1 and len(anchored_shas) == 1 and all_shas == anchored_shas:
+                        self._known_head_shas = {anchored_shas[0].lower()}
         elif status == "succeeded" and combined_out:
             for gseg in all_segs:
                 if (

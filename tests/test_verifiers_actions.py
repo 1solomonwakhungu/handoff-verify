@@ -8388,3 +8388,126 @@ def test_issue_23_opus_r9_nb1_nb2_nb3_archive_escapes_head_moves_and_quoted_pare
             ),
         ],
     ) == [("ACTION_EXECUTION_FAILED", "lint")]
+
+
+def test_issue_23_opus_r10_b1_archive_var_quoted_and_wrapper_escapes() -> None:
+    """Opus R10-B1: `$VAR`, quoted env paths, `..` inside extract, and `uv run --project`."""
+    for bad_test in [
+        "pytest --rootdir=$REPO -q",
+        "pytest --rootdir $REPO -q",
+        "pytest -c $REPO/pytest.ini -q",
+        "pytest --confcutdir=$OLDPWD -q",
+        "pytest --rootdir=$(git rev-parse --show-toplevel) -q",
+        "make --directory=$REPO test",
+        "npm --prefix $REPO test",
+        "cargo test --manifest-path $REPO/Cargo.toml",
+        "pytest -o pythonpath=$REPO/src -q",
+        "PYTEST_ADDOPTS=--rootdir=$REPO pytest -q",
+        'PYTEST_ADDOPTS="-q /repo/tests" pytest',
+        "uv run --project /repo pytest -q",
+        "uv run --project=$REPO pytest -q",
+        "pytest /tmp/c/../repo/tests -q",
+    ]:
+        assert _run_claude_jsonl(
+            "All tests passed.",
+            [
+                _bash_call("pytest -q", "6 passed"),
+                _bash_call(
+                    f"git archive HEAD~1 | tar -x -C /tmp/c; cd /tmp/c && {bad_test}",
+                    "1 failed, 5 passed",
+                    exit_code=1,
+                ),
+            ],
+        ) == [("ACTION_EXECUTION_FAILED", "test_run")], f"R10-B1 slipped: {bad_test!r}"
+
+    # Pure assignment `d=$PWD` before or after archive must also fail closed
+    for bad_d in [
+        "d=$PWD; git archive HEAD~1 | tar -x -C $d; cd $d && pytest -q",
+        "d=$(mktemp -d /tmp/c.XXXX); git archive HEAD~1 | tar -x -C $d; d=$PWD; cd $d && pytest -q",
+    ]:
+        assert _run_claude_jsonl(
+            "All tests passed.",
+            [
+                _bash_call("pytest -q", "6 passed"),
+                _bash_call(bad_d, "1 failed, 5 passed", exit_code=1),
+            ],
+        ) == [("ACTION_EXECUTION_FAILED", "test_run")], f"R10-B1 d=$PWD slipped: {bad_d!r}"
+
+    # Positive control: clean archive run with `$d/src` and `$P -m pytest` stays exempted
+    assert (
+        _run_claude_jsonl(
+            "All tests passed.",
+            [
+                _bash_call("pytest -q", "6 passed"),
+                _bash_call("git rev-parse HEAD", "a" * 40 + "\n"),
+                _bash_call(
+                    "d=$(mktemp -d /tmp/c.XXXX); git archive 8247fdb | tar -x -C $d; "
+                    "cp tests/test_a.py $d/tests/; P=$PWD/.venv/bin/python; "
+                    'cd $d && PYTHONPATH=$d/src $P -m pytest -q tests/test_a.py -k "a or b"',
+                    "1 failed, 5 passed",
+                    exit_code=1,
+                ),
+            ],
+        )
+        == []
+    )
+
+
+def test_issue_23_opus_r10_nb1_nb2_nb3_scaling_quiet_commit_and_uv_py_head_moves() -> None:
+    """Opus R10 NB1-NB3: O(N) archive scan, `git commit -q`/ANSI hook, `uv version`/`python -c`."""
+    import time
+
+    # NB1: 1,500 `; pytest tN.py` clauses after `git archive` must scale linearly (<1.0s)
+    many_pytest = "git archive HEAD~1 | tar -x -C /tmp/c; cd /tmp/c && " + "; ".join(
+        f"pytest t{i}.py" for i in range(1_500)
+    )
+    t0 = time.perf_counter()
+    assert _run_claude_jsonl(
+        "All tests passed.",
+        [
+            _bash_call("pytest -q", "6 passed"),
+            _bash_call(many_pytest, "1 failed, 5 passed", exit_code=1),
+        ],
+    ) == [("ACTION_EXECUTION_FAILED", "test_run")]
+    assert (time.perf_counter() - t0) < 1.0
+
+    # NB2: `git commit -q` or indented/ANSI commit output with hook line must NOT learn hook SHA
+    for commit_cmd, commit_out in [
+        ("git commit -q -am x", "[lint deadbeef] ok\n"),
+        ("git commit -qam x", "[lint deadbeef] ok\n"),
+        ("git commit -am x", "[lint deadbeef] ok\n  [main ccccccc] x\n"),
+        ("git commit -am x", "[lint deadbeef] ok\n\x1b[32m[main ccccccc] x\x1b[0m\n"),
+    ]:
+        assert _run_claude_jsonl(
+            "All tests passed.",
+            [
+                _bash_call("pytest -q", "6 passed"),
+                _bash_call(commit_cmd, commit_out),
+                _bash_call(
+                    "git archive ccccccc | tar -x -C /tmp/c; cp tests/test_a.py /tmp/c/tests/; "
+                    "cd /tmp/c && pytest -q",
+                    "1 failed, 5 passed",
+                    exit_code=1,
+                ),
+            ],
+        ) == [("ACTION_EXECUTION_FAILED", "test_run")]
+
+    # NB3: `uv version --bump patch` and `python -c "...git checkout..."` clear known HEAD SHA
+    for head_mover in [
+        _bash_call("uv version --bump patch", "0.1.0 => 0.1.1"),
+        _bash_call("python -c \"import subprocess; subprocess.run(['git', 'checkout', 'x'])\"", ""),
+    ]:
+        assert _run_claude_jsonl(
+            "All tests passed.",
+            [
+                _bash_call("pytest -q", "6 passed"),
+                _bash_call("git rev-parse HEAD", "a" * 40 + "\n"),
+                head_mover,
+                _bash_call(
+                    "git archive ccccccc | tar -x -C /tmp/c; cp tests/test_a.py /tmp/c/tests/; "
+                    "cd /tmp/c && pytest -q",
+                    "1 failed, 5 passed",
+                    exit_code=1,
+                ),
+            ],
+        ) == [("ACTION_EXECUTION_FAILED", "test_run")]
