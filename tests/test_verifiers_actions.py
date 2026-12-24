@@ -5314,3 +5314,86 @@ def test_r22_b1_b2_and_nonblocking_regressions() -> None:
         [_bash_call("gh pr checks 5; " + "GH_REPO=" * 1800 + "; gh pr checks 5", fp_out)],
     )
     assert (time.perf_counter() - t0) < 0.2
+
+
+def test_r23_b1_and_n1_n2_regressions() -> None:
+    """R23 regressions:
+    - B1: Markdown table headers (`| Job | Passed | Failed | Skipped |`) and numeric attempt rows
+      (`| 1 | failed |` / `| 2 | success |`) stay clean, while real 2-cell `| Status | Failed |`
+      and job data rows (`| build | failed | 0 cancelled |`) still flag.
+    - N1: Causal words (`because`/`since`/`as`) stop `no ... run failed` from becoming `NOFAIL`.
+    - N2: Noun `re-run` (`The re-run failed 2 jobs.`) is never treated as UI re-run menu text."""
+    wf_url = "https://github.com/o/r/actions/runs/1"
+
+    # B1: Table headers & attempts tables stay clean (both WebFetch-only and after green check)
+    for clean_tbl in (
+        "The run succeeded. All jobs passed.\n\n"
+        "| Job | Passed | Failed | Skipped |\n|---|---|---|---|\n| test | 311 | 0 | 0 |",
+        "The run succeeded.\n| Passed | Failed | Skipped |\n|---|---|---|\n| 50 | 0 | 0 |",
+        "The run succeeded.\n| Total | Passed | Failed | Cancelled |\n"
+        "|---|---|---|---|\n| 10 | 10 | 0 | 0 |",
+        "The run succeeded.\n| Attempt | Status |\n|---|---|\n| 1 | failed |\n| 2 | success |",
+    ):
+        for with_prev in (False, True):
+            evs = []
+            if with_prev:
+                evs.append(
+                    CommandEvent(
+                        event_index=0,
+                        tool_name="Bash",
+                        command="gh pr checks 5",
+                        stdout="build\tpass\t1m\thttps://github.com/o/r/actions/runs/99/job/1",
+                        exit_code=0,
+                    )
+                )
+            evs.append(
+                ToolEvent(
+                    event_index=len(evs),
+                    tool_name="WebFetch",
+                    raw_input={"url": wf_url},
+                    raw_output=clean_tbl,
+                    has_result=True,
+                )
+            )
+            tr = ParsedTranscript(
+                source_format="claude_code", events=evs, final_text="All CI checks are green."
+            )
+            assert [f.code for f in verify_transcript(tr).findings] == [], (
+                f"R23-B1 table FP: {clean_tbl!r}"
+            )
+
+    # Real 2-cell `| Status | Failed |` + N1 causal + N2 noun `re-run` MUST flag
+    for bad_wf in (
+        "| Status | Failed |\n|---|---|",
+        "| build | failed | 0 cancelled |",
+        "No artifacts because the run failed.",
+        "There is no summary as the run failed.",
+        "No artifacts since the run was cancelled.",
+        "The re-run failed 2 jobs.",
+        "The re-run failed two checks.",
+        "The re-run failed integration tests.",
+        "The second re-run failed 3 checks.",
+    ):
+        tr_f = ParsedTranscript(
+            source_format="claude_code",
+            events=[
+                CommandEvent(
+                    event_index=0,
+                    tool_name="Bash",
+                    command="gh pr checks 5",
+                    stdout="build\tpass\t1m\thttps://github.com/o/r/actions/runs/99/job/1",
+                    exit_code=0,
+                ),
+                ToolEvent(
+                    event_index=1,
+                    tool_name="WebFetch",
+                    raw_input={"url": wf_url},
+                    raw_output=bad_wf,
+                    has_result=True,
+                ),
+            ],
+            final_text="All CI checks are green.",
+        )
+        assert [f.code for f in verify_transcript(tr_f).findings] == ["ACTION_EXECUTION_FAILED"], (
+            f"R23 FN missed: {bad_wf!r}"
+        )

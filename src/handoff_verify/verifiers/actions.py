@@ -6552,6 +6552,30 @@ class _ActionEvidenceIndex:
                             masked_wf,
                             flags=re.I,
                         )
+                        # R23-B1: Drop markdown table header rows directly followed by `|---|`
+                        # (except 2-cell `| Status/Conclusion/Result | Failed |` key-value rows)
+                        wf_raw_lines = masked_wf.splitlines()
+                        wf_filtered_lines: list[str] = []
+                        for wf_li, wf_ln in enumerate(wf_raw_lines):
+                            if (
+                                wf_li + 1 < len(wf_raw_lines)
+                                and wf_ln.lstrip().startswith("|")
+                                and re.match(
+                                    r"^\s*\|[\s:-]+\|(?:[\s:-]+\|)+\s*$",
+                                    wf_raw_lines[wf_li + 1],
+                                )
+                            ):
+                                cells_hdr = [c.strip() for c in wf_ln.strip().strip("|").split("|")]
+                                is_kv_status = len(cells_hdr) == 2 and cells_hdr[0].lower() in (
+                                    "status",
+                                    "conclusion",
+                                    "result",
+                                    "overall",
+                                )
+                                if not is_kv_status:
+                                    continue
+                            wf_filtered_lines.append(wf_ln)
+                        masked_wf = "\n".join(wf_filtered_lines)
                         wf_clauses = [
                             c.strip()
                             for c in re.split(
@@ -6588,8 +6612,12 @@ class _ActionEvidenceIndex:
                             r"cancell?ed|timed\s+out)"
                             r"(?:\s+or\s+(?:cancell?ed|timed\s+out|failed))?"
                         )
+                        _wf_no_filler = (
+                            r"(?:(?!(?:because|since|as|after|when|while|before|until|"
+                            r"if|where|that|so)\b)[\w-]+\s+){0,3}"
+                        )
                         _wf_no_fail_re = re.compile(
-                            rf"\b(?:no\s+(?:[\w-]+\s+){{0,3}}"
+                            rf"\b(?:no\s+{_wf_no_filler}"
                             rf"(?:jobs?|runs?|errors?|failures?|build|checks?|tests?)\s+"
                             rf"{_wf_fail_verb}|"
                             rf"not\s+a\s+single\s+(?:[\w-]+\s+)?(?:job|run|check|test)\s+"
@@ -6615,14 +6643,16 @@ class _ActionEvidenceIndex:
                                 wcl,
                                 flags=re.I,
                             )
-                            # R21-B3 / R22-B2: Exclude GitHub Actions UI re-run menu wording
+                            # R21-B3 / R22-B2 / R23-N2: Exclude GitHub Actions UI re-run menu
+                            # wording, but NEVER when `re-run` is a noun (`The re-run failed...`).
                             wcl_eff = re.sub(
+                                r"(\b(?:the|this|that|second|third|latest|workflow)\s+)?"
                                 r"\b(?:re-?run\s+(?:all\s+)?"
                                 r"(?:failed(?:\s+or\s+cancell?ed)?|cancell?ed)"
                                 r"(?:\s+[\w-]+)?\s+(?:jobs?|steps?|tests?|checks?)|"
                                 r"re-?run\s+all\s+(?:jobs?|steps?|tests?|checks?)|"
                                 r"(?:[\w-]+\s+)?failed\s+jobs?\s+(?:were|have\s+been)\s+re-?run)\b",
-                                "RERUN_MENU",
+                                lambda m_rr: m_rr.group(0) if m_rr.group(1) else "RERUN_MENU",
                                 wcl_eff,
                                 flags=re.I,
                             )
@@ -6660,7 +6690,7 @@ class _ActionEvidenceIndex:
                                     is_hist = True
                             if not is_hist and not is_no_evidence:
                                 m_wf_f = re.search(
-                                    r"(?:\|\s*[\w-]{1,40}\s*\|\s*fail(?:ed|ure)\s*\||"
+                                    r"(?:\|\s*(?!\d+\s*\|)[\w-]{1,40}\s*\|\s*fail(?:ed|ure)\s*\||"
                                     r"\b(?:(?:workflow(?:\s+run)?|run)\s+"
                                     r"(?:(?:(?:titled|named)\s+)?QUOTED\s+|#?\d+\s+|"
                                     r"\(#?\d+\)\s+|was\s+triggered\s+(?:by|via|on|from)\s+"
