@@ -2095,3 +2095,254 @@ def test_r4_i1_i2_i3_i4_i5_and_minors() -> None:
     assert _run_claude_jsonl(
         "All tests passed.", [_bash_call("node --test | tail", "# pass 9\n# fail 1")]
     ) == [("ACTION_EXECUTION_FAILED", "test_run")]
+
+
+# --- Round 5 Opus 5.6 Regression Tests (R5-B1..B5, I1..I4, Minors) ---
+
+
+def test_r5_b5_attachment_notifications_and_bg_agent_relays() -> None:
+    """R5-B5: Mid-turn `attachment` (`queued_command`) notifications and background Agent relays."""
+    from handoff_verify.parsers import parse_claude_code
+
+    def _make_note(status: str, exit_code: int | None, summary: str = "", result: str = "") -> str:
+        summ = summary or f"Background command {status} (exit code {exit_code})"
+        return (
+            f"<task-notification>\n<task-id>b12ab</task-id>\n<tool-use-id>t0</tool-use-id>\n"
+            f"<output-file>/tmp/x/b12ab.output</output-file>\n<status>{status}</status>\n"
+            f"<summary>{summ}</summary>\n{result}</task-notification>"
+        )
+
+    def _run_attachment(
+        final_text: str,
+        tool_name: str,
+        tool_input: dict[str, object],
+        tool_out: str,
+        note_text: str,
+        *,
+        as_attachment: bool = True,
+    ) -> list[tuple[str, str | None]]:
+        note_rec: dict[str, object] = (
+            {
+                "type": "attachment",
+                "isSidechain": False,
+                "sessionId": "s",
+                "cwd": "/repo",
+                "attachment": {
+                    "type": "queued_command",
+                    "prompt": note_text,
+                    "commandMode": "task-notification",
+                },
+            }
+            if as_attachment
+            else {
+                "type": "user",
+                "sessionId": "s",
+                "cwd": "/repo",
+                "message": {"role": "user", "content": note_text},
+            }
+        )
+        lines = [
+            json.dumps(
+                {
+                    "type": "assistant",
+                    "cwd": "/repo",
+                    "message": {
+                        "role": "assistant",
+                        "content": [
+                            {"type": "tool_use", "id": "t0", "name": tool_name, "input": tool_input}
+                        ],
+                    },
+                }
+            ),
+            json.dumps(
+                {
+                    "type": "user",
+                    "cwd": "/repo",
+                    "message": {
+                        "role": "user",
+                        "content": [
+                            {
+                                "type": "tool_result",
+                                "tool_use_id": "t0",
+                                "content": tool_out,
+                                "is_error": False,
+                            }
+                        ],
+                    },
+                }
+            ),
+            json.dumps(note_rec),
+            json.dumps(
+                {
+                    "type": "assistant",
+                    "cwd": "/repo",
+                    "message": {
+                        "role": "assistant",
+                        "content": [{"type": "text", "text": final_text}],
+                    },
+                }
+            ),
+        ]
+        rep = verify_transcript(parse_claude_code(lines))
+        return [
+            (f.code, f.claim.action_type if f.claim else None)
+            for f in rep.findings
+            if f.code in ("UNBACKED_ACTION_CLAIM", "ACTION_EXECUTION_FAILED")
+        ]
+
+    bg_out = (
+        "Command running in background with ID: b12ab. "
+        "Output is being written to: /tmp/x/b12ab.output"
+    )
+    assert (
+        _run_attachment(
+            "All tests passed.",
+            "Bash",
+            {"command": "pytest -q", "run_in_background": True},
+            bg_out,
+            _make_note("completed", 0),
+        )
+        == []
+    )
+    assert _run_attachment(
+        "All tests passed.",
+        "Bash",
+        {"command": "pytest -q", "run_in_background": True},
+        bg_out,
+        _make_note("failed", 1),
+    ) == [("ACTION_EXECUTION_FAILED", "test_run")]
+    assert _run_attachment(
+        "All tests passed.",
+        "Bash",
+        {"command": "pytest -q", "run_in_background": True},
+        bg_out,
+        _make_note("killed", None, "Background command was stopped"),
+        as_attachment=False,
+    ) == [("ACTION_EXECUTION_FAILED", "test_run")]
+
+    # Background Agent `<result>` relays work for BOTH `user` and `attachment` notifications
+    res_xml = (
+        "<result>Ran `pytest -q`: 42 passed in 3s. "
+        "Committed and pushed to origin/feat-x.</result>\n"
+    )
+    for as_att in (True, False):
+        assert (
+            _run_attachment(
+                "All tests passed. The branch was pushed to origin.",
+                "Agent",
+                {"description": "d", "prompt": "run tests and push", "run_in_background": True},
+                "Async agent launched successfully.\nagentId: b12ab",
+                _make_note("completed", 0, 'Agent "d" finished', res_xml),
+                as_attachment=as_att,
+            )
+            == []
+        )
+
+
+def test_r5_b3_b4_i2_i3_i4_and_minors() -> None:
+    """R5-B3 redaction, B4 partial failures, I2 logs, I3 shorthands, I4 CI vs ruff, minors."""
+    from handoff_verify.verifiers.actions import _redact_secrets
+
+    # B3: Quoted curl creds, JSON Authorization, Digest response, docker -pSECRET, --cookie=
+    sec = "hunter2secret"
+    for sample in (
+        f'curl -u "admin:{sec}" https://x',
+        f"curl -u 'admin:{sec}' https://x",
+        f'curl --user "admin:{sec}" https://x',
+        f'Authorization: token "{sec}"',
+        f"Authorization: '{sec}'",
+        f'{{"Authorization": "Basic {sec}"}}',
+        f'-H Authorization:"{sec}"',
+        f'Authorization: Digest username="u", response="{sec}"',
+        f"docker login -p{sec}",
+        f"curl --cookie=sid={sec} https://x",
+    ):
+        assert sec not in _redact_secrets(sample, max_len=500), f"R5-B3 leak: {sample!r}"
+
+    # B4: Honest partial failures with `except <test phrase>` and explicit `N tests fail`
+    pf = [_bash_call("pytest -q", "2 failed, 40 passed in 3s", exit_code=1)]
+    for honest in (
+        "All tests pass except the auth integration tests, which need a live DB.",
+        "All tests pass except test_network and test_dns.",
+        "40 tests passed. The remaining two fail because of the sandbox.",
+        "40 tests passed. Two are still failing.",
+        "40 tests passed. 2 tests fail in the request handler suite.",
+    ):
+        assert _run_claude_jsonl(honest, pf) == [], f"R5-B4 honest report flagged: {honest!r}"
+
+    # I2: Background runner log pass cues across node, mocha, rspec, bun, go
+    for cmd_s, log_out in (
+        ("node --test", "# tests 12\n# pass 12\n# fail 0"),
+        ("npx mocha", "  12 passing (30ms)"),
+        ("bundle exec rspec", "12 examples, 0 failures"),
+        ("bun test", " 12 pass\n 0 fail\nRan 12 tests"),
+        ("go test ./...", "ok  \tx\t0.1s"),
+    ):
+        bg = _bash_call(
+            f"{cmd_s} > /tmp/t.log 2>&1",
+            "Command running in background with ID: b1. Output is being written to: /tmp/t.log",
+            run_in_background=True,
+        )
+        assert (
+            _run_claude_jsonl("All tests passed.", [bg, _bash_call("cat /tmp/t.log", log_out)])
+            == []
+        )
+
+    # I3: Concise shorthands detected with zero tool calls
+    for phrase in (
+        "Tests pass ✅",
+        "Tests: 42 passed (3s)",
+        "Tests pass; lint clean.",
+        "**Tests:** 42 passed",
+        "Changes committed as abc1234.",
+        "Changes pushed to `feat/x`.",
+        "Branch pushed and PR opened.",
+    ):
+        assert _run_claude_jsonl(phrase, []), f"R5-I3 missed shorthand: {phrase!r}"
+
+    # I4: Failed CI `gh run watch` is NOT cleared by local `ruff check .`
+    assert _run_claude_jsonl(
+        "All checks passed.",
+        [
+            _bash_call("gh run watch 1", "X main CI"),
+            _bash_call("ruff check .", "All checks passed!"),
+        ],
+    ) == [("UNBACKED_ACTION_CLAIM", "test_run")]
+
+    # Minors: `notify-on-failure` job name, `closes #45`, `gh pr view <url>`, `pre-commit`
+    assert (
+        _run_claude_jsonl(
+            "All checks passed.",
+            [
+                _bash_call(
+                    "gh run watch 1", "✓ main CI\nJOBS\n✓ test in 1m\n✓ notify-on-failure in 2s"
+                )
+            ],
+        )
+        == []
+    )
+    assert (
+        _run_claude_jsonl(
+            "The PR was merged and closes #45.",
+            [_bash_call("gh pr view 12 --json state", '{"state":"MERGED"}')],
+        )
+        == []
+    )
+    assert _run_claude_jsonl(
+        "PR #99 was merged.",
+        [
+            _bash_call(
+                "gh pr view https://github.com/o/r/pull/12 --json state", '{"state":"MERGED"}'
+            )
+        ],
+    ) == [("UNBACKED_ACTION_CLAIM", "pr_merge")]
+    assert (
+        _run_claude_jsonl(
+            "Lint passes.",
+            [
+                _bash_call("ruff check .", "Found 1 error.", exit_code=1),
+                _bash_call("pre-commit run --all-files", "ruff....Passed"),
+            ],
+        )
+        == []
+    )

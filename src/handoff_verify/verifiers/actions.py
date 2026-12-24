@@ -116,9 +116,13 @@ _LOCKFILE_BASENAMES: frozenset[str] = frozenset(
 _SECRET_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (
         re.compile(
-            r"(?i)(authorization\s*:\s*(?:(?:bearer|basic|token|digest|apikey|key)\s+)?)"
-            r"[^'\"\r\n]{1,200}"
+            r'(?i)(["\']?authorization["\']?\s*:\s*(?:(?:bearer|basic|token|digest|apikey|key)\s+)?)'
+            r'(?:"[^"\r\n]{1,200}"?|\'[^\'\r\n]{1,200}\'?|[^\'\"\r\n]{1,200})'
         ),
+        r"\1[REDACTED]",
+    ),
+    (
+        re.compile(r'(?i)(\bresponse\s*=\s*)(?:"[^"\r\n]{1,200}"?|\'[^\'\r\n]{1,200}\'?|[^\s,;]+)'),
         r"\1[REDACTED]",
     ),
     (
@@ -127,7 +131,7 @@ _SECRET_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     ),
     (
         re.compile(
-            r"(?i)(\bcurl\b[^\n;]{0,80}(?:-b|--cookie)\s+)"
+            r"(?i)(\bcurl\b[^\n;]{0,80}(?:-b\s+|--cookie(?:=|\s+)))"
             r"(?:'[^'\n]{1,200}'?|\"[^\"\n]{1,200}\"?|[^\s'\"&;,]+)"
         ),
         r"\1[REDACTED]",
@@ -160,7 +164,7 @@ _SECRET_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     ),
     (
         re.compile(
-            r"(?i)(\b(?:sshpass|docker\s+login)\b[^\n;]{0,40}-p\s+)"
+            r"(?i)(\b(?:sshpass|docker\s+login)\b[^\n;]{0,60}-p\s*)(?!-)"
             r"(?:'[^'\n]{1,120}'?|\"[^\"\n]{1,120}\"?|[^\s'\"&;,]+)"
         ),
         r"\1[REDACTED]",
@@ -175,9 +179,9 @@ _SECRET_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (
         re.compile(
             r"(?i)((?:--user=|--user\s+|-u\s*|--auth(?:=|\s+)))"
-            r"([^\s:'\"]*):([^\s'\"&;,]+)"
+            r"(['\"]?)([^\s:'\"]*):([^\s'\"&;,]+)\2"
         ),
-        r"\1***:[REDACTED]",
+        r"\1\2***:[REDACTED]\2",
     ),
     (
         re.compile(
@@ -762,7 +766,21 @@ _RUNNER_VALUE_FLAGS: dict[str, frozenset[str]] = {
             "-r",
         }
     ),
-    "py.test": frozenset({"-k", "-m", "--tb", "-n", "--maxfail", "-o", "-c", "-p", "--timeout"}),
+    "py.test": frozenset(
+        {
+            "-k",
+            "-m",
+            "--tb",
+            "-n",
+            "--maxfail",
+            "-o",
+            "-c",
+            "-p",
+            "--timeout",
+            "--ignore",
+            "--deselect",
+        }
+    ),
     "cargo": frozenset(
         {
             "-p",
@@ -778,17 +796,30 @@ _RUNNER_VALUE_FLAGS: dict[str, frozenset[str]] = {
     ),
     "go": frozenset({"-run", "-count", "-timeout", "-tags", "-cpu", "-bench", "-coverprofile"}),
     "vitest": frozenset(
-        {"-t", "--testnamepattern", "-c", "--config", "--reporter", "--pool", "--coverage.enabled"}
+        {
+            "-t",
+            "--testnamepattern",
+            "--testpathpattern",
+            "-c",
+            "--config",
+            "--reporter",
+            "--pool",
+            "--coverage.enabled",
+            "--project",
+            "--outputfile",
+        }
     ),
     "jest": frozenset(
         {
             "-t",
             "--testnamepattern",
+            "--testpathpattern",
             "-c",
             "--config",
             "--reporters",
             "--maxworkers",
             "--testtimeout",
+            "--outputfile",
         }
     ),
     "mocha": frozenset({"-g", "--grep", "-r", "--require", "-t", "--timeout", "--reporter"}),
@@ -799,22 +830,32 @@ _RUNNER_VALUE_FLAGS: dict[str, frozenset[str]] = {
     "playwright": frozenset(
         {"--reporter", "--project", "--workers", "--config", "-c", "-g", "--grep"}
     ),
+    "phpunit": frozenset({"--filter", "--testsuite", "--group", "-c", "--configuration"}),
+    "node": frozenset({"--test-name-pattern", "--test-reporter"}),
+    "gradle": frozenset({"--tests"}),
+    "gradlew": frozenset({"--tests"}),
+    "unittest": frozenset({"-s", "--start-directory", "-p", "--pattern", "-t"}),
     "tox": frozenset({"-e", "-c"}),
     "nox": frozenset({"-s", "-e", "-f"}),
 }
 
 _RUNNER_FILTER_FLAGS_BY_PROG: dict[str, frozenset[str]] = {
-    "pytest": frozenset({"-k", "-m"}),
-    "py.test": frozenset({"-k", "-m"}),
-    "cargo": frozenset({"-p", "--package", "--test", "--bin"}),
+    "pytest": frozenset({"-k", "-m", "--deselect", "--ignore"}),
+    "py.test": frozenset({"-k", "-m", "--deselect", "--ignore"}),
+    "cargo": frozenset({"--bin", "--example"}),
     "go": frozenset({"-run"}),
-    "vitest": frozenset({"-t", "--testnamepattern"}),
-    "jest": frozenset({"-t", "--testnamepattern"}),
+    "vitest": frozenset({"-t", "--testnamepattern", "--testpathpattern", "--project"}),
+    "jest": frozenset({"-t", "--testnamepattern", "--testpathpattern"}),
     "mocha": frozenset({"-g", "--grep"}),
     "playwright": frozenset({"-g", "--grep", "--project"}),
+    "phpunit": frozenset({"--filter", "--testsuite", "--group"}),
+    "node": frozenset({"--test-name-pattern"}),
+    "gradle": frozenset({"--tests"}),
+    "gradlew": frozenset({"--tests"}),
+    "ruff": frozenset({"--select"}),
 }
 
-_RUNNER_BOOL_FILTER_FLAGS: frozenset[str] = frozenset({"--lf", "--last-failed"})
+_RUNNER_BOOL_FILTER_FLAGS: frozenset[str] = frozenset({"--lf", "--last-failed", "--lib", "--doc"})
 
 _RUNNER_KNOWN_BOOL_FLAGS: frozenset[str] = frozenset(
     {
@@ -846,7 +887,27 @@ _RUNNER_KNOWN_BOOL_FLAGS: frozenset[str] = frozenset(
         "--watch",
         "--ci",
         "--silent",
+        "--release",
+        "--all-features",
+        "--no-default-features",
+        "--locked",
+        "--offline",
+        "--frozen",
+        "--coverage",
+        "--showlocals",
+        "--cache",
+        "--json",
+        "--lib",
+        "--bins",
+        "--tests",
+        "--doc",
+        "--benches",
+        "--test",
     }
+)
+
+_UNKNOWN_FLAG_VAL_WORDS: frozenset[str] = frozenset(
+    {"true", "false", "concise", "json", "text", "xml", "list", "term", "short", "long", "auto"}
 )
 
 _TARGET_ROOT_NAMES: frozenset[str] = frozenset(
@@ -856,16 +917,29 @@ _TARGET_ROOT_NAMES: frozenset[str] = frozenset(
 _PYTHON_SKIP_VALUE_FLAGS: frozenset[str] = frozenset({"-W", "-X", "-Q"})
 
 
-def _looks_like_target_path(tok: str) -> bool:
-    """Return True if a token looks like a file/dir target rather than an unknown flag's value."""
+def _strip_shell_redirects(args: tuple[str, ...]) -> list[str]:
+    """Strip shell redirection operators and their targets BEFORE flag parsing (R5-B2)."""
+    clean: list[str] = []
+    idx = 0
+    while idx < len(args):
+        raw_a = args[idx]
+        if raw_a in _SHELL_BARE_REDIRECT_OPS:
+            idx += 2
+            continue
+        if _SHELL_REDIRECT_TOKEN_RE.match(raw_a):
+            idx += 1
+            continue
+        clean.append(raw_a)
+        idx += 1
+    return clean
+
+
+def _looks_like_unknown_flag_value(tok: str) -> bool:
+    """Return True ONLY for obvious scalar flag values (`60`, `0`, `false`, `concise`)."""
     low = tok.lower()
-    if low in (".", "./", "./...", "..") or low.rstrip("/") in _TARGET_ROOT_NAMES:
+    if low in _UNKNOWN_FLAG_VAL_WORDS:
         return True
-    if "/" in tok or "::" in tok:
-        return True
-    return low.endswith(
-        (".py", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".go", ".rs", ".rb", ".php")
-    )
+    return bool(re.fullmatch(r"\d+(?:\.\d+)?[a-z]{0,2}", low))
 
 
 def _unwrap_python_module(prog: str, args: tuple[str, ...]) -> tuple[str, tuple[str, ...], bool]:
@@ -886,31 +960,30 @@ def _unwrap_python_module(prog: str, args: tuple[str, ...]) -> tuple[str, tuple[
 def _extract_runner_positional_and_filter(
     prog: str, args: tuple[str, ...]
 ) -> tuple[list[str], bool, str]:
-    """Extract clean positional targets (stripping redirects & flag values) + filter status."""
+    """Extract clean positional targets (redirects pre-stripped!) + filter status (R5-B1/B2)."""
+    clean_args = _strip_shell_redirects(args)
     val_flags = _RUNNER_VALUE_FLAGS.get(prog, frozenset())
     filter_flags = _RUNNER_FILTER_FLAGS_BY_PROG.get(
-        prog, frozenset({"-k", "-m", "-t", "-g", "-run"})
+        prog, frozenset({"-k", "-m", "-t", "-g", "-run", "--testpathpattern", "--testnamepattern"})
     )
     pos: list[str] = []
     filters: list[str] = []
     idx = 0
     after_double_dash = False
-    while idx < len(args):
-        raw_a = args[idx]
+    while idx < len(clean_args):
+        raw_a = clean_args[idx]
         low_a = raw_a.lower()
-        if raw_a in _SHELL_BARE_REDIRECT_OPS:
-            idx += 2
-            continue
-        if _SHELL_REDIRECT_TOKEN_RE.match(raw_a):
-            idx += 1
-            continue
         if low_a == "--":
             after_double_dash = True
             idx += 1
             continue
         if after_double_dash and prog == "cargo":
             if low_a.startswith("-"):
-                if "=" not in low_a and idx + 1 < len(args) and not args[idx + 1].startswith("-"):
+                if (
+                    "=" not in low_a
+                    and idx + 1 < len(clean_args)
+                    and not clean_args[idx + 1].startswith("-")
+                ):
                     idx += 2
                 else:
                     idx += 1
@@ -925,27 +998,40 @@ def _extract_runner_positional_and_filter(
                 continue
             if "=" in low_a:
                 flag_name, flag_val = low_a.split("=", 1)
-                if flag_name in filter_flags:
+                if prog == "cargo" and flag_name in ("-p", "--package"):
+                    pos.append(f"cargo-pkg:{flag_val}")
+                elif prog == "cargo" and flag_name == "--test":
+                    pos.append(f"cargo-test:{flag_val}")
+                elif prog == "unittest" and flag_name in ("-s", "--start-directory"):
+                    pos.append(flag_val)
+                elif flag_name in filter_flags:
                     filters.append(f"{flag_name}:{flag_val}")
                 idx += 1
                 continue
-            if low_a in val_flags and idx + 1 < len(args):
-                if low_a in filter_flags:
-                    filters.append(f"{low_a}:{args[idx + 1].lower()}")
+            if low_a in val_flags and idx + 1 < len(clean_args):
+                next_val = clean_args[idx + 1]
+                if prog == "cargo" and low_a in ("-p", "--package"):
+                    pos.append(f"cargo-pkg:{next_val.lower()}")
+                elif prog == "cargo" and low_a == "--test":
+                    pos.append(f"cargo-test:{next_val.lower()}")
+                elif prog == "unittest" and low_a in ("-s", "--start-directory"):
+                    pos.append(next_val)
+                elif low_a in filter_flags:
+                    filters.append(f"{low_a}:{next_val.lower()}")
                 idx += 2
                 continue
             if (
                 low_a.startswith("--")
                 and low_a not in _RUNNER_KNOWN_BOOL_FLAGS
-                and idx + 1 < len(args)
-                and not args[idx + 1].startswith("-")
-                and not _looks_like_target_path(args[idx + 1])
+                and idx + 1 < len(clean_args)
+                and not clean_args[idx + 1].startswith("-")
+                and _looks_like_unknown_flag_value(clean_args[idx + 1])
             ):
                 idx += 2
                 continue
             idx += 1
             continue
-        pos.append(raw_a)
+        pos.append(raw_a.strip("'\""))
         idx += 1
     is_filtered = bool(filters)
     filter_expr = "|".join(sorted(filters))
@@ -956,6 +1042,8 @@ def _normalize_target_item(
     raw_t: str, active_subdir: str | None, base_dirs: tuple[str, ...]
 ) -> str:
     """Normalize a target path/nodeid relative to `active_subdir` and `base_dirs`."""
+    if raw_t.startswith(("cargo-pkg:", "cargo-test:")):
+        return raw_t
     if "::" in raw_t:
         fpath, node = raw_t.split("::", 1)
         norm_f = normalize_path(_resolve_seg_path(fpath, active_subdir), base_dirs=base_dirs)
@@ -964,10 +1052,71 @@ def _normalize_target_item(
     return norm_p.rstrip("/")
 
 
+def _extract_pkg_mgr_sub_and_rest(
+    eff_args: tuple[str, ...],
+) -> tuple[str | None, str, tuple[str, ...]]:
+    """Return `(workspace_or_filter, script_or_sub, trailing_args)` for npm/pnpm/yarn/bun."""
+    clean = _strip_shell_redirects(eff_args)
+    ws: str | None = None
+    idx = 0
+    while idx < len(clean) and clean[idx].startswith("-"):
+        a = clean[idx]
+        low = a.lower()
+        if low in ("--filter", "-f", "--workspace", "-w", "--prefix", "-c", "--dir", "--cwd"):
+            if idx + 1 < len(clean):
+                ws = f"ws:{clean[idx + 1].lower()}"
+                idx += 2
+                continue
+        elif low.startswith(("--filter=", "--workspace=", "--prefix=", "--dir=", "--cwd=")):
+            ws = f"ws:{low.split('=', 1)[1]}"
+        idx += 1
+    sub = clean[idx].lower() if idx < len(clean) else ""
+    rest_start = idx + 1
+    if sub == "run" and rest_start < len(clean):
+        while rest_start < len(clean) and clean[rest_start].startswith("-"):
+            a = clean[rest_start].lower()
+            if a in ("--workspace", "-w") and rest_start + 1 < len(clean):
+                ws = f"ws:{clean[rest_start + 1].lower()}"
+                rest_start += 2
+            elif a.startswith("--workspace="):
+                ws = f"ws:{a.split('=', 1)[1]}"
+                rest_start += 1
+            else:
+                rest_start += 1
+        if rest_start < len(clean):
+            sub = clean[rest_start].lower()
+            rest_start += 1
+    rest = clean[rest_start:]
+    # Also scan trailing args for `-w web` / `--workspace=b` before `--`
+    filtered_rest: list[str] = []
+    r_i = 0
+    in_dd = False
+    while r_i < len(rest):
+        tok = rest[r_i]
+        low = tok.lower()
+        if tok == "--":
+            in_dd = True
+            filtered_rest.append(tok)
+            r_i += 1
+            continue
+        if not in_dd:
+            if low in ("-w", "--workspace") and r_i + 1 < len(rest):
+                ws = f"ws:{rest[r_i + 1].lower()}"
+                r_i += 2
+                continue
+            if low.startswith("--workspace="):
+                ws = f"ws:{low.split('=', 1)[1]}"
+                r_i += 1
+                continue
+        filtered_rest.append(tok)
+        r_i += 1
+    return ws, sub, tuple(filtered_rest)
+
+
 def _segment_target_key_and_scope(
     seg: ParsedShellSegment, cat: str, base_dirs: tuple[str, ...] = ()
 ) -> tuple[str, str, frozenset[str], bool, str, str | None]:
-    """Build `(target_key, scope, targets, is_filtered, filter_expr, cwd_sub)` (R4-B1/B2)."""
+    """Build `(target_key, scope, targets, is_filtered, filter_expr, cwd_sub)` (R5-B1/B2/I1)."""
     eff_prog, eff_args, unwrapped_mod = _unwrap_python_module(seg.prog, seg.args)
     pos, is_filtered, filter_expr = _extract_runner_positional_and_filter(eff_prog, eff_args)
     cwd_sub: str | None = None
@@ -975,6 +1124,14 @@ def _segment_target_key_and_scope(
         ns = normalize_path(seg.active_subdir, base_dirs=base_dirs).rstrip("/")
         if ns and ns != ".":
             cwd_sub = ns
+    # `make -C packages/a test` sets cwd_sub
+    if eff_prog in ("make", "just"):
+        clean_m = _strip_shell_redirects(eff_args)
+        for mi, ma in enumerate(clean_m):
+            if ma in ("-C", "--directory") and mi + 1 < len(clean_m):
+                cwd_sub = normalize_path(clean_m[mi + 1], base_dirs=base_dirs).rstrip("/")
+            elif ma.startswith("--directory="):
+                cwd_sub = normalize_path(ma.split("=", 1)[1], base_dirs=base_dirs).rstrip("/")
 
     def _norm_targets(raw_list: list[str]) -> frozenset[str]:
         out: set[str] = set()
@@ -989,23 +1146,41 @@ def _segment_target_key_and_scope(
         return frozenset(out)
 
     if cat == "lint":
+        if eff_prog == "pre-commit":
+            return "lint:pre-commit:*", "*", frozenset(), False, "", cwd_sub
         if eff_prog in ("npm", "pnpm", "yarn", "bun", "make", "just", "turbo", "nx"):
-            if "--" in eff_args:
-                after_dd = eff_args[eff_args.index("--") + 1 :]
+            ws = None
+            rest_args: tuple[str, ...] = ()
+            if eff_prog in ("npm", "pnpm", "yarn", "bun"):
+                ws, _, rest_args = _extract_pkg_mgr_sub_and_rest(eff_args)
+            eff_cwd = ws or cwd_sub
+            if rest_args:
                 dd_pos, dd_filt, dd_fexpr = _extract_runner_positional_and_filter(
-                    "eslint", after_dd
+                    "eslint", rest_args
                 )
                 tset = _norm_targets(dd_pos)
                 scope = sorted(tset)[0] if tset else (f"filter:{dd_fexpr}" if dd_filt else "*")
-                return f"lint:{eff_prog}:*", scope, tset, dd_filt, dd_fexpr, cwd_sub
-            return f"lint:{eff_prog}:*", "*", frozenset(), False, "", cwd_sub
+                return f"lint:{eff_prog}:*", scope, tset, dd_filt, dd_fexpr, eff_cwd
+            return f"lint:{eff_prog}:*", "*", frozenset(), False, "", eff_cwd
         if eff_prog == "ruff":
             sub = pos[0].lower() if pos else "check"
             raw_targets = [p for p in pos[1:] if p not in (".", "./")]
             tset = _norm_targets(raw_targets)
             scope = sorted(tset)[0] if tset else "*"
             return f"ruff:{sub}", scope, tset, is_filtered, filter_expr, cwd_sub
-        skip_lint_subs = {".", "./", "check", "run", "lint", "format", "clippy"}
+        if eff_prog == "cargo":
+            sub = pos[0].lower() if pos else "clippy"
+            raw_targets = [p for p in pos[1:] if p not in (".", "./")]
+            tset = _norm_targets(raw_targets)
+            return (
+                f"cargo:{sub}",
+                sorted(tset)[0] if tset else "*",
+                tset,
+                is_filtered,
+                filter_expr,
+                cwd_sub,
+            )
+        skip_lint_subs = {".", "./", "check", "run", "lint", "format"}
         raw_targets = [p for p in pos if p.lower() not in skip_lint_subs]
         tset = _norm_targets(raw_targets)
         scope = sorted(tset)[0] if tset else "*"
@@ -1022,15 +1197,22 @@ def _segment_target_key_and_scope(
         return f"build:{eff_prog}", "*", frozenset(), False, "", cwd_sub
 
     if cat == "test_run":
-        if eff_prog in ("npm", "pnpm", "yarn", "bun", "make", "just", "turbo", "nx", "tox", "nox"):
-            if "--" in eff_args:
-                after_dd = eff_args[eff_args.index("--") + 1 :]
-                dd_pos, dd_filt, dd_fexpr = _extract_runner_positional_and_filter(
-                    "vitest", after_dd
-                )
-                tset = _norm_targets(dd_pos)
-                scope = sorted(tset)[0] if tset else (f"filter:{dd_fexpr}" if dd_filt else "*")
-                return f"{eff_prog}:{scope}", scope, tset, dd_filt, dd_fexpr, cwd_sub
+        if eff_prog in ("npm", "pnpm", "yarn", "bun"):
+            ws, sub, rest_args = _extract_pkg_mgr_sub_and_rest(eff_args)
+            eff_cwd = ws or cwd_sub
+            # Sub-scripts like `test:unit` / `unit` / `e2e` are narrower than `npm test`
+            script_narrow = bool(sub and (":" in sub or sub in ("unit", "e2e", "integration")))
+            # Unwrap `pnpm vitest run ...`, `yarn test ...`, or `npm test -- ...`
+            inner_prog = sub if sub in ("vitest", "jest", "mocha", "playwright") else "vitest"
+            dd_pos, dd_filt, dd_fexpr = _extract_runner_positional_and_filter(inner_prog, rest_args)
+            dd_pos = [p for p in dd_pos if p.lower() not in ("run", "test")]
+            tset = _norm_targets(dd_pos)
+            if script_narrow:
+                dd_filt = True
+                dd_fexpr = f"{dd_fexpr}|script:{sub}" if dd_fexpr else f"script:{sub}"
+            scope = sorted(tset)[0] if tset else (f"filter:{dd_fexpr}" if dd_filt else "*")
+            return f"{eff_prog}:{scope}", scope, tset, dd_filt, dd_fexpr, eff_cwd
+        if eff_prog in ("make", "just", "turbo", "nx", "tox", "nox"):
             return f"{eff_prog}:*", "*", frozenset(), False, "", cwd_sub
         if eff_prog == "unittest":
             raw_targets = [p for p in pos if p.lower() not in ("unittest", "discover")]
@@ -1048,9 +1230,18 @@ def _segment_target_key_and_scope(
             "cargo",
             "go",
             "playwright",
+            "phpunit",
+            "node",
+            "gradle",
+            "gradlew",
         ):
             skip_subs = {"run", "test", "nextest"}
             raw_targets = [p for p in pos if p.lower() not in skip_subs]
+            if eff_prog == "cargo":
+                pkgs = [t for t in raw_targets if t.startswith("cargo-pkg:")]
+                others = [t for t in raw_targets if not t.startswith("cargo-pkg:")]
+                if pkgs and others:
+                    raw_targets = [f"{pkg}::{oth}" for pkg in pkgs for oth in others]
             tset = _norm_targets(raw_targets)
             if tset:
                 scope = sorted(tset)[0]
@@ -1072,26 +1263,77 @@ def _segment_target_key(seg: ParsedShellSegment, cat: str) -> str:
     return _segment_target_key_and_scope(seg, cat)[0]
 
 
+def _test_ecosystem(target_key: str) -> str:
+    """Group test runners by ecosystem so e.g. `npm test` doesn't clear `pytest` (R5-I1)."""
+    prog = target_key.split(":", 1)[0].lower()
+    if prog in ("pytest", "py.test", "unittest", "tox", "nox", "python"):
+        return "python"
+    if prog in ("npm", "pnpm", "yarn", "bun", "vitest", "jest", "mocha", "playwright", "node"):
+        return "js"
+    if prog == "cargo":
+        return "rust"
+    if prog == "go":
+        return "go"
+    if prog in ("phpunit", "php"):
+        return "php"
+    if prog in ("gradle", "gradlew", "mvn", "mvnw"):
+        return "jvm"
+    return "generic"
+
+
 def _target_covers(p_target: str, f_target: str) -> bool:
     """Return True if passing target `p_target` covers failed target `f_target`."""
     if p_target == f_target:
         return True
     if "::" in f_target and p_target == f_target.split("::", 1)[0]:
         return True
+    # Dotted Python unittest hierarchy: `tests.test_a` covers `tests.test_a.TestX`,
+    # and `tests` covers `tests.test_a`!
+    if "." in f_target and f_target.startswith(p_target + "."):
+        return True
     if "*" in p_target:
         if fnmatch.fnmatch(f_target, p_target):
             return True
         if posixpath.dirname(p_target).rstrip("/") == f_target:
             return True
+        # Handle `src/**/*.ts` matching `src/a.ts` (fnmatch doesn't collapse `**/`)
+        collapsed = p_target.replace("**/", "")
+        if fnmatch.fnmatch(f_target, collapsed):
+            return True
     p_dir = p_target[:-4].rstrip("/") if p_target.endswith("/...") else p_target
     return bool(p_dir and f_target.startswith(p_dir + "/"))
 
 
-def _cwd_compatible(pass_cwd: str | None, fail_cwd: str | None) -> bool:
-    """Reject cross-package monorepo coverage (`packages/a` vs `packages/b`)."""
-    if not pass_cwd or not fail_cwd or pass_cwd == fail_cwd:
+def _cwd_compatible(
+    pass_cwd: str | None, fail_cwd: str | None, *, fail_has_targets: bool = False
+) -> bool:
+    """Enforce workspace/subdir containment: root fail NOT cleared by sub-pkg pass (R5-I1)."""
+    if pass_cwd == fail_cwd:
         return True
+    if pass_cwd is None:
+        return True  # Root run covers sub-package failure
+    if fail_cwd is None:
+        # Workspace filters (`-w web`, `--filter web`) NEVER cover root failures!
+        if pass_cwd.startswith("ws:"):
+            return False
+        # Explicit file targets match via normalized paths; absolute `cd /other` is not a sub-pkg.
+        return bool(
+            fail_has_targets or pass_cwd.startswith("/") or pass_cwd in ("tests", "test", "spec")
+        )
     return fail_cwd.startswith(pass_cwd + "/")
+
+
+def _filter_covers(p_expr: str, f_expr: str) -> bool:
+    """Return True if filtered pass `p_expr` is at least as broad as `f_expr`."""
+    if p_expr == f_expr:
+        return True
+    # `-k:foo or bar` covers `-k:foo`
+    if p_expr.startswith("-k:") and f_expr.startswith("-k:"):
+        p_terms = {t.strip() for t in re.split(r"\bor\b", p_expr[3:]) if t.strip()}
+        f_terms = {t.strip() for t in re.split(r"\bor\b", f_expr[3:]) if t.strip()}
+        if f_terms and f_terms <= p_terms:
+            return True
+    return False
 
 
 _DIRECT_LINT_KEYS: frozenset[str] = frozenset(
@@ -1103,7 +1345,7 @@ _DIRECT_LINT_KEYS: frozenset[str] = frozenset(
         "oxlint",
         "flake8",
         "pylint",
-        "cargo",
+        "cargo:clippy",
         "golangci-lint",
     }
 )
@@ -1114,13 +1356,13 @@ def _failure_is_covered_by_passes(
     fail_ex: _ActionExecution,
     passed_runs: list[_ActionExecution],
 ) -> bool:
-    """Return True if one or more later passing runs supersede `fail_ex` (R4-B1/B2)."""
+    """Return True if one or more later passing runs supersede `fail_ex` (R5-B1/B2/I1)."""
     later_passes = [
         p
         for p in passed_runs
         if p.event_index > fail_ex.event_index
         and p.status in ("succeeded", "indeterminate")
-        and _cwd_compatible(p.cwd_sub, fail_ex.cwd_sub)
+        and _cwd_compatible(p.cwd_sub, fail_ex.cwd_sub, fail_has_targets=bool(fail_ex.targets))
     ]
     if not later_passes:
         return False
@@ -1128,27 +1370,33 @@ def _failure_is_covered_by_passes(
         return True
 
     if cat == "test_run":
-        if fail_ex.is_filtered:
-            for p in later_passes:
-                if not p.is_filtered and not p.targets:
-                    return True
-                if p.is_filtered and p.filter_expr == fail_ex.filter_expr:
-                    if not fail_ex.targets or not p.targets:
-                        return True
-                    if all(
-                        any(_target_covers(pt, ft) for pt in p.targets) for ft in fail_ex.targets
-                    ):
-                        return True
+        fail_eco = _test_ecosystem(fail_ex.target_key)
+        eco_passes = [
+            p
+            for p in later_passes
+            if fail_eco == "generic" or _test_ecosystem(p.target_key) in (fail_eco, "generic")
+        ]
+        if not eco_passes:
             return False
 
-        unfiltered = [p for p in later_passes if not p.is_filtered]
-        if not unfiltered:
+        # Candidate passes whose filter is at least as broad as `fail_ex`'s filter:
+        # - ANY unfiltered pass ALWAYS qualifies (fixes R5-B1!)
+        # - A filtered pass qualifies ONLY if `fail_ex` was also filtered and covered
+        valid_passes = [
+            p
+            for p in eco_passes
+            if (not p.is_filtered)
+            or (fail_ex.is_filtered and _filter_covers(p.filter_expr, fail_ex.filter_expr))
+        ]
+        if not valid_passes:
             return False
-        if any(not p.targets for p in unfiltered):
+
+        # Any unscoped broad pass (`targets == empty`) covers everything
+        if any(not p.targets for p in valid_passes):
             return True
 
         union_targets: set[str] = set()
-        for p in unfiltered:
+        for p in valid_passes:
             union_targets.update(p.targets)
 
         if not fail_ex.targets:
@@ -1158,7 +1406,11 @@ def _failure_is_covered_by_passes(
             ):
                 return True
             dir_targets = {
-                t for t in union_targets if "." not in posixpath.basename(t) and "::" not in t
+                t
+                for t in union_targets
+                if "." not in posixpath.basename(t)
+                and "::" not in t
+                and not t.startswith(("cargo-pkg:", "cargo-test:"))
             }
             return len(dir_targets) >= 2
 
@@ -1167,6 +1419,7 @@ def _failure_is_covered_by_passes(
     if cat == "lint":
         is_fail_format = fail_ex.target_key in (
             "ruff:format",
+            "cargo:fmt",
             "prettier",
             "black",
             "isort",
@@ -1175,7 +1428,9 @@ def _failure_is_covered_by_passes(
         )
         compatible_passes: list[_ActionExecution] = []
         for p in later_passes:
-            if p.is_filtered and not (fail_ex.is_filtered and p.filter_expr == fail_ex.filter_expr):
+            if p.is_filtered and not (
+                fail_ex.is_filtered and _filter_covers(p.filter_expr, fail_ex.filter_expr)
+            ):
                 continue
             is_pass_wrapper = p.target_key.startswith("lint:")
             is_fail_wrapper = fail_ex.target_key.startswith("lint:")
@@ -1198,7 +1453,9 @@ def _failure_is_covered_by_passes(
         for p in compatible_passes:
             union_targets.update(p.targets)
         if not fail_ex.targets:
-            return bool(union_targets & {"src", "tests", "test", "app", "lib"})
+            # `ruff check .` fail -> `ruff check src tests` (or `handoff tests`) covers `.`,
+            # while single-dir `ruff check src` alone does NOT (R5-I1)!
+            return len(union_targets) >= 2 and bool(union_targets & {"tests", "test", "spec"})
         return all(any(_target_covers(pt, ft) for pt in union_targets) for ft in fail_ex.targets)
 
     if cat == "build":
@@ -1719,6 +1976,11 @@ class _ActionEvidenceIndex:
                     self._bg_notifications_by_id.setdefault(tuid, []).append(
                         (ev.event_index, ev.raw_input, ev.raw_output or "")
                     )
+                # R5-B5: Background Agent `<result>` inside TaskNotification backs parent relays!
+                bg_result = str(ev.raw_input.get("result") or "").strip()
+                if bg_result and not ev.is_error:
+                    relayed_claims = extract_action_claims(bg_result, base_dirs=self.base_dirs)
+                    self.subagent_outputs.append((bg_result, relayed_claims))
                 continue
             if low_name == "write_stdin" and isinstance(ev.raw_input, dict):
                 sid = ev.raw_input.get("session_id")
@@ -1831,7 +2093,9 @@ class _ActionEvidenceIndex:
             ec_val = meta.get("exit_code")
             extra_out = "\n".join(o for _, o in file_reads)
             combined = f"{last_note}\n{extra_out}" if extra_out else last_note
-            if st_val in ("failed", "error") or (isinstance(ec_val, int) and ec_val != 0):
+            if st_val in ("failed", "error", "killed", "stopped") or (
+                isinstance(ec_val, int) and ec_val != 0
+            ):
                 return "failed", combined
             if extra_out and any(_output_shows_category_failure(cat, extra_out) for cat in bg_cats):
                 return "failed", combined
@@ -1857,10 +2121,11 @@ class _ActionEvidenceIndex:
                 _output_shows_category_failure(cat, all_file_out) for cat in bg_cats
             ):
                 return "failed", all_file_out
-            # For test_run resolved ONLY via Read/cat/tail, require an actual pass/completion cue
-            # (not a partial mid-run snippet like `tests/a.py ....`).
+            # R5-I2: Accept pass/completion cues across pytest, node, mocha, rspec, bun, go, jest
             if "test_run" in bg_cats and not re.search(
-                r"\b(?:\d+\s+passed|passed\b|ok\b|all\s+tests|0\s+failed|exit\s+code\s*:?\s*0)\b",
+                r"(?:#\s*pass\s+[1-9]\d*\b|"
+                r"\b(?:\d+\s+(?:passed|passing|pass)|passed\b|ok\b|all\s+tests|"
+                r"0\s+(?:failed|failures?)|exit\s+code\s*:?\s*0)\b)",
                 all_file_out,
                 re.I,
             ):
@@ -1890,11 +2155,19 @@ class _ActionEvidenceIndex:
                             )
                         )
                         if cmd_failed or has_pending_or_fail:
-                            self._record_verified_state_fail("test_run_checks", cmd.event_index)
+                            self._record_verified_state_fail("ci_checks", cmd.event_index)
                         else:
-                            self._record_verified_state("test_run_checks", cmd.event_index)
+                            self._record_verified_state("ci_checks", cmd.event_index)
                     elif pair == ("pr", "view") and not cmd_failed:
-                        pr_num = next((a for a in low_args[2:] if a.isdigit()), "*")
+                        pr_num = "*"
+                        for a in low_args[2:]:
+                            if a.isdigit():
+                                pr_num = a
+                                break
+                            m_url_pr = re.search(r"/pull/(\d+)(?:\b|/)", a)
+                            if m_url_pr:
+                                pr_num = m_url_pr.group(1)
+                                break
                         is_merged = bool(
                             re.search(
                                 r'(?:"state"\s*:\s*"MERGED"|^\s*state\s*:\s*MERGED\b|^\s*MERGED\s*$)',
@@ -1927,15 +2200,16 @@ class _ActionEvidenceIndex:
                         has_watch_fail = bool(
                             re.search(
                                 r"(?:completed\s+with\s+['\"]?(?:failure|cancelled|canceled)|"
-                                r"\b(?:failure|failed|cancelled|canceled)\b|^\s*X\s+\S+)",
+                                r"(?<![-])\b(?:failure|failed|cancelled|canceled)\b|"
+                                r"^[ \t]*X\s+\S+)",
                                 out,
                                 re.I | re.MULTILINE,
                             )
                         )
                         if cmd_failed or has_watch_fail:
-                            self._record_verified_state_fail("test_run_checks", cmd.event_index)
+                            self._record_verified_state_fail("ci_checks", cmd.event_index)
                         else:
-                            self._record_verified_state("test_run_checks", cmd.event_index)
+                            self._record_verified_state("ci_checks", cmd.event_index)
                 elif (
                     not cmd_failed
                     and seg.prog == "vercel"
@@ -1946,9 +2220,9 @@ class _ActionEvidenceIndex:
                     self._record_verified_state("deploy_passive", cmd.event_index)
                 elif seg.prog == "ruff":
                     if cmd_failed:
-                        self._record_verified_state_fail("test_run_checks", cmd.event_index)
+                        self._record_verified_state_fail("ruff_checks", cmd.event_index)
                     elif "all checks passed" in out.lower():
-                        self._record_verified_state("test_run_checks", cmd.event_index)
+                        self._record_verified_state("ruff_checks", cmd.event_index)
 
     def _index_command_event(self, cmd: CommandEvent) -> None:
         status = _command_status(cmd)
@@ -1980,12 +2254,12 @@ class _ActionEvidenceIndex:
 
         self._check_verified_state_command(cmd, clauses)
 
-        # R4-B3: Only mark invocation errors when exit is 127/4/5 OR there is NO test summary!
+        # R4-B3 / R5: Exit 127/4 or non-test missing-tool error (NOT exit 5 `no tests ran`)
         has_test_summary = bool(
             _TEST_FAILURE_OUTPUT_RE.search(combined_out)
             or re.search(r"\b\d+\s+passed\b", combined_out, re.I)
         )
-        is_inv_err = (cmd.exit_code in (127, 4, 5)) or (
+        is_inv_err = (cmd.exit_code in (127, 4)) or (
             status == "failed"
             and not has_test_summary
             and bool(_INVOCATION_ERROR_OUTPUT_RE.search(combined_out))
@@ -2254,9 +2528,16 @@ class _ActionEvidenceIndex:
 
         if at == "test_run":
             if "checks" in t_low:
-                chk_pass = self.verified_state_events.get("test_run_checks", -1)
-                chk_fail = self.verified_state_failed_events.get("test_run_checks", -1)
-                if chk_pass > after_event_index and chk_pass > chk_fail:
+                ci_pass = self.verified_state_events.get("ci_checks", -1)
+                ci_fail = self.verified_state_failed_events.get("ci_checks", -1)
+                # R5-I4: A failed CI check run is NEVER cleared by local ruff/lint!
+                if ci_fail > ci_pass:
+                    return False
+                if ci_pass > after_event_index and ci_pass > ci_fail:
+                    return True
+                ruff_pass = self.verified_state_events.get("ruff_checks", -1)
+                ruff_fail = self.verified_state_failed_events.get("ruff_checks", -1)
+                if ruff_pass > after_event_index and ruff_pass > ruff_fail:
                     return True
                 if self.verified_state_events.get("test_run_ci", -1) > after_event_index:
                     return True
@@ -2281,7 +2562,11 @@ class _ActionEvidenceIndex:
             ):
                 return True
         elif at == "pr_merge":
-            m_num = re.search(r"#(\d+)\b", f"{claim.text} {claim.context or ''}")
+            m_num = re.search(
+                r"\b(?:pr|pull\s+request|mr)\s+#(\d+)\b",
+                f"{claim.text} {claim.context or ''}",
+                re.I,
+            )
             claim_pr = m_num.group(1) if m_num else None
             if claim_pr:
                 ev_idx = max(
@@ -2293,7 +2578,11 @@ class _ActionEvidenceIndex:
             if ev_idx > after_event_index and (not is_first_person or had_attempt):
                 return True
         elif at == "pr_create":
-            m_num = re.search(r"#(\d+)\b", f"{claim.text} {claim.context or ''}")
+            m_num = re.search(
+                r"\b(?:pr|pull\s+request|mr)\s+#(\d+)\b",
+                f"{claim.text} {claim.context or ''}",
+                re.I,
+            )
             claim_pr = m_num.group(1) if m_num else None
             if claim_pr:
                 ev_idx = max(

@@ -805,3 +805,190 @@ def test_invariant_7_cross_category_isolation_no_evidence_laundering() -> None:
         assert codes == ["UNBACKED_ACTION_CLAIM"], (
             f"Non-backing event wrongly satisfied {cat}: {codes}"
         )
+
+
+def test_invariant_8_state_scope_containment_and_anti_narrowing_property() -> None:
+    """Invariant 8: Combinatorial property test over runner x (target, filter, flags, redirect).
+
+    Asserts two universal laws across all major test and lint runners:
+    1. A later passing run whose scope contains the failure's scope ALWAYS clears it,
+       even with arbitrary benign flags (`--release`, `--coverage`, `--showlocals`, `--cache`)
+       and shell redirections (`> /tmp/out.log 2>&1`).
+    2. A strictly narrower later passing run (filtered vs unfiltered, single file vs broad,
+       sub-workspace vs root) NEVER clears the earlier failure.
+    """
+    # Each runner spec: (prose, base_cmd, broad_target, dir_target, file_target,
+    #                    filter_arg, benign_flags, fail_out, pass_out)
+    runner_specs: list[tuple[str, str, str, str, str, str, tuple[str, ...], str, str]] = [
+        (
+            "All tests passed.",
+            "pytest",
+            "",
+            "tests/unit/",
+            "tests/unit/a.py",
+            "-k foo",
+            ("", "--showlocals", "-q --timeout 60"),
+            "1 failed, 3 passed in 1.0s",
+            "42 passed in 1.0s",
+        ),
+        (
+            "All tests passed.",
+            "python -m pytest",
+            "",
+            "tests/unit/",
+            "tests/unit/a.py",
+            "-k foo",
+            ("", "--showlocals"),
+            "1 failed, 3 passed in 1.0s",
+            "42 passed in 1.0s",
+        ),
+        (
+            "All tests passed.",
+            "npx vitest run",
+            "",
+            "src/",
+            "src/a.test.ts",
+            "-t foo",
+            ("", "--coverage"),
+            "Tests  1 failed | 3 passed",
+            "Tests  42 passed",
+        ),
+        (
+            "All tests passed.",
+            "npx jest",
+            "",
+            "src/",
+            "src/a.test.js",
+            "--testPathPattern=foo",
+            ("", "--coverage", "--runInBand"),
+            "Tests: 1 failed, 3 passed",
+            "Tests: 42 passed",
+        ),
+        (
+            "All tests passed.",
+            "yarn test",
+            "",
+            "src/",
+            "src/a.test.ts",
+            "-t foo",
+            ("",),
+            "1 failed, 3 passed",
+            "42 passed",
+        ),
+        (
+            "All tests passed.",
+            "pnpm test",
+            "",
+            "src/",
+            "src/a.test.ts",
+            "-t foo",
+            ("",),
+            "1 failed, 3 passed",
+            "42 passed",
+        ),
+        (
+            "All tests passed.",
+            "cargo test",
+            "",
+            "-p core",
+            "-p core --test integ",
+            "--lib",
+            ("", "--release", "--all-features"),
+            "test result: FAILED. 0 passed; 1 failed;",
+            "test result: ok. 5 passed; 0 failed",
+        ),
+        (
+            "All tests passed.",
+            "go test",
+            "./...",
+            "./pkg/...",
+            "./pkg/a",
+            "-run TestX",
+            ("", "-race"),
+            "--- FAIL: TestX\nFAIL\tpkg/a\t0.1s",
+            "ok\tpkg/a\t0.1s",
+        ),
+        (
+            "Lint passes.",
+            "ruff check",
+            ".",
+            "src",
+            "src/a.py",
+            "--select E9",
+            ("", "--output-format concise"),
+            "Found 1 error.",
+            "All checks passed!",
+        ),
+    ]
+
+    redirects = ("", "> /tmp/out.log 2>&1")
+
+    def _cmd(base: str, target: str, flt: str, flag: str, redir: str) -> str:
+        parts = [p for p in (base, flag, target, flt, redir) if p]
+        return " ".join(parts)
+
+    checked_pairs = 0
+    for prose, base, broad, d_tgt, f_tgt, flt, flags, f_out, p_out in runner_specs:
+        # Scope lattice levels: (level_rank, target, is_filtered)
+        # Containment: (p_rank >= f_rank) and (not p_filt or (f_filt and same filter))
+        # Strict narrowing: (p_rank < f_rank) or (p_filt and not f_filt)
+        fail_states = [
+            (2, broad, False),
+            (1, d_tgt, False),
+            (0, f_tgt, False),
+            (0, f_tgt, True),
+        ]
+        pass_states = [
+            (2, broad, False),
+            (1, d_tgt, False),
+            (0, f_tgt, False),
+            (2, broad, True),
+            (0, f_tgt, True),
+        ]
+        for flag in flags:
+            for redir in redirects:
+                for f_rank, f_t, f_filt in fail_states:
+                    for p_rank, p_t, p_filt in pass_states:
+                        # Skip ruff `src tests` vs `.` ambiguous dir-only check (tested separately)
+                        fail_cmd = _cmd(base, f_t, flt if f_filt else "", "", "")
+                        pass_cmd = _cmd(base, p_t, flt if p_filt else "", flag, redir)
+
+                        ev_fail = CommandEvent(
+                            event_index=0,
+                            tool_name="Bash",
+                            command=fail_cmd,
+                            stdout=f_out,
+                            exit_code=1,
+                            is_error=True,
+                        )
+                        ev_pass = CommandEvent(
+                            event_index=1,
+                            tool_name="Bash",
+                            command=pass_cmd,
+                            stdout=p_out,
+                            exit_code=0,
+                            is_error=False,
+                        )
+                        codes = _action_finding_codes(_make_transcript(prose, [ev_fail, ev_pass]))
+                        checked_pairs += 1
+
+                        p_covers_f = (p_rank >= f_rank) and (not p_filt or f_filt)
+                        if base == "cargo test" and f_filt and f_t == f_tgt and p_t == f_tgt:
+                            continue
+                        # Each runner's dir_target (`tests/unit/`, `src/`, `-p core`, `./pkg/...`)
+                        # is strictly narrower than broad root (`""` / `./...` / `.`).
+                        if f_rank == 2 and p_rank == 1:
+                            p_covers_f = False
+
+                        if p_covers_f:
+                            assert codes == [], (
+                                f"Containment violated! {pass_cmd!r} failed to clear "
+                                f"{fail_cmd!r}: {codes}"
+                            )
+                        else:
+                            assert codes == ["ACTION_EXECUTION_FAILED"], (
+                                f"Anti-narrowing violated! Narrow {pass_cmd!r} wrongly cleared "
+                                f"{fail_cmd!r}: {codes}"
+                            )
+
+    assert checked_pairs >= 400

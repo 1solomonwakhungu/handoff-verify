@@ -182,20 +182,24 @@ def parse_claude_code(
             transcript.cwd = record["cwd"].strip()
 
         rec_type = record.get("type")
-        # Strictly process only `assistant` and `user` records; ignore side-channel blobs
-        # such as `api-request-blob`, `progress`, `system`, `summary`, `file-history-snapshot`.
-        if rec_type not in ("assistant", "user"):
+        # Strictly process `assistant`, `user`, and `attachment` task notifications;
+        # ignore side-channel blobs (`api-request-blob`, `progress`, `system`, `summary`, etc.).
+        if rec_type not in ("assistant", "user", "attachment"):
             continue
 
         timestamp = record.get("timestamp") if isinstance(record.get("timestamp"), str) else None
         message = record.get("message")
         tool_use_result = record.get("toolUseResult")
 
-        if not isinstance(message, dict):
+        if rec_type != "attachment" and not isinstance(message, dict):
             continue
 
-        content = message.get("content")
-        msg_id = message.get("id") if isinstance(message.get("id"), str) else None
+        content = message.get("content") if isinstance(message, dict) else None
+        msg_id = (
+            message.get("id")
+            if isinstance(message, dict) and isinstance(message.get("id"), str)
+            else None
+        )
 
         if rec_type == "assistant":
             text_parts: list[str] = []
@@ -258,9 +262,15 @@ def parse_claude_code(
                         )
                         last_assistant_msg_id = msg_id
 
-        elif rec_type == "user":
+        elif rec_type in ("user", "attachment"):
             note_texts: list[str] = []
-            if isinstance(content, list):
+            if rec_type == "attachment":
+                att = record.get("attachment")
+                if isinstance(att, dict):
+                    prompt = att.get("prompt")
+                    if isinstance(prompt, str) and "<task-notification>" in prompt:
+                        note_texts.append(prompt)
+            elif isinstance(content, list):
                 for block in content:
                     if not isinstance(block, dict):
                         continue
@@ -295,9 +305,12 @@ def parse_claude_code(
                 m_of = re.search(r"<output-file>\s*([^<\s]+)\s*</output-file>", ntext)
                 m_st = re.search(r"<status>\s*([^<\s]+)\s*</status>", ntext, re.I)
                 m_ec = re.search(r"\(exit code\s+(-?\d+)\)", ntext, re.I)
+                m_res = re.search(r"<result>(.*?)</result>", ntext, re.DOTALL | re.I)
                 st_val = m_st.group(1).lower() if m_st else ""
                 ec_val = int(m_ec.group(1)) if m_ec else None
-                is_err = st_val in ("failed", "error") or (ec_val is not None and ec_val != 0)
+                is_err = st_val in ("failed", "error", "killed", "stopped") or (
+                    ec_val is not None and ec_val != 0
+                )
                 pending_list.append(
                     _PendingToolCall(
                         event_index=len(pending_list),
@@ -309,6 +322,7 @@ def parse_claude_code(
                             "output_file": m_of.group(1) if m_of else "",
                             "status": st_val,
                             "exit_code": ec_val,
+                            "result": m_res.group(1).strip() if m_res else "",
                         },
                         timestamp=timestamp,
                         raw_output=ntext,
