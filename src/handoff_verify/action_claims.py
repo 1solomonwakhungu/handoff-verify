@@ -26,7 +26,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 
 from handoff_verify.models import Claim
-from handoff_verify.parsers._common import _safe_shlex_split, _split_shell_segments, _strip_heredocs
+from handoff_verify.parsers._common import _safe_shlex_split, _strip_heredocs
 
 # Action categories supported by both extractor and verifier.
 ACTION_TYPES: frozenset[str] = frozenset(
@@ -600,6 +600,15 @@ class ParsedShellSegment:
     active_subdir: str | None = None
     is_last_in_pipe: bool = True
     from_child_shell: bool = False
+    cwd_unknown: bool = False
+    has_outer_redirect: bool = False
+    is_negated: bool = False
+    from_substitution: bool = False
+    from_remote_shell: bool = False
+    from_background: bool = False
+    inner_exit_masked: bool = False
+    from_subshell: bool = False
+    cwd_in_compound: bool = False
 
 
 @dataclass(frozen=True)
@@ -612,30 +621,101 @@ class ParsedShellClause:
     has_pipe: bool
     is_last_clause: bool
     has_git_stash_mutation: bool = False
+    has_outer_redirect: bool = False
+    raw_clause: str = ""
+    is_background: bool = False
 
 
 def _strip_shell_comments(command: str) -> str:
-    """Strip unquoted shell `# ...` comments line-by-line (fixes `ls # && pytest`)."""
+    """Strip unquoted shell `# ...` comments line-by-line, ignoring `${...#...}` and `$'...'`."""
     out_lines: list[str] = []
     for line in command.splitlines():
         in_sq = False
+        ansi_c_sq = False
         in_dq = False
+        in_bt = False
         escaped = False
+        paren_depth = 0
+        param_brace_depth = 0
+        sub_stack: list[tuple[bool, int, int]] = []
         cut: int | None = None
-        for i, ch in enumerate(line):
+        i = 0
+        n = len(line)
+        while i < n:
+            ch = line[i]
             if escaped:
                 escaped = False
+                i += 1
                 continue
-            if ch == "\\" and not in_sq:
+            if ch == "\\" and (not in_sq or ansi_c_sq):
                 escaped = True
+                i += 1
                 continue
-            if ch == "'" and not in_dq:
-                in_sq = not in_sq
-            elif ch == '"' and not in_sq:
-                in_dq = not in_dq
-            elif ch == "#" and not in_sq and not in_dq and (i == 0 or line[i - 1] in " \t;&|("):
-                cut = i
-                break
+            if not in_sq and not in_bt and ch == "$" and i + 1 < n and line[i + 1] == "$":
+                i += 2
+                continue
+            if (
+                not in_sq
+                and not in_dq
+                and not in_bt
+                and ch == "$"
+                and i + 1 < n
+                and line[i + 1] == "'"
+            ):
+                in_sq = True
+                ansi_c_sq = True
+                i += 2
+                continue
+            if (
+                not in_sq
+                and not in_dq
+                and not in_bt
+                and ch == "$"
+                and i + 1 < n
+                and line[i + 1] == "{"
+            ):
+                param_brace_depth += 1
+                i += 2
+                continue
+            if not in_sq and not in_bt and ch == "$" and i + 1 < n and line[i + 1] == "(":
+                sub_stack.append((in_dq, paren_depth, param_brace_depth))
+                in_dq = False
+                paren_depth = 1
+                param_brace_depth = 0
+                i += 2
+                continue
+            if ch == "`" and not in_sq:
+                in_bt = not in_bt
+                i += 1
+                continue
+            if not in_bt:
+                if ch == "'" and not in_dq:
+                    in_sq = not in_sq
+                    if not in_sq:
+                        ansi_c_sq = False
+                    i += 1
+                    continue
+                if ch == '"' and not in_sq:
+                    in_dq = not in_dq
+                    i += 1
+                    continue
+            if not in_sq and not in_dq and not in_bt:
+                if param_brace_depth > 0:
+                    if ch == "}":
+                        param_brace_depth -= 1
+                    i += 1
+                    continue
+                if ch == "(":
+                    paren_depth += 1
+                elif ch == ")":
+                    if sub_stack and paren_depth == 1:
+                        in_dq, paren_depth, param_brace_depth = sub_stack.pop()
+                    elif paren_depth > 0:
+                        paren_depth -= 1
+                elif ch == "#" and (i == 0 or line[i - 1] in " \t;&|("):
+                    cut = i
+                    break
+            i += 1
         out_lines.append(line if cut is None else line[:cut])
     return "\n".join(out_lines)
 
@@ -850,72 +930,151 @@ def _strip_shell_wrappers(tokens: list[str]) -> list[str]:
 
     while toks and toks[-1] in (")", "}", ";"):
         toks.pop()
-    if toks and toks[-1].endswith((")", "}")) and len(toks[-1]) > 1:
-        toks[-1] = toks[-1].rstrip(")}")
+    if toks and len(toks[-1]) > 1 and toks[-1].endswith((")", "}")):
+        last = toks[-1]
+        extra_paren = last.count(")") - last.count("(")
+        extra_brace = last.count("}") - last.count("{")
+        end_idx = len(last)
+        while end_idx > 1:
+            ch = last[end_idx - 1]
+            if ch == ")" and extra_paren > 0:
+                end_idx -= 1
+                extra_paren -= 1
+            elif ch == "}" and extra_brace > 0:
+                end_idx -= 1
+                extra_brace -= 1
+            else:
+                break
+        if end_idx < len(last):
+            toks[-1] = last[:end_idx]
     return toks
 
 
+_LEADING_GROUP_PREFIX_RE = re.compile(
+    r"^(?:(?:if|elif|while|until|do|then|else|!|command|builtin|nohup|"
+    r"(?:time|nice)(?:\s+-[a-zA-Z]+)*)\s+)+"
+)
+
+
+def _is_single_command_tail(tail: str) -> bool:
+    """Return True if `tail` has no top-level `;`, newline, background `&`, `&&`, `||`, or `|`."""
+    parts = _split_top_level_semicolons_with_bg(tail)
+    return (
+        len(parts) == 1
+        and not parts[0][1]
+        and len(_split_top_level_delims(tail, ("&&", "||", "|"))) == 1
+    )
+
+
 def _extract_subshell_and_substitution_bodies(text: str) -> list[str]:
-    """Extract inner commands from `( ... ) [redirects]`, `$( ... )`, and `{ ...; }` in O(N)."""
+    """Extract inner commands from `( ... ) [redirects]`, `$( ... )`, `<(...)`, and `{ ...; }`."""
     bodies: list[str] = []
-    s = re.sub(r"^(?:(?:do|then|else|!)\s+)+", "", text.strip())
+    s = _LEADING_GROUP_PREFIX_RE.sub("", text.strip())
     if s.startswith(("(", "{")):
         open_ch = s[0]
         close_ch = ")" if open_ch == "(" else "}"
         depth = 0
+        param_brace_depth = 0
         in_sq = False
         in_dq = False
         escaped = False
-        for i, ch in enumerate(s):
+        i_s = 0
+        n_s = len(s)
+        while i_s < n_s:
+            ch = s[i_s]
             if escaped:
                 escaped = False
+                i_s += 1
                 continue
             if ch == "\\" and not in_sq:
                 escaped = True
+                i_s += 1
                 continue
             if ch == "'" and not in_dq:
                 in_sq = not in_sq
             elif ch == '"' and not in_sq:
                 in_dq = not in_dq
             elif not in_sq and not in_dq:
+                if ch == "$" and i_s + 1 < n_s and s[i_s + 1] == "{":
+                    param_brace_depth += 1
+                    i_s += 2
+                    continue
+                if param_brace_depth > 0:
+                    if ch == "}":
+                        param_brace_depth -= 1
+                    i_s += 1
+                    continue
                 if ch == open_ch:
                     depth += 1
                 elif ch == close_ch:
                     depth -= 1
                     if depth == 0:
-                        tail = s[i + 1 :].strip()
-                        # Unwrap `(a; b)` AND `(a; b) > out.log 2>&1`
-                        if not tail or tail.startswith((">", "2>", "1>", "&>", "<")):
-                            inner = s[1:i].strip()
+                        tail = s[i_s + 1 :].strip()
+                        # Unwrap `(a; b)` [redirects] ONLY when tail is purely redirects
+                        if not tail or (
+                            re.match(r"(?:\d*[<>]|&>)", tail) and _is_single_command_tail(tail)
+                        ):
+                            inner = s[1:i_s].strip()
                             if inner:
                                 bodies.append(inner)
                                 return bodies
                         break
+            i_s += 1
 
-    # Scan `$(...)` with a linear pointer so unclosed `$($($(...` stays O(N) (perf.py)
+    # Scan `$(...)` and backticks `` `...` `` with a linear pointer (O(N))
     in_sq = False
+    in_dq = False
+    escaped = False
     stack: list[int] = []
+    bt_start: int | None = None
     i = 0
     n = len(s)
     while i < n:
         ch = s[i]
-        if ch == "'" and not in_sq:
-            in_sq = True
-        elif ch == "'" and in_sq:
-            in_sq = False
-        elif not in_sq:
-            if ch == "$" and i + 1 < n and s[i + 1] == "(":
-                stack.append(i + 2)
-                i += 2
-                continue
-            if ch == "(" and stack:
-                stack.append(-1)
-            elif ch == ")" and stack:
-                start_idx = stack.pop()
-                if start_idx >= 0 and not stack:
-                    inner = s[start_idx:i].strip()
+        if escaped:
+            escaped = False
+            i += 1
+            continue
+        if ch == "\\" and not in_sq:
+            escaped = True
+            i += 1
+            continue
+        if ch == "'" and not in_dq and bt_start is None:
+            in_sq = not in_sq
+            i += 1
+            continue
+        if ch == '"' and not in_sq and bt_start is None:
+            in_dq = not in_dq
+            i += 1
+            continue
+        if not in_sq:
+            if ch == "`" and not stack:
+                if bt_start is None:
+                    bt_start = i + 1
+                else:
+                    inner = s[bt_start:i].strip()
                     if inner:
                         bodies.append(inner)
+                    bt_start = None
+                i += 1
+                continue
+            if bt_start is None:
+                if (
+                    (ch == "$" or (not in_dq and ch in ("<", ">")))
+                    and i + 1 < n
+                    and s[i + 1] == "("
+                ):
+                    stack.append(i + 2)
+                    i += 2
+                    continue
+                if ch == "(" and stack:
+                    stack.append(-1)
+                elif ch == ")" and stack:
+                    start_idx = stack.pop()
+                    if start_idx >= 0 and not stack:
+                        inner = s[start_idx:i].strip()
+                        if inner:
+                            bodies.append(inner)
         i += 1
     return bodies
 
@@ -1577,14 +1736,21 @@ def _core_sig_from_tokens(tokens: list[str]) -> tuple[str, str | None] | None:
     return (prog, sub)
 
 
-def _split_top_level_semicolons(command: str) -> list[str]:
-    """Split on top-level `;`, `\n`, and single `&` outside quotes and `(...)` subshells."""
-    parts: list[str] = []
+def _split_top_level_semicolons_with_bg(command: str) -> list[tuple[str, bool]]:
+    """Split on top-level `;`, `\n`, and single `&` outside quotes and `(...)` subshells.
+
+    Returns `(clause_text, is_background)` tuples so backgrounded `&` clauses can be distinguished.
+    """
+    parts: list[tuple[str, bool]] = []
     buf: list[str] = []
     in_sq = False
+    ansi_c_sq = False
     in_dq = False
+    in_bt = False
     escaped = False
     paren_depth = 0
+    param_brace_depth = 0
+    sub_stack: list[tuple[bool, int, int]] = []
     i = 0
     n = len(command)
     while i < n:
@@ -1594,40 +1760,95 @@ def _split_top_level_semicolons(command: str) -> list[str]:
             escaped = False
             i += 1
             continue
-        if ch == "\\" and not in_sq:
+        if ch == "\\" and (not in_sq or ansi_c_sq):
             buf.append(ch)
             escaped = True
             i += 1
             continue
-        if ch == "'" and not in_dq:
-            in_sq = not in_sq
+        # R14-NB4: `$$` is shell PID, never start of ANSI-C `$'...'`
+        if not in_sq and not in_bt and ch == "$" and i + 1 < n and command[i + 1] == "$":
+            buf.append("$$")
+            i += 2
+            continue
+        if (
+            not in_sq
+            and not in_dq
+            and not in_bt
+            and ch == "$"
+            and i + 1 < n
+            and command[i + 1] == "'"
+        ):
+            in_sq = True
+            ansi_c_sq = True
+            buf.append("$'")
+            i += 2
+            continue
+        if (
+            not in_sq
+            and not in_dq
+            and not in_bt
+            and ch == "$"
+            and i + 1 < n
+            and command[i + 1] == "{"
+        ):
+            param_brace_depth += 1
+            buf.append("${")
+            i += 2
+            continue
+        if not in_sq and not in_bt and ch == "$" and i + 1 < n and command[i + 1] == "(":
+            sub_stack.append((in_dq, paren_depth, param_brace_depth))
+            in_dq = False
+            paren_depth = 1
+            param_brace_depth = 0
+            buf.append("$(")
+            i += 2
+            continue
+        if ch == "`" and not in_sq:
+            in_bt = not in_bt
             buf.append(ch)
             i += 1
             continue
-        if ch == '"' and not in_sq:
-            in_dq = not in_dq
-            buf.append(ch)
-            i += 1
-            continue
-        if not in_sq and not in_dq:
+        if not in_bt:
+            if ch == "'" and not in_dq:
+                in_sq = not in_sq
+                if not in_sq:
+                    ansi_c_sq = False
+                buf.append(ch)
+                i += 1
+                continue
+            if ch == '"' and not in_sq:
+                in_dq = not in_dq
+                buf.append(ch)
+                i += 1
+                continue
+        if not in_sq and not in_dq and not in_bt:
+            if param_brace_depth > 0:
+                if ch == "}":
+                    param_brace_depth -= 1
+                buf.append(ch)
+                i += 1
+                continue
             if ch == "(":
                 paren_depth += 1
-            elif ch == ")" and paren_depth > 0:
-                paren_depth -= 1
-            elif paren_depth == 0 and ch in (";", "\n"):
+            elif ch == ")":
+                if sub_stack and paren_depth == 1:
+                    in_dq, paren_depth, param_brace_depth = sub_stack.pop()
+                elif paren_depth > 0:
+                    paren_depth -= 1
+            elif paren_depth == 0 and not sub_stack and ch in (";", "\n"):
                 seg = "".join(buf).strip()
                 if seg:
-                    parts.append(seg)
+                    parts.append((seg, False))
                 buf = []
                 i += 1
                 continue
-            elif paren_depth == 0 and ch == "&":
+            elif paren_depth == 0 and not sub_stack and ch == "&":
                 prev_ch = command[i - 1] if i > 0 else ""
                 next_ch = command[i + 1] if i + 1 < n else ""
                 if prev_ch not in ("&", ">", "<") and next_ch not in ("&", ">"):
                     seg = "".join(buf).strip()
                     if seg:
-                        parts.append(seg)
+                        parts.append((seg, True))
                     buf = []
                     i += 1
                     continue
@@ -1635,8 +1856,830 @@ def _split_top_level_semicolons(command: str) -> list[str]:
         i += 1
     tail = "".join(buf).strip()
     if tail:
-        parts.append(tail)
+        parts.append((tail, False))
     return parts
+
+
+def _split_top_level_semicolons(command: str) -> list[str]:
+    """Split on top-level `;`, `\n`, and single `&` outside quotes and `(...)` subshells."""
+    return [seg for seg, _ in _split_top_level_semicolons_with_bg(command)]
+
+
+_SHELL_VAR_NAME_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+_STANDALONE_VAR_ASSIGN_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)(\+?=)(.*)$", re.DOTALL)
+_FOR_LOOP_VAR_RE = re.compile(
+    r"^(?:(?:do|then|else|elif|!)\s+)*(?:for|select)\s+([A-Za-z_][A-Za-z0-9_]*)\s+in\b"
+)
+_INLINE_VAR_MUT_RE = re.compile(
+    r"(?:(?<![A-Za-z0-9_-])([A-Za-z_][A-Za-z0-9_]*)\+?=|"
+    r"\$\{([A-Za-z_][A-Za-z0-9_]*):?=|"
+    r"\b(?:for|select)\s+([A-Za-z_][A-Za-z0-9_]*)\s+in\b)"
+)
+_MAX_SHELL_VARS = 64
+_MAX_SHELL_VAR_LEN = 1024
+_MAX_EXPANDED_SEG_LEN = 32_768
+_START_PWD_SENTINEL = "\x00START_PWD"
+
+
+def _strip_single_quoted_spans(text: str) -> str:
+    """Replace `'...'` spans with spaces (outside double quotes) in O(N) for mutation scans."""
+    if "'" not in text:
+        return text
+    out: list[str] = []
+    in_sq = False
+    in_dq = False
+    escaped = False
+    for ch in text:
+        if escaped:
+            out.append(ch)
+            escaped = False
+            continue
+        if ch == "\\" and not in_sq:
+            out.append(ch)
+            escaped = True
+            continue
+        if ch == "'" and not in_dq:
+            in_sq = not in_sq
+            out.append(" ")
+            continue
+        if ch == '"' and not in_sq:
+            in_dq = not in_dq
+            out.append(ch)
+            continue
+        out.append(" " if in_sq else ch)
+    return "".join(out)
+
+
+def _invalidate_inline_var_mutations(
+    text: str,
+    shell_vars: dict[str, str],
+    *,
+    poison_set: set[str] | None = None,
+) -> None:
+    """Invalidate vars assigned inside inline blocks (`f(){ F=...; }`, `case`, `${F:=...}`)."""
+    if not shell_vars and poison_set is None:
+        return
+    scan = _strip_single_quoted_spans(text)
+    for m in _INLINE_VAR_MUT_RE.finditer(scan):
+        v = m.group(1) or m.group(2) or m.group(3)
+        if v:
+            shell_vars.pop(v, None)
+            if poison_set is not None:
+                poison_set.add(v)
+
+
+def _has_unquoted_gt(text: str) -> bool:
+    """Return True if `text` contains an unquoted `>` outside `'...'` and `\"...\"`."""
+    if ">" not in text:
+        return False
+    in_sq = False
+    in_dq = False
+    escaped = False
+    for ch in text:
+        if escaped:
+            escaped = False
+            continue
+        if ch == "\\" and not in_sq:
+            escaped = True
+            continue
+        if ch == "'" and not in_dq:
+            in_sq = not in_sq
+            continue
+        if ch == '"' and not in_sq:
+            in_dq = not in_dq
+            continue
+        if not in_sq and not in_dq and ch == ">":
+            return True
+    return False
+
+
+def _tag_segs(
+    segs: list[ParsedShellSegment],
+    *,
+    has_outer_redirect: bool = False,
+    from_substitution: bool = False,
+    from_remote_shell: bool = False,
+    from_background: bool = False,
+    is_negated: bool = False,
+    inner_exit_masked: bool = False,
+    from_subshell: bool = False,
+    cwd_in_compound: bool = False,
+) -> list[ParsedShellSegment]:
+    if not (
+        has_outer_redirect
+        or from_substitution
+        or from_remote_shell
+        or from_background
+        or is_negated
+        or inner_exit_masked
+        or from_subshell
+        or cwd_in_compound
+    ):
+        return segs
+    return [
+        ParsedShellSegment(
+            raw_segment=s.raw_segment,
+            tokens=s.tokens,
+            prog=s.prog,
+            args=s.args,
+            categories=s.categories,
+            core_sig=s.core_sig,
+            is_dry_run=s.is_dry_run,
+            is_noop=s.is_noop,
+            active_subdir=s.active_subdir,
+            is_last_in_pipe=s.is_last_in_pipe,
+            from_child_shell=s.from_child_shell,
+            cwd_unknown=s.cwd_unknown,
+            has_outer_redirect=(s.has_outer_redirect or has_outer_redirect),
+            is_negated=(s.is_negated or is_negated),
+            from_substitution=(s.from_substitution or from_substitution),
+            from_remote_shell=(s.from_remote_shell or from_remote_shell),
+            from_background=(s.from_background or from_background),
+            inner_exit_masked=(s.inner_exit_masked or inner_exit_masked),
+            from_subshell=(s.from_subshell or from_subshell),
+            cwd_in_compound=(s.cwd_in_compound or cwd_in_compound),
+        )
+        for s in segs
+    ]
+
+
+def _split_raw_shell_words(text: str) -> list[str]:
+    """Split a shell clause into raw quote-preserving words in O(N) time."""
+    words: list[str] = []
+    buf: list[str] = []
+    in_sq = False
+    in_dq = False
+    escaped = False
+    for ch in text:
+        if escaped:
+            buf.append(ch)
+            escaped = False
+            continue
+        if ch == "\\" and not in_sq:
+            buf.append(ch)
+            escaped = True
+            continue
+        if ch == "'" and not in_dq:
+            in_sq = not in_sq
+            buf.append(ch)
+            continue
+        if ch == '"' and not in_sq:
+            in_dq = not in_dq
+            buf.append(ch)
+            continue
+        if not in_sq and not in_dq and ch in " \t\r\n":
+            if buf:
+                words.append("".join(buf))
+                buf = []
+            continue
+        buf.append(ch)
+    if buf:
+        words.append("".join(buf))
+    return words
+
+
+def _unquoted_brace_delta(clause_text: str) -> tuple[int, int]:
+    """Count unquoted standalone `{` openings and `}` closings in a clause (O(N))."""
+    opens = 0
+    closes = 0
+    in_sq = False
+    in_dq = False
+    escaped = False
+    i = 0
+    n = len(clause_text)
+    while i < n:
+        ch = clause_text[i]
+        if escaped:
+            escaped = False
+            i += 1
+            continue
+        if ch == "\\" and not in_sq:
+            escaped = True
+            i += 1
+            continue
+        if ch == "'" and not in_dq:
+            in_sq = not in_sq
+            i += 1
+            continue
+        if ch == '"' and not in_sq:
+            in_dq = not in_dq
+            i += 1
+            continue
+        if not in_sq and not in_dq:
+            prev_ch = clause_text[i - 1] if i > 0 else " "
+            next_ch = clause_text[i + 1] if i + 1 < n else " "
+            # Skip `${VAR}` and `{a,b}` brace expansion; count block delimiters only.
+            if ch == "{" and prev_ch in " \t;()&|" and next_ch in " \t;\n":
+                opens += 1
+            elif ch == "}" and prev_ch in " \t;\n" and next_ch in " \t;&|)\n":
+                closes += 1
+        i += 1
+    return opens, closes
+
+
+def _expand_var_value(
+    raw_val: str,
+    shell_vars: dict[str, str],
+    active_subdir: str | None,
+    *,
+    cwd_unknown: bool = False,
+) -> tuple[str, bool]:
+    """Resolve a static shell variable RHS respecting quotes; reject dynamic expansions."""
+    out: list[str] = []
+    out_len = 0
+    in_sq = False
+    in_dq = False
+    i = 0
+    n = len(raw_val)
+    while i < n:
+        ch = raw_val[i]
+        if in_sq:
+            if ch == "'":
+                in_sq = False
+            else:
+                out.append(ch)
+                out_len += 1
+            i += 1
+        elif ch == "\\" and i + 1 < n:
+            nxt = raw_val[i + 1]
+            if in_dq and nxt not in ('"', "\\", "$", "`"):
+                out.append("\\")
+                out_len += 1
+            out.append(nxt)
+            out_len += 1
+            i += 2
+        elif ch == "'" and not in_dq:
+            in_sq = True
+            i += 1
+        elif ch == '"':
+            in_dq = not in_dq
+            i += 1
+        elif ch == "`":
+            return "", False
+        elif ch == "$":
+            if i + 1 < n and raw_val[i + 1] == "(":
+                return "", False
+            if i + 1 < n and raw_val[i + 1] == "{":
+                end_b = raw_val.find("}", i + 2)
+                if end_b == -1:
+                    return "", False
+                var_name = raw_val[i + 2 : end_b]
+                if not _SHELL_VAR_NAME_RE.fullmatch(var_name):
+                    return "", False
+                i = end_b + 1
+            else:
+                m_v = _SHELL_VAR_NAME_RE.match(raw_val, i + 1)
+                if not m_v:
+                    return "", False
+                var_name = m_v.group(0)
+                i = m_v.end()
+            if var_name == "PWD":
+                if cwd_unknown:
+                    return "", False
+                if active_subdir and not active_subdir.startswith("$"):
+                    repl = active_subdir
+                elif active_subdir is None:
+                    repl = _START_PWD_SENTINEL
+                else:
+                    return "", False
+            elif var_name in shell_vars:
+                repl = shell_vars[var_name]
+            else:
+                return "", False
+            out_len += len(repl)
+            if out_len > _MAX_SHELL_VAR_LEN:
+                return "", False
+            out.append(repl)
+        else:
+            out.append(ch)
+            out_len += 1
+            i += 1
+        if out_len > _MAX_SHELL_VAR_LEN:
+            return "", False
+    if in_sq or in_dq:
+        return "", False
+    return "".join(out), True
+
+
+def _invalidate_vars_from_mutating_builtin(
+    words: list[str],
+    shell_vars: dict[str, str],
+) -> None:
+    """Invalidate `shell_vars` entries mutated by `read`, `printf -v`, `source`, `.`, `eval`."""
+    if not words or not shell_vars:
+        return
+    wi = 0
+    while wi < len(words) and (
+        words[wi] in ("then", "else", "elif", "do", "while", "until", "if", "!")
+        or _STANDALONE_VAR_ASSIGN_RE.match(words[wi])
+    ):
+        wi += 1
+    if wi >= len(words):
+        return
+    cmd = words[wi]
+    rest = words[wi + 1 :]
+    if cmd in ("source", ".", "eval"):
+        shell_vars.clear()
+        return
+    if cmd == "unset":
+        for w in rest:
+            if not w.startswith("-") and _SHELL_VAR_NAME_RE.fullmatch(w):
+                shell_vars.pop(w, None)
+        return
+    if cmd in ("read", "mapfile", "readarray"):
+        skip_next = False
+        for w in rest:
+            if skip_next:
+                skip_next = False
+                continue
+            if w.startswith(("<", ">")):
+                break
+            if w.startswith("-"):
+                # Note: `-a` in `read -a ARR` takes the variable name itself, so do NOT skip it!
+                if w in ("-p", "-d", "-n", "-N", "-t", "-u", "-i", "-C", "-c", "-O", "-s"):
+                    skip_next = True
+                continue
+            if _SHELL_VAR_NAME_RE.fullmatch(w):
+                shell_vars.pop(w, None)
+        return
+    if cmd == "getopts" and len(rest) >= 2:
+        v = rest[1].strip("'\"")
+        if _SHELL_VAR_NAME_RE.fullmatch(v):
+            shell_vars.pop(v, None)
+        return
+    if cmd == "printf":
+        ri = 0
+        while ri < len(rest):
+            if rest[ri] == "-v" and ri + 1 < len(rest):
+                target = rest[ri + 1].split("[", 1)[0]
+                if _SHELL_VAR_NAME_RE.fullmatch(target):
+                    shell_vars.pop(target, None)
+                ri += 2
+                continue
+            if rest[ri].startswith("-v") and len(rest[ri]) > 2:
+                target = rest[ri][2:].split("[", 1)[0]
+                if _SHELL_VAR_NAME_RE.fullmatch(target):
+                    shell_vars.pop(target, None)
+            ri += 1
+
+
+def _apply_standalone_assignments(
+    raw_clause: str,
+    shell_vars: dict[str, str],
+    active_subdir: str | None,
+    *,
+    allow_bind: bool = True,
+    cwd_unknown: bool = False,
+    poison_vars: set[str] | None = None,
+    exported_vars: set[str] | None = None,
+) -> bool:
+    """Update `shell_vars` for standalone `VAR=VAL` / `export` / `unset` / `for` clauses.
+
+    Returns True only when the entire clause was a standalone variable assignment (no command).
+    """
+    stripped = raw_clause.strip()
+    if not stripped:
+        return False
+
+    m_for = _FOR_LOOP_VAR_RE.match(stripped)
+    if m_for:
+        shell_vars.pop(m_for.group(1), None)
+        return False
+
+    words = _split_raw_shell_words(stripped)
+    if not words:
+        return False
+
+    _invalidate_vars_from_mutating_builtin(words, shell_vars)
+
+    # Conditional/loop body prefix (`then F=b`, `else F=b`, `do F=b`): invalidate, never bind.
+    has_ctrl_prefix = False
+    while words and words[0] in ("then", "else", "elif", "do", "!"):
+        has_ctrl_prefix = True
+        words.pop(0)
+    if not words:
+        return False
+
+    if words[0] in ("unset", "read", "mapfile", "readarray", "source", ".", "eval", "printf"):
+        return False
+
+    idx = 0
+    is_export = False
+    is_nameref = False
+    if words[0] in ("export", "readonly", "local", "declare", "typeset"):
+        kw = words[0]
+        is_export = kw == "export"
+        idx = 1
+        while idx < len(words) and words[idx].startswith("-"):
+            if kw in ("declare", "typeset") and any(c in words[idx] for c in ("a", "A")):
+                return False
+            if kw in ("declare", "typeset") and "n" in words[idx]:
+                is_nameref = True
+            if kw in ("declare", "typeset") and "x" in words[idx]:
+                is_export = True
+            if words[idx] == "-p":
+                return False
+            idx += 1
+        if idx >= len(words):
+            return False
+
+    assign_words = words[idx:]
+    parsed_assigns: list[tuple[str, str, str]] = []
+    for w in assign_words:
+        m_a = _STANDALONE_VAR_ASSIGN_RE.match(w)
+        if not m_a:
+            # Handle bare `export F` (marks already-bound F as exported) or `declare -n ref`
+            if is_export and _SHELL_VAR_NAME_RE.fullmatch(w) and exported_vars is not None:
+                exported_vars.add(w)
+                continue
+            if is_nameref and _SHELL_VAR_NAME_RE.fullmatch(w):
+                shell_vars.pop(w, None)
+                if poison_vars is not None:
+                    poison_vars.add(w)
+                continue
+            return False
+        parsed_assigns.append((m_a.group(1), m_a.group(2), m_a.group(3)))
+
+    effective_bind = allow_bind and not has_ctrl_prefix
+    has_cmd_subst = False
+    for var_name, op, raw_rhs in parsed_assigns:
+        if is_nameref:
+            shell_vars.pop(var_name, None)
+            if poison_vars is not None:
+                poison_vars.add(var_name)
+            # Also poison the target variable referenced by the nameref (`declare -n R=F`)
+            rhs_name = raw_rhs.strip("'\"")
+            if _SHELL_VAR_NAME_RE.fullmatch(rhs_name):
+                shell_vars.pop(rhs_name, None)
+                if poison_vars is not None:
+                    poison_vars.add(rhs_name)
+            continue
+        if "$(" in raw_rhs or "`" in raw_rhs:
+            has_cmd_subst = True
+            shell_vars.pop(var_name, None)
+            continue
+        if (
+            op == "+="
+            or not effective_bind
+            or (poison_vars is not None and var_name in poison_vars)
+        ):
+            shell_vars.pop(var_name, None)
+            continue
+        val, ok = _expand_var_value(raw_rhs, shell_vars, active_subdir, cwd_unknown=cwd_unknown)
+        if ok and (var_name in shell_vars or len(shell_vars) < _MAX_SHELL_VARS):
+            shell_vars[var_name] = val
+            if is_export and exported_vars is not None:
+                exported_vars.add(var_name)
+        else:
+            shell_vars.pop(var_name, None)
+    return not has_cmd_subst
+
+
+def _tokenize_with_var_expansion(
+    raw_seg: str,
+    shell_vars: dict[str, str],
+    *,
+    active_subdir: str | None = None,
+    cwd_unknown: bool = False,
+) -> list[str]:
+    """Tokenize `raw_seg` like `shlex.split`, expanding `$VAR`/`${VAR}` outside `'...'`."""
+    has_pwd_ref = (not cwd_unknown) and ("$PWD" in raw_seg or "${PWD}" in raw_seg)
+    if (not shell_vars and not has_pwd_ref) or "$" not in raw_seg:
+        return _safe_shlex_split(raw_seg)
+
+    tokens: list[str] = []
+    buf: list[str] = []
+    has_tok = False
+    in_sq = False
+    in_dq = False
+    expanded_chars = 0
+    i = 0
+    n = len(raw_seg)
+    while i < n:
+        ch = raw_seg[i]
+        if in_sq:
+            if ch == "'":
+                in_sq = False
+            else:
+                buf.append(ch)
+            i += 1
+            continue
+        if ch == "\\" and i + 1 < n:
+            nxt = raw_seg[i + 1]
+            if in_dq and nxt not in ('"', "\\", "$", "`"):
+                buf.append("\\")
+            buf.append(nxt)
+            has_tok = True
+            i += 2
+            continue
+        if ch == "'" and not in_dq:
+            in_sq = True
+            has_tok = True
+            i += 1
+            continue
+        if ch == '"':
+            in_dq = not in_dq
+            has_tok = True
+            i += 1
+            continue
+        if not in_dq and ch in " \t\r\n":
+            if has_tok:
+                tokens.append("".join(buf))
+                buf = []
+                has_tok = False
+            i += 1
+            continue
+        if ch == "$" and expanded_chars < _MAX_EXPANDED_SEG_LEN:
+            var_name = ""
+            end_i = i
+            if i + 1 < n and raw_seg[i + 1] == "{":
+                end_b = raw_seg.find("}", i + 2)
+                if end_b != -1:
+                    cand = raw_seg[i + 2 : end_b]
+                    if _SHELL_VAR_NAME_RE.fullmatch(cand):
+                        var_name = cand
+                        end_i = end_b + 1
+            else:
+                m_v = _SHELL_VAR_NAME_RE.match(raw_seg, i + 1)
+                if m_v:
+                    var_name = m_v.group(0)
+                    end_i = m_v.end()
+            val: str | None = None
+            if var_name == "PWD" and not cwd_unknown:
+                if active_subdir and not active_subdir.startswith("$"):
+                    val = active_subdir
+                elif active_subdir is None:
+                    val = _START_PWD_SENTINEL
+            elif var_name and var_name in shell_vars:
+                val = shell_vars[var_name]
+            if val is not None:
+                expanded_chars += len(val)
+                if expanded_chars > _MAX_EXPANDED_SEG_LEN:
+                    return _safe_shlex_split(raw_seg)
+                if not in_dq and not val:
+                    i = end_i
+                    continue
+                if not in_dq and any(ws in val for ws in (" ", "\t", "\n")):
+                    parts = val.split()
+                    if parts:
+                        buf.append(parts[0])
+                        has_tok = True
+                        for part in parts[1:]:
+                            tokens.append("".join(buf))
+                            buf = [part]
+                            has_tok = True
+                            if len(tokens) >= 256:
+                                break
+                else:
+                    buf.append(val)
+                    has_tok = True
+                i = end_i
+                continue
+        buf.append(ch)
+        has_tok = True
+        i += 1
+    if has_tok:
+        tokens.append("".join(buf))
+    return tokens
+
+
+def _peel_outer_enclosures(text: str) -> tuple[str, bool, bool]:
+    """Peel matching outer `(...)` / `{...}` [redirects] in a single O(N) pass (R12-B3)."""
+    n = len(text)
+    if n < 2 or text[0] not in ("(", "{"):
+        return text, False, False
+    match_close: dict[int, int] = {}
+    stack: list[tuple[str, int]] = []
+    sub_stack: list[tuple[bool, int, int]] = []
+    in_sq = False
+    ansi_c_sq = False
+    in_dq = False
+    in_bt = False
+    escaped = False
+    param_brace_depth = 0
+    i = 0
+    while i < n:
+        ch = text[i]
+        if escaped:
+            escaped = False
+            i += 1
+            continue
+        if ch == "\\" and (not in_sq or ansi_c_sq):
+            escaped = True
+            i += 1
+            continue
+        if not in_sq and not in_bt and ch == "$" and i + 1 < n and text[i + 1] == "$":
+            i += 2
+            continue
+        if not in_sq and not in_dq and not in_bt and ch == "$" and i + 1 < n and text[i + 1] == "'":
+            in_sq = True
+            ansi_c_sq = True
+            i += 2
+            continue
+        if not in_sq and not in_dq and not in_bt and ch == "$" and i + 1 < n and text[i + 1] == "{":
+            param_brace_depth += 1
+            i += 2
+            continue
+        if not in_sq and not in_bt and ch == "$" and i + 1 < n and text[i + 1] == "(":
+            sub_stack.append((in_dq, len(stack), param_brace_depth))
+            in_dq = False
+            param_brace_depth = 0
+            stack.append(("$(", i + 1))
+            i += 2
+            continue
+        if ch == "`" and not in_sq:
+            in_bt = not in_bt
+            i += 1
+            continue
+        if not in_bt:
+            if ch == "'" and not in_dq:
+                in_sq = not in_sq
+                if not in_sq:
+                    ansi_c_sq = False
+                i += 1
+                continue
+            if ch == '"' and not in_sq:
+                in_dq = not in_dq
+                i += 1
+                continue
+        if not in_sq and not in_dq and not in_bt:
+            if param_brace_depth > 0:
+                if ch == "}":
+                    param_brace_depth -= 1
+                i += 1
+                continue
+            if ch in ("(", "{"):
+                stack.append((ch, i))
+            elif ch in (")", "}"):
+                if ch == ")" and stack and stack[-1][0] == "$(":
+                    stack.pop()
+                    if sub_stack:
+                        in_dq, _, param_brace_depth = sub_stack.pop()
+                else:
+                    want = "(" if ch == ")" else "{"
+                    if stack and stack[-1][0] == want:
+                        _, open_i = stack.pop()
+                        match_close[open_i] = i
+        i += 1
+
+    lo = 0
+    hi = n
+    had_paren = False
+    has_outer_redir = False
+    while lo < hi:
+        while lo < hi and text[lo].isspace():
+            lo += 1
+        while hi > lo and text[hi - 1].isspace():
+            hi -= 1
+        if lo >= hi or text[lo] not in ("(", "{"):
+            break
+        c_idx = match_close.get(lo)
+        if c_idx is None or c_idx >= hi:
+            break
+        tail = text[c_idx + 1 : hi].strip()
+        # R14-B2 / R15-B2: Only peel when tail is purely redirects (no `|`, `&&`, `;`, `\n`, `&`)!
+        if tail and not re.match(r"(?:\d*[<>]|&>)", tail):
+            break
+        if tail and not _is_single_command_tail(tail):
+            break
+        if tail and _has_unquoted_gt(tail):
+            has_outer_redir = True
+        if text[lo] == "(":
+            had_paren = True
+        lo += 1
+        hi = c_idx
+    inner = text[lo:hi].strip()
+    if not inner:
+        return text, False, False
+    return inner, had_paren, has_outer_redir
+
+
+def _split_top_level_delims(command: str, delimiters: tuple[str, ...]) -> list[str]:
+    """Split on top-level delimiters, respecting quotes, `$(...)` quote stacks, and `(...)`."""
+    segments: list[str] = []
+    buf: list[str] = []
+    in_sq = False
+    ansi_c_sq = False
+    in_dq = False
+    in_bt = False
+    escaped = False
+    paren_depth = 0
+    param_brace_depth = 0
+    sub_stack: list[tuple[bool, int, int]] = []
+    i = 0
+    n = len(command)
+    while i < n:
+        ch = command[i]
+        if escaped:
+            buf.append(ch)
+            escaped = False
+            i += 1
+            continue
+        if ch == "\\" and (not in_sq or ansi_c_sq):
+            buf.append(ch)
+            escaped = True
+            i += 1
+            continue
+        # R14-NB4: `$$` is shell PID, never start of ANSI-C `$'...'`
+        if not in_sq and not in_bt and ch == "$" and i + 1 < n and command[i + 1] == "$":
+            buf.append("$$")
+            i += 2
+            continue
+        # R13-B4: ANSI-C `$'...'` single-quoted strings support `\'` and `\\` escapes
+        if (
+            not in_sq
+            and not in_dq
+            and not in_bt
+            and ch == "$"
+            and i + 1 < n
+            and command[i + 1] == "'"
+        ):
+            in_sq = True
+            ansi_c_sq = True
+            buf.append("$'")
+            i += 2
+            continue
+        # R14-NB1: Parameter expansion `${x%%(*}` does not open a subshell paren
+        if (
+            not in_sq
+            and not in_dq
+            and not in_bt
+            and ch == "$"
+            and i + 1 < n
+            and command[i + 1] == "{"
+        ):
+            param_brace_depth += 1
+            buf.append("${")
+            i += 2
+            continue
+        # R12-B1 / R15-B1: `$(...)` starts a fresh quote & param-brace context
+        if not in_sq and not in_bt and ch == "$" and i + 1 < n and command[i + 1] == "(":
+            sub_stack.append((in_dq, paren_depth, param_brace_depth))
+            in_dq = False
+            paren_depth = 1
+            param_brace_depth = 0
+            buf.append("$(")
+            i += 2
+            continue
+        if ch == "`" and not in_sq:
+            in_bt = not in_bt
+            buf.append(ch)
+            i += 1
+            continue
+        if not in_bt:
+            if ch == "'" and not in_dq:
+                in_sq = not in_sq
+                if not in_sq:
+                    ansi_c_sq = False
+                buf.append(ch)
+                i += 1
+                continue
+            if ch == '"' and not in_sq:
+                in_dq = not in_dq
+                buf.append(ch)
+                i += 1
+                continue
+        if not in_sq and not in_dq and not in_bt:
+            if param_brace_depth > 0:
+                if ch == "}":
+                    param_brace_depth -= 1
+                buf.append(ch)
+                i += 1
+                continue
+            if ch == "(":
+                paren_depth += 1
+                buf.append(ch)
+                i += 1
+                continue
+            if ch == ")":
+                if sub_stack and paren_depth == 1:
+                    in_dq, paren_depth, param_brace_depth = sub_stack.pop()
+                elif paren_depth > 0:
+                    paren_depth -= 1
+                buf.append(ch)
+                i += 1
+                continue
+            if paren_depth == 0 and not sub_stack:
+                matched_delim = None
+                for d in delimiters:
+                    if command.startswith(d, i):
+                        if d == "|" and command.startswith("||", i):
+                            continue
+                        matched_delim = d
+                        break
+                if matched_delim:
+                    seg = "".join(buf).strip()
+                    if seg:
+                        segments.append(seg)
+                    buf = []
+                    i += len(matched_delim)
+                    continue
+        buf.append(ch)
+        i += 1
+    seg = "".join(buf).strip()
+    if seg:
+        segments.append(seg)
+    return segments
 
 
 def _parse_single_pipe_segment(
@@ -1646,29 +2689,131 @@ def _parse_single_pipe_segment(
     active_subdir: str | None = None,
     is_last_in_pipe: bool = True,
     raw_command: str = "",
+    shell_vars: dict[str, str] | None = None,
+    exported_vars: set[str] | None = None,
+    cwd_unknown: bool = False,
 ) -> list[ParsedShellSegment]:
     """Parse one pipe segment, recursing into `bash -c`, `eval`, `ssh`, subshells, and `$(...)`."""
     if depth > 4 or not raw_seg.strip():
         return []
 
     out: list[ParsedShellSegment] = []
+    child_env = dict(shell_vars) if shell_vars else None
+    exported_env = (
+        {k: v for k, v in shell_vars.items() if k in exported_vars}
+        if (shell_vars and exported_vars)
+        else None
+    )
 
     inner_bodies = _extract_subshell_and_substitution_bodies(raw_seg)
-    stripped = raw_seg.strip()
-    is_whole_subshell = (stripped.startswith("(") and stripped.endswith(")")) or (
-        stripped.startswith("{") and stripped.endswith("}")
+    stripped = _LEADING_GROUP_PREFIX_RE.sub("", raw_seg.strip())
+    # R13-B1: Only treat `stripped` as a whole/redirected group when `_peel_outer_enclosures`
+    # actually finds a matching closer (never treat unmatched `{ (cd ...)` as a `{ ... }` group!).
+    peeled_seg, peeled_had_paren, peeled_has_outer = (
+        _peel_outer_enclosures(stripped)
+        if stripped.startswith(("(", "{"))
+        else (stripped, False, False)
     )
-    if is_whole_subshell and inner_bodies:
-        for body in inner_bodies:
-            for clause in parse_shell_clauses(body, _depth=depth + 1):
-                out.extend(clause.segments)
+    if peeled_seg != stripped:
+        for clause in parse_shell_clauses(
+            peeled_seg, _depth=depth + 1, _env=child_env, _exported=exported_vars
+        ):
+            cl_masked = (
+                clause.has_pipe
+                or clause.has_or_chain
+                or not clause.is_last_clause
+                or clause.is_background
+            )
+            seg_list = list(clause.segments)
+            out.extend(
+                _tag_segs(
+                    seg_list,
+                    has_outer_redirect=peeled_has_outer,
+                    from_background=clause.is_background,
+                    inner_exit_masked=cl_masked,
+                    from_subshell=peeled_had_paren,
+                    cwd_in_compound=(not peeled_had_paren),
+                )
+            )
         return out
 
-    for body in inner_bodies:
-        for clause in parse_shell_clauses(body, _depth=depth + 1):
-            out.extend(clause.segments)
+    # If `stripped` starts with an unmatched `{ ` (multi-clause brace group after `&&`), strip
+    # `{ ` and check if the remainder is a `(...)` subshell (`{ (cd ...)` or `{ time (cd ...)`)!
+    if stripped.startswith("{") and len(stripped) > 1 and stripped[1].isspace():
+        after_brace = _LEADING_GROUP_PREFIX_RE.sub("", stripped[1:].lstrip())
+        if after_brace.startswith("("):
+            peeled_b, b_had_paren, b_has_outer = _peel_outer_enclosures(after_brace)
+            if peeled_b != after_brace and b_had_paren:
+                for clause in parse_shell_clauses(
+                    peeled_b, _depth=depth + 1, _env=child_env, _exported=exported_vars
+                ):
+                    cl_masked = (
+                        clause.has_pipe
+                        or clause.has_or_chain
+                        or not clause.is_last_clause
+                        or clause.is_background
+                    )
+                    out.extend(
+                        _tag_segs(
+                            list(clause.segments),
+                            has_outer_redirect=b_has_outer,
+                            from_background=clause.is_background,
+                            inner_exit_masked=cl_masked,
+                            from_subshell=True,
+                        )
+                    )
+                return out
 
-    raw_tokens = _safe_shlex_split(raw_seg)
+    for body in inner_bodies:
+        for clause in parse_shell_clauses(
+            body, _depth=depth + 1, _env=child_env, _exported=exported_vars
+        ):
+            out.extend(
+                _tag_segs(
+                    list(clause.segments),
+                    from_substitution=True,
+                    from_background=clause.is_background,
+                    inner_exit_masked=True,
+                    from_subshell=True,
+                )
+            )
+
+    raw_tokens = _tokenize_with_var_expansion(
+        raw_seg, shell_vars or {}, active_subdir=active_subdir, cwd_unknown=cwd_unknown
+    )
+    # Detect `!` negation even after `time`/`command`/`env` wrappers (e.g. `time ! ruff ...`)
+    is_negated = False
+    has_nohup = False
+    has_xargs = False
+    has_docker_detach = False
+    for r_i, rt in enumerate(raw_tokens):
+        rbase = posixpath.basename(rt).lower()
+        if rt == "!":
+            is_negated = True
+            continue
+        if rbase == "nohup" and r_i < 4:
+            has_nohup = True
+            continue
+        if rbase == "xargs" and r_i < 4:
+            has_xargs = True
+            continue
+        if rbase == "docker" and r_i + 2 < len(raw_tokens):
+            sub_idx_d = r_i + 2 if raw_tokens[r_i + 1] == "compose" else r_i + 1
+            if sub_idx_d < len(raw_tokens) and raw_tokens[sub_idx_d] in ("exec", "run"):
+                for dt in raw_tokens[sub_idx_d + 1 :]:
+                    if not dt.startswith("-"):
+                        break
+                    if dt in ("-d", "--detach") or (
+                        dt.startswith("-") and not dt.startswith("--") and "d" in dt[1:]
+                    ):
+                        has_docker_detach = True
+                        break
+            break
+        if rbase in ("time", "command", "builtin", "env", "sudo", "nice") or (
+            "=" in rt and not rt.startswith("-")
+        ):
+            continue
+        break
     # Capture `uv --directory <dir>` / `uv run --directory <dir>` ONLY before wrapped command
     if raw_tokens and posixpath.basename(raw_tokens[0]).lower() == "uv":
         sub_idx = _skip_wrapper_flags(
@@ -1692,29 +2837,84 @@ def _parse_single_pipe_segment(
     if not tokens:
         return out
 
+    seg_has_outer_redir = _has_unquoted_gt(raw_seg)
     base = posixpath.basename(tokens[0]).lower()
-    # Recurse into `bash -lc '...'`, `eval "..."`, `ssh host '...'`
+    # Recurse into `bash -lc '...'`, `eval "..."`, `ssh host '...'` (bounded to O(N))
     if (
         base in ("bash", "sh", "zsh")
         and len(tokens) >= 3
         and re.fullmatch(r"-[a-zA-Z]*c", tokens[1])
+        and len(tokens[2]) <= _MAX_EXPANDED_SEG_LEN
     ):
-        for clause in parse_shell_clauses(tokens[2], _depth=depth + 1):
-            out.extend(clause.segments)
+        # Child `bash -c` inherits ONLY exported variables, never unexported shell locals!
+        for clause in parse_shell_clauses(
+            tokens[2], _depth=depth + 1, _env=exported_env, _exported=exported_vars
+        ):
+            cl_masked = (
+                clause.has_pipe
+                or clause.has_or_chain
+                or not clause.is_last_clause
+                or clause.is_background
+                or has_xargs
+            )
+            out.extend(
+                _tag_segs(
+                    list(clause.segments),
+                    has_outer_redirect=seg_has_outer_redir,
+                    from_background=(has_nohup or has_docker_detach or clause.is_background),
+                    is_negated=is_negated,
+                    inner_exit_masked=cl_masked,
+                    from_subshell=True,
+                )
+            )
         return out
     if base == "eval" and len(tokens) >= 2:
-        for clause in parse_shell_clauses(" ".join(tokens[1:]), _depth=depth + 1):
-            out.extend(clause.segments)
-        return out
+        eval_body = " ".join(tokens[1:])
+        if len(eval_body) <= _MAX_EXPANDED_SEG_LEN:
+            for clause in parse_shell_clauses(
+                eval_body, _depth=depth + 1, _env=child_env, _exported=exported_vars
+            ):
+                cl_masked = (
+                    clause.has_pipe
+                    or clause.has_or_chain
+                    or not clause.is_last_clause
+                    or clause.is_background
+                    or has_xargs
+                )
+                out.extend(
+                    _tag_segs(
+                        list(clause.segments),
+                        has_outer_redirect=seg_has_outer_redir,
+                        from_background=(has_nohup or has_docker_detach or clause.is_background),
+                        is_negated=is_negated,
+                        inner_exit_masked=cl_masked,
+                        cwd_in_compound=(
+                            clause.has_and_chain or clause.has_or_chain or clause.has_pipe
+                        ),
+                    )
+                )
+            return out
     if base == "ssh" and len(tokens) >= 3:
         s_idx = _skip_wrapper_flags(
             tokens, 1, frozenset({"-i", "-p", "-o", "-l", "-F", "-J", "-L", "-R"})
         )
         if s_idx + 1 < len(tokens):
             remote_cmd = " ".join(tokens[s_idx + 1 :])
-            for clause in parse_shell_clauses(remote_cmd, _depth=depth + 1):
-                out.extend(clause.segments)
-            return out
+            if len(remote_cmd) <= _MAX_EXPANDED_SEG_LEN:
+                for clause in parse_shell_clauses(remote_cmd, _depth=depth + 1):
+                    out.extend(
+                        _tag_segs(
+                            list(clause.segments),
+                            has_outer_redirect=seg_has_outer_redir,
+                            from_remote_shell=True,
+                            from_background=(
+                                has_nohup or has_docker_detach or clause.is_background
+                            ),
+                            is_negated=is_negated,
+                            inner_exit_masked=True,
+                        )
+                    )
+                return out
 
     cats, is_dry_run, is_noop = _classify_unwrapped_tokens(
         tokens, raw_segment=raw_seg, raw_command=raw_command
@@ -1736,12 +2936,22 @@ def _parse_single_pipe_segment(
             active_subdir=active_subdir,
             is_last_in_pipe=is_last_in_pipe,
             from_child_shell=(depth > 0),
+            cwd_unknown=cwd_unknown,
+            is_negated=is_negated,
+            from_background=(has_nohup or has_docker_detach),
+            inner_exit_masked=has_xargs,
         )
     )
     return out
 
 
-def parse_shell_clauses(command: str, *, _depth: int = 0) -> list[ParsedShellClause]:
+def parse_shell_clauses(
+    command: str,
+    *,
+    _depth: int = 0,
+    _env: dict[str, str] | None = None,
+    _exported: set[str] | None = None,
+) -> list[ParsedShellClause]:
     """Parse a shell command into structured `;`-clauses with per-segment metadata (cached O(N))."""
     if not command or not command.strip() or _depth > 4:
         return []
@@ -1749,73 +2959,306 @@ def parse_shell_clauses(command: str, *, _depth: int = 0) -> list[ParsedShellCla
     clean = _LINE_CONT_RE.sub(" ", clean)
     clean = _strip_shell_comments(clean)
 
-    raw_clauses = _split_top_level_semicolons(clean)
+    raw_clauses_with_bg = _split_top_level_semicolons_with_bg(clean)
     clauses: list[ParsedShellClause] = []
-    total = len(raw_clauses)
+    total = len(raw_clauses_with_bg)
     active_subdir: str | None = None
+    cwd_unknown = False
+    shell_vars: dict[str, str] = dict(_env) if _env else {}
+    exported_vars: set[str] = set(_exported) if _exported else set()
+    poison_vars: set[str] = set()
+    control_block_depth = 0
+    fn_block_depth = 0
+    brace_cwd_stack: list[tuple[str | None, bool]] = []
+    cwd_untrusted_for_archive = False
 
-    for idx, raw_clause in enumerate(raw_clauses):
+    for idx, (raw_clause, is_bg_clause) in enumerate(raw_clauses_with_bg):
         trimmed_clause = raw_clause.strip()
-        # Unwrap leading shell control keywords before subshell/group (`do (cd $r; gh ...)`)
-        trimmed_clause = re.sub(r"^(?:(?:do|then|else|!)\s+)+(?=[({])", "", trimmed_clause)
+        raw_head_words = _split_raw_shell_words(trimmed_clause)
+        clause_is_negated = bool(raw_head_words and raw_head_words[0] == "!")
+        # Update `control_block_depth` strictly from keywords in command position (B8).
+        wi = 0
+        while wi < len(raw_head_words):
+            hw = raw_head_words[wi]
+            if hw in ("then", "else", "elif", "do", "!"):
+                wi += 1
+                continue
+            if hw in ("if", "for", "select", "while", "until", "case"):
+                control_block_depth += 1
+                wi += 1
+                continue
+            if hw in ("fi", "done", "esac"):
+                control_block_depth = max(0, control_block_depth - 1)
+                wi += 1
+                continue
+            break
+        is_fn_def_header = bool(
+            re.match(
+                r"^(?:function\s+[A-Za-z_][A-Za-z0-9_]*\s*(?:\(\s*\))?\s*\{|"
+                r"[A-Za-z_][A-Za-z0-9_]*\s*\(\s*\)\s*\{)",
+                trimmed_clause,
+            )
+        )
+        brace_opens, brace_closes = _unquoted_brace_delta(trimmed_clause)
+        if brace_closes > brace_opens and raw_head_words and raw_head_words[0] == "}":
+            delta_c = brace_closes - brace_opens
+            control_block_depth = max(0, control_block_depth - delta_c)
+            fn_block_depth = max(0, fn_block_depth - delta_c)
+            # R12-B2: If a brace group closes into a pipe (`} | head`) or background (`} &`),
+            # the entire brace group ran in a subshell — restore the cwd saved at its `{`!
+            first_and_cl = _split_top_level_delims(trimmed_clause, ("&&",))
+            closes_with_pipe_or_bg = is_bg_clause or (
+                bool(first_and_cl) and len(_split_top_level_delims(first_and_cl[0], ("|",))) > 1
+            )
+            for _ in range(delta_c):
+                if brace_cwd_stack:
+                    b_sub, b_unk = brace_cwd_stack.pop()
+                    if closes_with_pipe_or_bg:
+                        active_subdir = b_sub
+                        cwd_unknown = b_unk
+
+        # Unwrap leading control/wrapper keywords before `(...)` / `{...}` (`time (cd ...)`)
+        orig_trimmed_clause = trimmed_clause
+        trimmed_clause = re.sub(
+            r"^(?:(?:if|elif|while|until|do|then|else|!|command|builtin|nohup|"
+            r"(?:time|nice)(?:\s+-[a-zA-Z]+)*)\s+)+(?=[({])",
+            "",
+            trimmed_clause,
+        )
         clause_depth = _depth
-        # Strip `(a; b) > log 2>&1` ONCE, then strip nested `(((pytest)))` in O(N) total time
-        if trimmed_clause.startswith("("):
-            clause_depth = max(clause_depth, 1)
-        if trimmed_clause.startswith(("(", "{")) and not trimmed_clause.endswith((")", "}")):
-            inner_list = _extract_subshell_and_substitution_bodies(trimmed_clause)
-            if inner_list and inner_list[0] != trimmed_clause:
-                trimmed_clause = inner_list[0]
-        while (trimmed_clause.startswith("(") and trimmed_clause.endswith(")")) or (
-            trimmed_clause.startswith("{") and trimmed_clause.endswith("}")
+        has_outer_redirect = False
+        is_subshell_clause = False
+        peeled_brace_clause = False
+        saved_subdir = active_subdir
+        saved_cwd_unknown = cwd_unknown
+        saved_untrusted = cwd_untrusted_for_archive
+        # Catch trailing redirects on `done > file`, `fi > file`, `esac > file`, `} > file`!
+        if (
+            raw_head_words
+            and raw_head_words[0] in ("fi", "done", "esac", "}")
+            and _has_unquoted_gt(orig_trimmed_clause)
         ):
-            if trimmed_clause.startswith("("):
+            has_outer_redirect = True
+        # Peel matching outer `(...)` / `{...}` [redirects] in O(N) total time (R12-B3)
+        if trimmed_clause.startswith(("(", "{")):
+            open_orig = trimmed_clause[0]
+            peeled, had_paren, peel_redir = _peel_outer_enclosures(trimmed_clause)
+            if peel_redir:
+                has_outer_redirect = True
+            if had_paren:
+                is_subshell_clause = True
                 clause_depth = max(clause_depth, 1)
-            inner = trimmed_clause[1:-1].strip()
-            if not inner:
-                break
-            trimmed_clause = inner
-        if ";" in trimmed_clause:
-            sub_parts = _split_top_level_semicolons(trimmed_clause)
-            if len(sub_parts) > 1:
+            elif open_orig == "{" and peeled != trimmed_clause:
+                peeled_brace_clause = True
+            trimmed_clause = peeled
+        # If an unmatched `{ ` opened a multi-clause brace group, save cwd and strip `{ `
+        # so `{ (cd /tmp/c && ls) && pytest -q; }` properly sees `(cd /tmp/c && ls)` (R12-B2)!
+        if brace_opens > brace_closes:
+            for _ in range(brace_opens - brace_closes):
+                brace_cwd_stack.append((active_subdir, cwd_unknown))
+            if (
+                trimmed_clause.startswith("{")
+                and len(trimmed_clause) > 1
+                and trimmed_clause[1].isspace()
+            ):
+                trimmed_clause = trimmed_clause[1:].lstrip()
+        if ";" in trimmed_clause or "&" in trimmed_clause or "\n" in trimmed_clause:
+            sub_parts = _split_top_level_semicolons_with_bg(trimmed_clause)
+            if len(sub_parts) > 1 or (len(sub_parts) == 1 and sub_parts[0][1]):
                 next_depth = clause_depth + 1 if clause_depth > 0 else 0
                 if next_depth > 0 or trimmed_clause != raw_clause.strip():
-                    for sub_cl in parse_shell_clauses(trimmed_clause, _depth=next_depth):
+                    for sub_cl in parse_shell_clauses(
+                        trimmed_clause,
+                        _depth=next_depth,
+                        _env=dict(shell_vars),
+                        _exported=exported_vars,
+                    ):
+                        if (
+                            (has_outer_redirect and not sub_cl.has_outer_redirect)
+                            or (is_bg_clause and not sub_cl.is_background)
+                            or clause_is_negated
+                        ):
+                            sub_segs = (
+                                tuple(
+                                    _tag_segs(
+                                        list(sub_cl.segments),
+                                        is_negated=clause_is_negated,
+                                        from_background=is_bg_clause,
+                                    )
+                                )
+                                if (clause_is_negated or is_bg_clause)
+                                else sub_cl.segments
+                            )
+                            sub_cl = ParsedShellClause(
+                                segments=sub_segs,
+                                has_and_chain=sub_cl.has_and_chain,
+                                has_or_chain=sub_cl.has_or_chain,
+                                has_pipe=sub_cl.has_pipe,
+                                is_last_clause=sub_cl.is_last_clause,
+                                has_git_stash_mutation=sub_cl.has_git_stash_mutation,
+                                has_outer_redirect=(
+                                    sub_cl.has_outer_redirect or has_outer_redirect
+                                ),
+                                raw_clause=orig_trimmed_clause,
+                                is_background=(sub_cl.is_background or is_bg_clause),
+                            )
                         clauses.append(sub_cl)
+                    if brace_opens > brace_closes:
+                        delta_o = brace_opens - brace_closes
+                        control_block_depth += delta_o
+                        if is_fn_def_header:
+                            fn_block_depth += delta_o
                     continue
 
-        and_parts = _split_shell_segments(trimmed_clause, ("&&",))
+        # Detect single-line/multi-line function bodies & `case` mutating vars (N6).
+        if is_fn_def_header or fn_block_depth > 0:
+            _invalidate_inline_var_mutations(
+                orig_trimmed_clause, shell_vars, poison_set=poison_vars
+            )
+        elif re.match(r"^case\b", orig_trimmed_clause):
+            _invalidate_inline_var_mutations(orig_trimmed_clause, shell_vars)
+
+        and_parts = _split_top_level_delims(trimmed_clause, ("&&",))
         has_and = len(and_parts) > 1
         has_or = False
         has_pipe = False
         has_stash = "git stash" in trimmed_clause
         segs: list[ParsedShellSegment] = []
+        prev_and_was_assign = True
+        cd_was_conditional_in_clause = False
 
-        for and_part in and_parts:
-            or_parts = _split_shell_segments(and_part, ("||",))
+        for and_idx, and_part in enumerate(and_parts):
+            or_parts = _split_top_level_delims(and_part, ("||",))
             if len(or_parts) > 1:
                 has_or = True
+            and_part_was_assign = len(or_parts) == 1
             for or_part in or_parts:
-                pipe_parts = _split_shell_segments(or_part, ("|",))
+                pipe_parts = _split_top_level_delims(or_part, ("|",))
                 if len(pipe_parts) > 1:
                     has_pipe = True
+                if len(pipe_parts) == 1 and _apply_standalone_assignments(
+                    pipe_parts[0],
+                    shell_vars,
+                    active_subdir,
+                    allow_bind=(
+                        not has_or
+                        and not is_bg_clause
+                        and not is_subshell_clause
+                        and control_block_depth == 0
+                        and prev_and_was_assign
+                    ),
+                    cwd_unknown=cwd_unknown,
+                    poison_vars=poison_vars,
+                    exported_vars=exported_vars,
+                ):
+                    continue
+                and_part_was_assign = False
                 for p_idx, p_seg in enumerate(pipe_parts):
+                    _invalidate_vars_from_mutating_builtin(
+                        _split_raw_shell_words(p_seg), shell_vars
+                    )
+                    _invalidate_inline_var_mutations(p_seg, shell_vars)
                     parsed = _parse_single_pipe_segment(
                         p_seg,
                         depth=clause_depth,
                         active_subdir=active_subdir,
                         is_last_in_pipe=(p_idx == len(pipe_parts) - 1),
                         raw_command=command,
+                        shell_vars=shell_vars,
+                        exported_vars=exported_vars,
+                        cwd_unknown=cwd_unknown,
+                    )
+                    if clause_is_negated or is_bg_clause or cwd_untrusted_for_archive:
+                        parsed = _tag_segs(
+                            parsed,
+                            is_negated=clause_is_negated,
+                            from_background=is_bg_clause,
+                            cwd_in_compound=cwd_untrusted_for_archive,
+                        )
+                    # R11-B2 / R12-B2 / R13-B1-B2: `cd` inside a subshell `( ... )`, `bash -c`,
+                    # `$(...)`, background `&`, or multi-part pipeline never mutates the enclosing
+                    # shell's cwd; `cd` inside `{ ... }` or control blocks marks `cwd_in_compound`
+                    # so archive exemptions fail safe back to `origin/main`!
+                    can_mutate_cwd = len(pipe_parts) == 1 and not is_bg_clause
+                    in_compound_cwd_scope = (
+                        control_block_depth > 0
+                        or bool(brace_cwd_stack)
+                        or peeled_brace_clause
+                        or has_or
+                        or p_seg.lstrip().startswith("{")
                     )
                     for s in parsed:
-                        if s.prog == "cd" and s.args and not s.args[0].startswith("-"):
-                            target_d = s.args[0]
-                            active_subdir = (
-                                target_d
-                                if target_d.startswith(("/", "$")) or not active_subdir
-                                else posixpath.normpath(posixpath.join(active_subdir, target_d))
-                            )
+                        if not (
+                            can_mutate_cwd
+                            and not s.from_subshell
+                            and not s.from_substitution
+                            and not s.from_remote_shell
+                            and not s.from_background
+                        ):
+                            continue
+                        if s.prog == "cd":
+                            if s.is_negated:
+                                cwd_untrusted_for_archive = True
+                                continue
+                            cwd_untrusted_for_archive = in_compound_cwd_scope or s.cwd_in_compound
+                            if and_idx > 0:
+                                cd_was_conditional_in_clause = True
+                            if (
+                                not s.args
+                                or s.args[0] in ("~", "$HOME", "")
+                                or s.args[0].startswith("-")
+                            ):
+                                if s.args and s.args[0] == "":
+                                    cwd_untrusted_for_archive = True
+                                else:
+                                    active_subdir = None
+                                    cwd_unknown = True
+                            else:
+                                target_d = s.args[0]
+                                if target_d == _START_PWD_SENTINEL:
+                                    active_subdir = None
+                                    cwd_unknown = False
+                                elif target_d.startswith(_START_PWD_SENTINEL + "/"):
+                                    active_subdir = target_d[len(_START_PWD_SENTINEL) + 1 :] or None
+                                    cwd_unknown = False
+                                elif target_d.startswith("~"):
+                                    # R14-B1: `cd ~/repo` / `cd ~user/repo` leaves `/tmp/c`!
+                                    active_subdir = target_d
+                                    cwd_unknown = False
+                                elif (
+                                    "$" in target_d
+                                    or "`" in target_d
+                                    or (not target_d.startswith("/") and cwd_unknown)
+                                ):
+                                    active_subdir = target_d
+                                    cwd_unknown = True
+                                else:
+                                    active_subdir = (
+                                        target_d
+                                        if target_d.startswith("/") or not active_subdir
+                                        else posixpath.normpath(
+                                            posixpath.join(active_subdir, target_d)
+                                        )
+                                    )
+                                    cwd_unknown = False
+                        elif s.prog in ("pushd", "popd"):
+                            active_subdir = None
+                            cwd_unknown = True
                     segs.extend(parsed)
+            prev_and_was_assign = prev_and_was_assign and and_part_was_assign
+
+        if is_subshell_clause or is_bg_clause:
+            active_subdir = saved_subdir
+            cwd_unknown = saved_cwd_unknown
+            cwd_untrusted_for_archive = saved_untrusted
+        elif cd_was_conditional_in_clause or trimmed_clause.rstrip().endswith("|"):
+            cwd_untrusted_for_archive = True
+
+        if brace_opens > brace_closes:
+            delta_o = brace_opens - brace_closes
+            control_block_depth += delta_o
+            if is_fn_def_header:
+                fn_block_depth += delta_o
 
         if segs:
             clauses.append(
@@ -1826,6 +3269,24 @@ def parse_shell_clauses(command: str, *, _depth: int = 0) -> list[ParsedShellCla
                     has_pipe=has_pipe,
                     is_last_clause=(idx == total - 1),
                     has_git_stash_mutation=has_stash,
+                    has_outer_redirect=has_outer_redirect,
+                    raw_clause=orig_trimmed_clause,
+                    is_background=is_bg_clause,
+                )
+            )
+        elif has_outer_redirect:
+            # Keep closing clause (`done > b.py`, `fi > b.py`) so delta checks see outer redirects.
+            clauses.append(
+                ParsedShellClause(
+                    segments=(),
+                    has_and_chain=False,
+                    has_or_chain=False,
+                    has_pipe=False,
+                    is_last_clause=(idx == total - 1),
+                    has_git_stash_mutation=False,
+                    has_outer_redirect=True,
+                    raw_clause=orig_trimmed_clause,
+                    is_background=is_bg_clause,
                 )
             )
     return clauses

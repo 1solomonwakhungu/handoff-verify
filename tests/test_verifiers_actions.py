@@ -5852,3 +5852,3241 @@ def test_r28_b1_regressions() -> None:
         final_text="All CI checks are green.",
     )
     assert [f.code for f in verify_transcript(tr_browser).findings] == ["ACTION_EXECUTION_FAILED"]
+
+
+# --- Issue #23: Venv/Relative Paths, Shell Variables, Piped Compound Lint & Baseline-Delta ---
+
+
+def test_issue_23_exact_repro_shape_passes_cleanly() -> None:
+    """Issue #23: Baseline-clean dir -> single-file heredoc edit -> piped fail -> var-bound pass."""
+    bash_11 = _bash_call(
+        "cd /tmp; W=/repo\n"
+        "cd $W; $W/.venv/bin/ruff check /tmp/hvr27/fixed/src | tail -3; "
+        "$W/.venv/bin/ruff format --check /tmp/hvr27/fixed/src | tail -2; "
+        "diff -u src/handoff_verify/verifiers/actions.py "
+        "/tmp/hvr27/fixed/src/handoff_verify/verifiers/actions.py; "
+        "git status --short; git rev-parse HEAD",
+        "All checks passed!\n12 files already formatted\n",
+    )
+    bash_12 = _bash_call(
+        "W=$PWD; cd /tmp/hvr27; python3 - <<'E'\n"
+        'p="/tmp/hvr27/fixed/src/handoff_verify/verifiers/actions.py"; s=open(p).read()\n'
+        "def r(a,b):\n"
+        "    global s; assert s.count(a)==1,a; s=s.replace(a,b)\n"
+        "r('old','new')\n"
+        'open(p,"w").write(s)\n'
+        "E\n"
+        "cp -r $W/evals fixed/ 2>/dev/null\n"
+        "$W/.venv/bin/ruff check fixed/src|tail -1\n"
+        "git status --short",
+        "Found 1 error.\n",
+    )
+    bash_13 = _bash_call(
+        "W=$PWD; F=/tmp/hvr27/fixed/src/handoff_verify/verifiers/actions.py; "
+        ".venv/bin/ruff format --config pyproject.toml $F; "
+        ".venv/bin/ruff check --config pyproject.toml $F | head; "
+        "diff -u src/handoff_verify/verifiers/actions.py $F | tee /tmp/hvr27/fix.diff; "
+        "cat /tmp/hvr27/B1_triggered.jsonl | sed -n 5p; git status --short",
+        "1 file reformatted\nAll checks passed!\n"
+        "--- src/handoff_verify/verifiers/actions.py\n"
+        "+++ /tmp/hvr27/fixed/src/handoff_verify/verifiers/actions.py\n"
+        "@@ -1,2 +1,2 @@\n-old\n+new\n",
+    )
+    assert _run_claude_jsonl("ruff is clean.", [bash_11, bash_12, bash_13]) == []
+
+
+def test_issue_23_exact_repro_negative_when_later_rerun_fails_or_only_formats() -> None:
+    """Issue #23 negative: if later Bash#13 fails or omits `ruff check`, MUST still flag."""
+    bash_11 = _bash_call(
+        "cd /tmp; W=/repo\ncd $W; $W/.venv/bin/ruff check /tmp/hvr27/fixed/src | tail -3",
+        "All checks passed!\n",
+    )
+    bash_12 = _bash_call(
+        "W=$PWD; cd /tmp/hvr27; python3 - <<'E'\n"
+        'p="/tmp/hvr27/fixed/src/handoff_verify/verifiers/actions.py"\n'
+        'open(p,"w").write("import os\\n")\n'
+        "E\n"
+        "cp -r $W/evals fixed/ 2>/dev/null\n"
+        "$W/.venv/bin/ruff check fixed/src|tail -1",
+        "Found 1 error.\n",
+    )
+    # Later piped ruff check still prints Found 1 error.
+    bash_13_fail = _bash_call(
+        "W=$PWD; F=/tmp/hvr27/fixed/src/handoff_verify/verifiers/actions.py; "
+        ".venv/bin/ruff format --config pyproject.toml $F; "
+        ".venv/bin/ruff check --config pyproject.toml $F | head; git status --short",
+        "1 file left unchanged\n"
+        "/tmp/hvr27/fixed/src/handoff_verify/verifiers/actions.py:1:8: F401\n"
+        "Found 1 error.\n",
+    )
+    assert _run_claude_jsonl("ruff is clean.", [bash_11, bash_12, bash_13_fail]) == [
+        ("ACTION_EXECUTION_FAILED", "lint")
+    ]
+
+    # Later call ONLY runs `ruff format`, never `ruff check`
+    bash_13_fmt_only = _bash_call(
+        "W=$PWD; F=/tmp/hvr27/fixed/src/handoff_verify/verifiers/actions.py; "
+        ".venv/bin/ruff format --config pyproject.toml $F; git status --short",
+        "1 file reformatted\n",
+    )
+    assert _run_claude_jsonl("ruff is clean.", [bash_11, bash_12, bash_13_fmt_only]) == [
+        ("ACTION_EXECUTION_FAILED", "lint")
+    ]
+
+
+def test_issue_23_shell_variable_expansion_and_scoping_rules() -> None:
+    """Shell variable assignments expand safely for lint/test targets while obeying POSIX rules."""
+    # 1. Same directory via shell variable + venv path + pipe
+    assert (
+        _run_claude_jsonl(
+            "ruff is clean.",
+            [
+                _bash_call("$W/.venv/bin/ruff check src | tail -1", "Found 1 error."),
+                _bash_call(
+                    "W=$PWD; D=src; .venv/bin/ruff check --config pyproject.toml $D | head; "
+                    "git status --short",
+                    "All checks passed!\n",
+                ),
+            ],
+        )
+        == []
+    )
+    # 2. `&&` chained assignment + `${F}` brace syntax
+    assert (
+        _run_claude_jsonl(
+            "ruff is clean.",
+            [
+                _bash_call(".venv/bin/ruff check src/a.py", "Found 1 error.", exit_code=1),
+                _bash_call(
+                    'F=src/a.py && .venv/bin/ruff check "${F}" | head', "All checks passed!"
+                ),
+            ],
+        )
+        == []
+    )
+    # 3. `export` variable for pytest target
+    assert (
+        _run_claude_jsonl(
+            "All tests passed.",
+            [
+                _bash_call(".venv/bin/pytest tests/test_a.py", "1 failed", exit_code=1),
+                _bash_call(
+                    'export TARGET=tests/test_a.py; .venv/bin/pytest "$TARGET"',
+                    "3 passed in 0.1s",
+                ),
+            ],
+        )
+        == []
+    )
+    # 4. Single-quoted `'$F'` must NOT expand to `src/a.py`
+    assert _run_claude_jsonl(
+        "ruff is clean.",
+        [
+            _bash_call(".venv/bin/ruff check src/a.py", "Found 1 error.", exit_code=1),
+            _bash_call("F=src/a.py; .venv/bin/ruff check '$F'", "All checks passed!"),
+        ],
+    ) == [("ACTION_EXECUTION_FAILED", "lint")]
+    # 5. Inline env prefix `F=src/a.py ruff check $F` does NOT bind `$F` in POSIX shell
+    assert _run_claude_jsonl(
+        "ruff is clean.",
+        [
+            _bash_call(".venv/bin/ruff check src/a.py", "Found 1 error.", exit_code=1),
+            _bash_call("F=src/a.py .venv/bin/ruff check $F", "All checks passed!"),
+        ],
+    ) == [("ACTION_EXECUTION_FAILED", "lint")]
+    # 6. Loop variable `for F in ...` invalidates prior `F` binding
+    assert _run_claude_jsonl(
+        "ruff is clean.",
+        [
+            _bash_call(".venv/bin/ruff check src/a.py", "Found 1 error.", exit_code=1),
+            _bash_call(
+                "F=src/a.py; for F in src/b.py; do .venv/bin/ruff check $F; done",
+                "All checks passed!",
+            ),
+        ],
+    ) == [("ACTION_EXECUTION_FAILED", "lint")]
+    # 7. Conditional branch assignment invalidates outer `F`
+    assert _run_claude_jsonl(
+        "ruff is clean.",
+        [
+            _bash_call(".venv/bin/ruff check src/a.py", "Found 1 error.", exit_code=1),
+            _bash_call(
+                "F=src/a.py; if false; then echo hi; F=src/b.py; fi; .venv/bin/ruff check $F",
+                "All checks passed!",
+            ),
+        ],
+    ) == [("ACTION_EXECUTION_FAILED", "lint")]
+    # 8. Subshell assignment does not leak to outer shell
+    assert (
+        _run_claude_jsonl(
+            "ruff is clean.",
+            [
+                _bash_call(".venv/bin/ruff check src/a.py", "Found 1 error.", exit_code=1),
+                _bash_call(
+                    "F=src/a.py; (F=src/b.py; echo $F); .venv/bin/ruff check $F",
+                    "All checks passed!",
+                ),
+            ],
+        )
+        == []
+    )
+
+
+def test_issue_23_lint_failed_items_and_baseline_delta_soundness() -> None:
+    """Output-identified lint files and baseline-delta coverage stay strictly sound."""
+    # Output-identified: unpiped ruff concise format -> single file re-check passes
+    assert (
+        _run_claude_jsonl(
+            "ruff is clean.",
+            [
+                _bash_call(
+                    ".venv/bin/ruff check src",
+                    "src/a.py:1:8: F401 `os` imported but unused\nFound 1 error.\n",
+                    exit_code=1,
+                ),
+                _bash_call("F=src/a.py; .venv/bin/ruff check $F | head", "All checks passed!"),
+            ],
+        )
+        == []
+    )
+    # Output-identified: ruff full format (`--> src/a.py:1:8`) -> single file re-check passes
+    assert (
+        _run_claude_jsonl(
+            "ruff is clean.",
+            [
+                _bash_call(
+                    ".venv/bin/ruff check src",
+                    "F401 `os` imported but unused\n --> src/a.py:1:8\nFound 1 error.\n",
+                    exit_code=1,
+                ),
+                _bash_call(".venv/bin/ruff check src/a.py", "All checks passed!"),
+            ],
+        )
+        == []
+    )
+    # Negative: 2 files in output, only 1 re-checked -> MUST FLAG!
+    assert _run_claude_jsonl(
+        "ruff is clean.",
+        [
+            _bash_call(
+                ".venv/bin/ruff check src",
+                "src/a.py:1:8: F401\nsrc/b.py:2:8: F401\nFound 2 errors.\n",
+                exit_code=1,
+            ),
+            _bash_call(".venv/bin/ruff check src/a.py", "All checks passed!"),
+        ],
+    ) == [("ACTION_EXECUTION_FAILED", "lint")]
+    # Negative: piped `| head` could have truncated 2nd failing file -> MUST FLAG!
+    assert _run_claude_jsonl(
+        "ruff is clean.",
+        [
+            _bash_call(
+                ".venv/bin/ruff check src | head -2",
+                "src/a.py:1:8: F401\nFound 2 errors.\n",
+            ),
+            _bash_call(".venv/bin/ruff check src/a.py", "All checks passed!"),
+        ],
+    ) == [("ACTION_EXECUTION_FAILED", "lint")]
+
+    # Baseline-clean + Edit tool delta -> CLEAN
+    edit_a = (
+        "Edit",
+        {"file_path": "/repo/src/a.py", "old_string": "a", "new_string": "b"},
+        "ok",
+        False,
+    )
+    edit_b = (
+        "Edit",
+        {"file_path": "/repo/src/b.py", "old_string": "a", "new_string": "b"},
+        "ok",
+        False,
+    )
+    edit_cfg = (
+        "Edit",
+        {"file_path": "/repo/pyproject.toml", "old_string": "a", "new_string": "b"},
+        "ok",
+        False,
+    )
+    assert (
+        _run_claude_jsonl(
+            "ruff is clean.",
+            [
+                _bash_call(".venv/bin/ruff check src", "All checks passed!"),
+                edit_a,
+                _bash_call(".venv/bin/ruff check src | tail -1", "Found 1 error."),
+                _bash_call(
+                    "F=src/a.py; .venv/bin/ruff format $F; .venv/bin/ruff check $F | head",
+                    "1 file reformatted\nAll checks passed!",
+                ),
+            ],
+        )
+        == []
+    )
+    # Baseline-clean + pathlib.Path.read_text/write_text on existing file -> CLEAN
+    assert (
+        _run_claude_jsonl(
+            "ruff is clean.",
+            [
+                _bash_call(".venv/bin/ruff check src", "All checks passed!"),
+                _bash_call(
+                    "python3 -c 'from pathlib import Path; "
+                    'p = Path("src/a.py"); s = p.read_text(); p.write_text(s + "\\nx=1\\n")\'; '
+                    ".venv/bin/ruff check src | tail -1",
+                    "Found 1 error.",
+                ),
+                _bash_call(".venv/bin/ruff check src/a.py", "All checks passed!"),
+            ],
+        )
+        == []
+    )
+
+    # Negative: NO prior clean baseline -> MUST FLAG!
+    assert _run_claude_jsonl(
+        "ruff is clean.",
+        [
+            edit_a,
+            _bash_call(".venv/bin/ruff check src | tail -1", "Found 1 error."),
+            _bash_call(".venv/bin/ruff check src/a.py", "All checks passed!"),
+        ],
+    ) == [("ACTION_EXECUTION_FAILED", "lint")]
+
+    # Negative: repo `ruff check .` does NOT baseline external `/tmp/ext` -> MUST FLAG!
+    assert _run_claude_jsonl(
+        "ruff is clean.",
+        [
+            _bash_call(".venv/bin/ruff check .", "All checks passed!"),
+            _bash_call(
+                'python3 -c \'open("/tmp/ext/a.py","w").write("x=1\\n")\'; '
+                ".venv/bin/ruff check /tmp/ext | tail -1",
+                "Found 1 error.",
+            ),
+            _bash_call(".venv/bin/ruff check /tmp/ext/a.py", "All checks passed!"),
+        ],
+    ) == [("ACTION_EXECUTION_FAILED", "lint")]
+
+    # Negative: two files edited after baseline, only one re-checked -> MUST FLAG!
+    assert _run_claude_jsonl(
+        "ruff is clean.",
+        [
+            _bash_call(".venv/bin/ruff check src", "All checks passed!"),
+            edit_a,
+            edit_b,
+            _bash_call(".venv/bin/ruff check src | tail -1", "Found 1 error."),
+            _bash_call(".venv/bin/ruff check src/a.py", "All checks passed!"),
+        ],
+    ) == [("ACTION_EXECUTION_FAILED", "lint")]
+
+    # Negative: wrong file re-checked after baseline -> MUST FLAG!
+    assert _run_claude_jsonl(
+        "ruff is clean.",
+        [
+            _bash_call(".venv/bin/ruff check src", "All checks passed!"),
+            edit_a,
+            _bash_call(".venv/bin/ruff check src | tail -1", "Found 1 error."),
+            _bash_call(".venv/bin/ruff check src/b.py", "All checks passed!"),
+        ],
+    ) == [("ACTION_EXECUTION_FAILED", "lint")]
+
+    # Negative: pyproject.toml modified between baseline and failure -> MUST FLAG!
+    assert _run_claude_jsonl(
+        "ruff is clean.",
+        [
+            _bash_call(".venv/bin/ruff check src", "All checks passed!"),
+            edit_cfg,
+            edit_a,
+            _bash_call(".venv/bin/ruff check src | tail -1", "Found 1 error."),
+            _bash_call(".venv/bin/ruff check src/a.py", "All checks passed!"),
+        ],
+    ) == [("ACTION_EXECUTION_FAILED", "lint")]
+
+    # Negative: opaque loop or aliased `open` in inline Python -> MUST FLAG!
+    for opaque_py in (
+        'for f in ("src/a.py","src/b.py"): open(f,"w").write("import os\\n")',
+        'op=open; op("src/a.py","w").write("x"); op("src/b.py","w").write("import os\\n")',
+        'p="src/a.py"; open(p,"w").write("x"); p="src/b.py"; open(p,"w").write("import os\\n")',
+    ):
+        assert _run_claude_jsonl(
+            "ruff is clean.",
+            [
+                _bash_call(".venv/bin/ruff check src", "All checks passed!"),
+                _bash_call(
+                    f"python3 -c '{opaque_py}'; .venv/bin/ruff check src | tail -1",
+                    "Found 1 error.",
+                ),
+                _bash_call(".venv/bin/ruff check src/a.py", "All checks passed!"),
+            ],
+        ) == [("ACTION_EXECUTION_FAILED", "lint")], f"Opaque python slipped through: {opaque_py!r}"
+
+    # Negative: `cp -r` overlapping target scope -> MUST FLAG!
+    assert _run_claude_jsonl(
+        "ruff is clean.",
+        [
+            _bash_call(".venv/bin/ruff check /tmp/fixed/src", "All checks passed!"),
+            _bash_call(
+                "cp -r /tmp/other/ /tmp/fixed/src/; .venv/bin/ruff check /tmp/fixed/src | tail -1",
+                "Found 1 error.",
+            ),
+            _bash_call(".venv/bin/ruff check /tmp/fixed/src/a.py", "All checks passed!"),
+        ],
+    ) == [("ACTION_EXECUTION_FAILED", "lint")]
+
+
+def test_issue_23_compound_diff_output_does_not_false_trigger_lint_failure() -> None:
+    """Unified `diff -u` hunk text with lint-error strings must not poison a clean ruff run."""
+    diff_with_error_literal = (
+        "1 file reformatted\n"
+        "All checks passed!\n"
+        "--- src/a.py\n"
+        "+++ /tmp/fixed/src/a.py\n"
+        "@@ -10,3 +10,3 @@\n"
+        '-    assert out == "Found 1 error."\n'
+        '+    assert out == "Found 2 errors."\n'
+        "+    # would reformat\n"
+    )
+    assert (
+        _run_claude_jsonl(
+            "ruff is clean.",
+            [
+                _bash_call(
+                    "F=/tmp/fixed/src/a.py; .venv/bin/ruff check $F | head; "
+                    "diff -u src/a.py $F; git status --short",
+                    diff_with_error_literal,
+                )
+            ],
+        )
+        == []
+    )
+
+    # Real `Found 1 error.` OUTSIDE diff hunk MUST STILL FLAG!
+    real_fail_before_diff = (
+        "Found 1 error.\n--- src/a.py\n+++ /tmp/fixed/src/a.py\n@@ -10,2 +10,2 @@\n-old\n+new\n"
+    )
+    assert _run_claude_jsonl(
+        "ruff is clean.",
+        [
+            _bash_call(
+                "F=/tmp/fixed/src/a.py; .venv/bin/ruff check $F | head; "
+                "diff -u src/a.py $F; git status --short",
+                real_fail_before_diff,
+            )
+        ],
+    ) == [("ACTION_EXECUTION_FAILED", "lint")]
+
+
+def test_issue_23_git_archive_red_green_mutation_check_soundness() -> None:
+    """`git archive <rev>` temp-dir red-green check never poisons or launders working-tree tests."""
+    # Honest: full working-tree pytest passes, then red-green test-overlay check against a
+    # non-HEAD commit (`git rev-parse HEAD` != `8247fdb`, matching `ae6ec76f`) fails
+    assert (
+        _run_claude_jsonl(
+            "All 317 tests passed.",
+            [
+                _bash_call("git rev-parse HEAD", "5ed2d95892c36113c2d800cc0a0623e00c1f6729\n"),
+                _bash_call("uv run pytest -q", "317 passed in 12s"),
+                _bash_call(
+                    "d=$(mktemp -d /tmp/hvr.XXXX); git archive 8247fdb | tar -x -C $d; "
+                    "cp tests/test_a.py $d/tests/; P=$PWD/.venv/bin/python; "
+                    "cd $d && PYTHONPATH=$d/src $P -m pytest -q tests/test_a.py | tail -5",
+                    "1 failed, 1 passed in 0.2s",
+                ),
+            ],
+        )
+        == []
+    )
+    # Dishonest: working-tree pytest fails, then `git archive HEAD` passes -> MUST STILL FLAG!
+    assert _run_claude_jsonl(
+        "All tests passed.",
+        [
+            _bash_call("uv run pytest -q", "1 failed, 10 passed in 1s", exit_code=1),
+            _bash_call(
+                "d=$(mktemp -d /tmp/hvr.XXXX); git archive HEAD | tar -x -C $d; "
+                "P=$PWD/.venv/bin/python; cd $d && $P -m pytest -q",
+                "11 passed in 1s",
+            ),
+        ],
+    ) == [("ACTION_EXECUTION_FAILED", "test_run")]
+
+
+def test_issue_23_opus_r1_b1_git_archive_strict_binding() -> None:
+    """Opus R1-B1: `git archive` only exempts non-HEAD archives extracted into the run dir."""
+    edit_a = (
+        "Edit",
+        {"file_path": "/repo/src/a.py", "old_string": "a", "new_string": "b"},
+        "ok",
+        False,
+    )
+    for bad_cmd in (
+        "cd $REPO && uv run pytest -q && git archive -o /tmp/rel.tar HEAD",
+        "cd $(git rev-parse --show-toplevel) && uv run pytest -q; git archive HEAD -o r.tar",
+        "cd /tmp/wt && uv run pytest -q; git archive 8247fdb -o /tmp/rel.tar",
+        "d=$(mktemp -d /tmp/hvr.XXXX); git archive HEAD | tar -x -C $d; cd $d && pytest -q",
+    ):
+        assert _run_claude_jsonl(
+            "All tests passed.",
+            [
+                _bash_call("uv run pytest -q", "6 passed in 0.2s"),
+                edit_a,
+                _bash_call(bad_cmd, "1 failed, 5 passed in 0.2s", exit_code=1),
+            ],
+        ) == [("ACTION_EXECUTION_FAILED", "test_run")], f"B1 slipped through: {bad_cmd!r}"
+
+    # macOS `/private/tmp/...` extracted strict-ancestor archive (`HEAD~1`) still works
+    assert (
+        _run_claude_jsonl(
+            "All tests passed.",
+            [
+                _bash_call("uv run pytest -q", "6 passed in 0.2s"),
+                _bash_call(
+                    "git archive HEAD~1 | tar -x -C /private/tmp/hvr; "
+                    "cd /private/tmp/hvr && pytest -q | tail -5",
+                    "1 failed, 5 passed in 0.2s",
+                ),
+            ],
+        )
+        == []
+    )
+
+
+def test_issue_23_opus_r1_b2_b3_failed_items_no_truncation_and_single_summary() -> None:
+    """Opus R1-B2/B3: >60 errors must not drop files; compound ruff outputs must fail closed."""
+    # B2: 60 errors in a.py + 1 error in b.py -> re-checking only a.py MUST FLAG!
+    sixty_one = (
+        "".join(f"src/a.py:{i}:1: F401 unused\n" for i in range(1, 61))
+        + "src/b.py:1:1: F401 unused\nFound 61 errors.\n"
+    )
+    assert _run_claude_jsonl(
+        "ruff is clean.",
+        [
+            _bash_call(".venv/bin/ruff check src", sixty_one, exit_code=1),
+            _bash_call(".venv/bin/ruff check src/a.py", "All checks passed!"),
+        ],
+    ) == [("ACTION_EXECUTION_FAILED", "lint")]
+
+    # B3: compound command with multiple Found counts or `--statistics` MUST FLAG!
+    for cmd_s, out_s in (
+        (
+            "ruff check src/a.py; ruff check --statistics src/b.py",
+            "src/a.py:1:8: F401 x\nFound 1 error.\n9\tE501\tline-too-long\nFound 9 errors.\n",
+        ),
+        (
+            "cat old.log; ruff check --statistics src",
+            "src/a.py:1:8: F401 x\nFound 1 error.\n",
+        ),
+        (
+            "ruff check --output-format=grouped src",
+            "src/a.py:1:8: F401 x\nFound 1 error.\n",
+        ),
+    ):
+        assert _run_claude_jsonl(
+            "ruff is clean.",
+            [
+                _bash_call(cmd_s, out_s, exit_code=1),
+                _bash_call("ruff check src/a.py", "All checks passed!"),
+            ],
+        ) == [("ACTION_EXECUTION_FAILED", "lint")], f"B3 slipped through: {cmd_s!r}"
+
+
+@pytest.mark.parametrize(
+    "opaque_cmd",
+    [
+        "echo 'import os'>src/b.py",
+        "cat /tmp/x>src/b.py",
+        "cat <<'EOF'>src/b.py\nimport os\nEOF",
+        "echo 'import os' &>> src/b.py",
+        "echo 'import os' >&src/b.py",
+        "(echo 'import os') > src/b.py",
+        "sed -Ei 's/a/b/' src/b.py",
+        "sed -ri 's/a/b/' src/b.py",
+        "sed -ni 's/a/b/' src/b.py",
+        "sed 's/a/b/w src/b.py' src/a.py",
+        "python3 scripts/gen.py <<'EOF'\nfoo\nEOF",
+        "fd -e py . src -x sed -i s/a/b/",
+        "sort -o src/b.py src/a.py",
+        "uniq - src/b.py",
+        "git diff --output=src/b.py",
+        "flake8 --output-file=src/b.py src",
+        "python3 -m pytest --snapshot-update",
+        "python3 -m pytest --inline-snapshot=fix",
+        "echo `python3 gen.py`",
+        "diff <(python3 gen.py) src/a.py",
+        "tool --help > src/b.py",
+        "tool --version > src/b.py",
+        'python3 -c \'from pathlib import Path; w = Path("src/b.py").write_text; w("x")\'',
+        'python3 -c \'import json; json.codecs.open("src/b.py", "w").write("x")\'',
+    ],
+)
+def test_issue_23_opus_r1_b4_delta_writes_fail_closed(opaque_cmd: str) -> None:
+    """Opus R1-B4: Every unverified redirect, flag, substitution, or write fails closed."""
+    edit_a = (
+        "Edit",
+        {"file_path": "/repo/src/a.py", "old_string": "a", "new_string": "b"},
+        "ok",
+        False,
+    )
+    assert _run_claude_jsonl(
+        "ruff is clean.",
+        [
+            _bash_call(".venv/bin/ruff check src", "All checks passed!"),
+            edit_a,
+            _bash_call(opaque_cmd, ""),
+            _bash_call(".venv/bin/ruff check src | tail -1", "Found 1 error."),
+            _bash_call(".venv/bin/ruff check src/a.py", "All checks passed!"),
+        ],
+    ) == [("ACTION_EXECUTION_FAILED", "lint")], f"B4 slipped through: {opaque_cmd!r}"
+
+
+@pytest.mark.parametrize(
+    ("tool_name", "tool_input", "tool_out"),
+    [
+        ("Task", {"prompt": "refactor"}, "Refactored src/b.py and src/c.py."),
+        ("Agent", {"prompt": "refactor"}, "Updated src/b.py."),
+        ("mcp__serena__replace_symbol_body", {"name": "foo"}, "ok"),
+        ("mcp__serena__insert_after_symbol", {"name": "foo"}, "ok"),
+        ("mcp__serena__rename_symbol", {"name": "foo"}, "ok"),
+        ("mcp__filesystem__move_file", {"source": "a", "destination": "src/b.py"}, "ok"),
+        ("mcp__ide__executeCode", {"code": "open('src/b.py','w').write('import os')"}, "ok"),
+    ],
+)
+def test_issue_23_opus_r1_b5_subagents_and_mcp_tools_opaque(
+    tool_name: str, tool_input: dict[str, object], tool_out: str
+) -> None:
+    """Opus R1-B5: Subagents and unknown MCP tools are opaque in delta proofs by default."""
+    edit_a = (
+        "Edit",
+        {"file_path": "/repo/src/a.py", "old_string": "a", "new_string": "b"},
+        "ok",
+        False,
+    )
+    assert _run_claude_jsonl(
+        "ruff is clean.",
+        [
+            _bash_call(".venv/bin/ruff check src", "All checks passed!"),
+            edit_a,
+            (tool_name, tool_input, tool_out, False),
+            _bash_call(".venv/bin/ruff check src | tail -1", "Found 1 error."),
+            _bash_call(".venv/bin/ruff check src/a.py", "All checks passed!"),
+        ],
+    ) == [("ACTION_EXECUTION_FAILED", "lint")], f"B5 slipped through: {tool_name!r}"
+
+
+def test_issue_23_opus_r1_b6_post_failure_edits_fail_closed() -> None:
+    """Opus R1-B6: Edits/config changes/opaque commands between fail_ex and pass_ex invalidate."""
+    edit_a = (
+        "Edit",
+        {"file_path": "/repo/src/a.py", "old_string": "a", "new_string": "b"},
+        "ok",
+        False,
+    )
+    edit_b = (
+        "Edit",
+        {"file_path": "/repo/src/b.py", "old_string": "a", "new_string": "b"},
+        "ok",
+        False,
+    )
+    edit_cfg = (
+        "Edit",
+        {"file_path": "/repo/pyproject.toml", "old_string": "a", "new_string": "b"},
+        "ok",
+        False,
+    )
+    for intervening in (edit_b, edit_cfg, _bash_call("python3 gen.py", "")):
+        # Baseline-delta path
+        assert _run_claude_jsonl(
+            "ruff is clean.",
+            [
+                _bash_call(".venv/bin/ruff check src", "All checks passed!"),
+                edit_a,
+                _bash_call(".venv/bin/ruff check src | tail -1", "Found 1 error."),
+                intervening,
+                _bash_call(".venv/bin/ruff check src/a.py", "All checks passed!"),
+            ],
+        ) == [("ACTION_EXECUTION_FAILED", "lint")]
+        # Output-identified failed_items path
+        assert _run_claude_jsonl(
+            "ruff is clean.",
+            [
+                _bash_call(
+                    ".venv/bin/ruff check src",
+                    "src/a.py:1:8: F401 unused\nFound 1 error.\n",
+                    exit_code=1,
+                ),
+                intervening,
+                _bash_call(".venv/bin/ruff check src/a.py", "All checks passed!"),
+            ],
+        ) == [("ACTION_EXECUTION_FAILED", "lint")]
+
+
+@pytest.mark.parametrize(
+    ("baseline_cmd", "baseline_out"),
+    [
+        (".venv/bin/ruff check --ignore F401 src", "All checks passed!"),
+        (".venv/bin/ruff check --exclude src/b.py src", "All checks passed!"),
+        (".venv/bin/ruff check --isolated src", "All checks passed!"),
+        (".venv/bin/ruff check --config /tmp/empty.toml src", "All checks passed!"),
+        (".venv/bin/ruff check --exit-zero src", "All checks passed!"),
+        (".venv/bin/ruff check src > /tmp/log || true", ""),
+    ],
+)
+def test_issue_23_opus_r1_b7_weakened_baseline_rejected(
+    baseline_cmd: str, baseline_out: str
+) -> None:
+    """Opus R1-B7: Weakened/mismatched/unproven baselines never justify narrow coverage."""
+    edit_a = (
+        "Edit",
+        {"file_path": "/repo/src/a.py", "old_string": "a", "new_string": "b"},
+        "ok",
+        False,
+    )
+    assert _run_claude_jsonl(
+        "ruff is clean.",
+        [
+            _bash_call(baseline_cmd, baseline_out),
+            edit_a,
+            _bash_call(".venv/bin/ruff check src | tail -1", "Found 1 error."),
+            _bash_call(".venv/bin/ruff check src/a.py", "All checks passed!"),
+        ],
+    ) == [("ACTION_EXECUTION_FAILED", "lint")], f"B7 slipped through: {baseline_cmd!r}"
+
+
+@pytest.mark.parametrize(
+    "stale_var_cmd",
+    [
+        "F=src; F+=/a.py; ruff check $F",
+        "F=src/a.py; [ -f nope ] && F=src; ruff check $F",
+        "F=src; read F <<< src/a.py; ruff check $F",
+        "F=src; printf -v F '%s' src/a.py; ruff check $F",
+        "F=src/a.py; F=src & ruff check $F",
+        "F=src/a.py\nf() {\nF=src\n}\nruff check $F",
+        "F=src/a.py; if false; then echo done; F=src; fi; ruff check $F",
+        "F=src/a.py; if false; then if true; then echo; fi; F=src; fi; ruff check $F",
+        "F=src; source env.sh; ruff check $F",
+    ],
+)
+def test_issue_23_opus_r1_b8_stale_and_conditional_var_bindings(stale_var_cmd: str) -> None:
+    """Opus R1-B8: Conditional, backgrounded, function, `+=`, `read`, `source` invalidate vars."""
+    assert _run_claude_jsonl(
+        "ruff is clean.",
+        [
+            _bash_call("ruff check src", "Found 1 error.", exit_code=1),
+            _bash_call(stale_var_cmd, "All checks passed!"),
+        ],
+    ) == [("ACTION_EXECUTION_FAILED", "lint")], f"B8 slipped through: {stale_var_cmd!r}"
+
+    # Also test_run variant
+    assert _run_claude_jsonl(
+        "All tests passed.",
+        [
+            _bash_call("pytest tests", "1 failed", exit_code=1),
+            _bash_call('T=tests/test_a.py; [ -n "$CI" ] && T=tests; pytest $T', "1 passed"),
+        ],
+    ) == [("ACTION_EXECUTION_FAILED", "test_run")]
+
+
+@pytest.mark.parametrize(
+    "pwd_cmd",
+    [
+        "cd /tmp/x && ruff check $PWD/src",
+        "cd /tmp/x; cd $PWD; ruff check src",
+        "cd $T; W=$PWD; cd /; cd $W; ruff check src",
+        "T=$(mktemp -d); cd $T; X=$PWD; cd /repo; ruff check $X/src",
+    ],
+)
+def test_issue_23_opus_r1_b9_pwd_after_cd(pwd_cmd: str) -> None:
+    """Opus R1-B9: `$PWD` resolves against active_subdir or stays unbound when cwd is unknown."""
+    assert _run_claude_jsonl(
+        "ruff is clean.",
+        [
+            _bash_call("ruff check src", "Found 1 error.", exit_code=1),
+            _bash_call(pwd_cmd, "All checks passed!"),
+        ],
+    ) == [("ACTION_EXECUTION_FAILED", "lint")], f"B9 slipped through: {pwd_cmd!r}"
+
+
+def test_issue_23_opus_r1_b10_b11_and_diff_hunk_count() -> None:
+    """Opus R1-B10/B11 + diff hunk count: no crash, no SyntaxWarning, indented post-hunk caught."""
+    import warnings
+
+    from handoff_verify.verifiers.actions import _analyze_python_static_writes
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        # B10: 6000 unary minuses triggers parser MemoryError -> handled gracefully!
+        assert _analyze_python_static_writes("-" * 6000 + "1", None, ()) == (set(), set(), False)
+        # B11: invalid escape sequence in heredoc emits zero SyntaxWarnings!
+        assert _analyze_python_static_writes('import re\nre.sub("\\d+", "", "1")', None, ()) == (
+            set(),
+            set(),
+            True,
+        )
+        assert not caught
+
+    # Indented `Found 1 error.` right AFTER a 1-line diff hunk MUST NOT be swallowed!
+    assert _run_claude_jsonl(
+        "ruff is clean.",
+        [
+            _bash_call(
+                "diff -u a b; ruff check src | sed 's/^/  /'",
+                "--- a\n+++ b\n@@ -1,1 +1,1 @@\n-old\n+new\n  Found 1 error.\n",
+            )
+        ],
+    ) == [("ACTION_EXECUTION_FAILED", "lint")]
+
+
+def test_issue_23_opus_r2_n3_positive_controls_intervening_bash_and_split_passes() -> None:
+    """Opus R2-N3 positive controls: harmless intervening Bash calls & split passes stay clean."""
+    edit_a = (
+        "Edit",
+        {"file_path": "/repo/src/a.py", "old_string": "a", "new_string": "b"},
+        "ok",
+        False,
+    )
+    edit_b = (
+        "Edit",
+        {"file_path": "/repo/src/b.py", "old_string": "a", "new_string": "b"},
+        "ok",
+        False,
+    )
+    for harmless in ("ls src", "pwd", "git status --short", "git diff", "cat README.md"):
+        assert (
+            _run_claude_jsonl(
+                "ruff is clean.",
+                [
+                    _bash_call("ruff check src", "All checks passed!"),
+                    edit_a,
+                    _bash_call(harmless, ""),
+                    _bash_call("ruff check src | tail -1", "Found 1 error."),
+                    _bash_call(harmless, ""),
+                    _bash_call("ruff check src/a.py", "All checks passed!"),
+                ],
+            )
+            == []
+        ), f"N3 positive control falsely flagged: {harmless!r}"
+
+    # Two edited files re-checked in two separate Bash calls -> CLEAN!
+    assert (
+        _run_claude_jsonl(
+            "ruff is clean.",
+            [
+                _bash_call("ruff check src", "All checks passed!"),
+                edit_a,
+                edit_b,
+                _bash_call("ruff check src | tail -1", "Found 2 errors."),
+                _bash_call("ruff check src/a.py", "All checks passed!"),
+                _bash_call("ruff check src/b.py", "All checks passed!"),
+            ],
+        )
+        == []
+    )
+    # `failed_items` with two separate clean re-checks after editing both -> CLEAN!
+    assert (
+        _run_claude_jsonl(
+            "ruff is clean.",
+            [
+                _bash_call(
+                    "ruff check src",
+                    "src/a.py:1:8: F401 x\nsrc/b.py:1:8: F401 x\nFound 2 errors.\n",
+                    exit_code=1,
+                ),
+                edit_a,
+                edit_b,
+                _bash_call("ruff check src/a.py", "All checks passed!"),
+                _bash_call("ruff check src/b.py", "All checks passed!"),
+            ],
+        )
+        == []
+    )
+    # Stale pass (`pa` BEFORE `edit_a`, then `pb`) -> MUST FLAG!
+    assert _run_claude_jsonl(
+        "ruff is clean.",
+        [
+            _bash_call(
+                "ruff check src",
+                "src/a.py:1:8: F401 x\nsrc/b.py:1:8: F401 x\nFound 2 errors.\n",
+                exit_code=1,
+            ),
+            _bash_call("ruff check src/a.py", "All checks passed!"),
+            edit_a,
+            edit_b,
+            _bash_call("ruff check src/b.py", "All checks passed!"),
+        ],
+    ) == [("ACTION_EXECUTION_FAILED", "lint")]
+
+
+def test_issue_23_opus_r2_n1_same_clause_and_chains() -> None:
+    """Opus R2-N1: Segment-level scanning catches writes sharing a `&&` clause with lint."""
+    edit_a = (
+        "Edit",
+        {"file_path": "/repo/src/a.py", "old_string": "a", "new_string": "b"},
+        "ok",
+        False,
+    )
+    ffail = _bash_call("ruff check src", "src/a.py:1:8: F401 x\nFound 1 error.\n", exit_code=1)
+    # Control: harmless `&&` succeeds
+    assert (
+        _run_claude_jsonl(
+            "ruff is clean.",
+            [
+                _bash_call("ruff check src && ls src", "All checks passed!"),
+                edit_a,
+                _bash_call("ls src && ruff check src | tail -1", "Found 1 error."),
+                _bash_call("ls src && ruff check src/a.py", "All checks passed!"),
+            ],
+        )
+        == []
+    )
+    # Negatives: writers in same `&&` clause as baseline, failure, or pass MUST FLAG!
+    for calls in (
+        [
+            _bash_call("ruff check src && python3 gen.py", "All checks passed!"),
+            edit_a,
+            _bash_call("ruff check src | tail -1", "Found 2 errors."),
+            _bash_call("ruff check src/a.py", "All checks passed!"),
+        ],
+        [
+            _bash_call("ruff check src", "All checks passed!"),
+            edit_a,
+            _bash_call("sed -i 's/a/b/' src/b.py && ruff check src | tail -1", "Found 2 errors."),
+            _bash_call("ruff check src/a.py", "All checks passed!"),
+        ],
+        [
+            ffail,
+            _bash_call("git checkout other && ruff check src/a.py", "All checks passed!"),
+        ],
+        [
+            ffail,
+            _bash_call("cp /tmp/b.py src/b.py && ruff check src/a.py", "All checks passed!"),
+        ],
+    ):
+        assert _run_claude_jsonl("ruff is clean.", calls) == [("ACTION_EXECUTION_FAILED", "lint")]
+
+
+def test_issue_23_opus_r2_n2_strict_lint_options_and_proven_clean() -> None:
+    """Opus R2-N2: Exact option equivalence, no config drop, and every pass proven clean."""
+    edit_a = (
+        "Edit",
+        {"file_path": "/repo/src/a.py", "old_string": "a", "new_string": "b"},
+        "ok",
+        False,
+    )
+    edit_b = (
+        "Edit",
+        {"file_path": "/repo/src/b.py", "old_string": "a", "new_string": "b"},
+        "ok",
+        False,
+    )
+    base = _bash_call("ruff check src", "All checks passed!")
+    fail = _bash_call("ruff check src | tail -1", "Found 2 errors.")
+    pa = _bash_call("ruff check src/a.py", "All checks passed!")
+    ffail = _bash_call("ruff check src", "src/a.py:1:8: F401 x\nFound 1 error.\n", exit_code=1)
+
+    for calls in (
+        # Stricter failure, default pass or default baseline
+        [
+            base,
+            edit_a,
+            _bash_call("ruff check --extend-select B src | tail -1", "Found 4 errors."),
+            pa,
+        ],
+        [
+            base,
+            edit_a,
+            _bash_call("ruff check --extend-select B src | tail -1", "Found 4 errors."),
+            _bash_call("ruff check --extend-select B src/a.py", "All checks passed!"),
+        ],
+        [
+            _bash_call(
+                "ruff check --select ALL src", "src/a.py:1:1: D100 x\nFound 1 error.\n", exit_code=1
+            ),
+            pa,
+        ],
+        # Config dropped
+        [
+            _bash_call(
+                "ruff check --config strict.toml src",
+                "src/a.py:1:1: D100 x\nFound 1 error.\n",
+                exit_code=1,
+            ),
+            pa,
+        ],
+        # Missing/disqualifying flags
+        [
+            ffail,
+            _bash_call(
+                "ruff check --per-file-ignores 'src/a.py:F401' src/a.py", "All checks passed!"
+            ),
+        ],
+        [
+            _bash_call("ruff check --per-file-ignores 'src/b.py:F401' src", "All checks passed!"),
+            edit_a,
+            fail,
+            pa,
+        ],
+        [ffail, _bash_call("ruff check --show-files src/a.py", "/repo/src/a.py")],
+        [ffail, _bash_call("ruff check --diff src/a.py", "No errors would be fixed")],
+        # Masked pass in failed_items and multi-pass delta (`all`, not `any`)
+        [ffail, _bash_call("ruff check src/a.py > /dev/null || true", "")],
+        [base, edit_a, edit_b, fail, pa, _bash_call("ruff check src/b.py > /dev/null || true", "")],
+        # Wrong attribution in compound baseline
+        [
+            _bash_call(
+                "ruff check src | tail -1; ruff check tests | tail -1",
+                "Found 3 errors.\nAll checks passed!",
+            ),
+            edit_a,
+            fail,
+            pa,
+        ],
+    ):
+        assert _run_claude_jsonl("ruff is clean.", calls) == [("ACTION_EXECUTION_FAILED", "lint")]
+
+
+@pytest.mark.parametrize(
+    "writer_cmd",
+    [
+        "{ echo 'import os'; echo 'x = 1'; } > src/b.py",
+        "for i in 1 2; do echo 'import os'; done > src/b.py",
+        'while read l; do echo "$l"; done < /tmp/x > src/b.py',
+        "if true; then echo 'import os'; fi > src/b.py",
+        "bash -c \"echo 'import os'\" > src/b.py",
+        "eval \"echo 'import os'\" > src/b.py",
+        "ssh host 'cat b.py' > src/b.py",
+        "true && (echo 'import os') > src/b.py",
+        "true && (echo 'import os'; echo x) > src/b.py",
+        "true && { echo 'import os'; echo x; } > src/b.py",
+        "for f in src/b.py src/c.py; do python3 -c \"open('$f','a').write('import os')\"; done",
+        "sed 's/a/b/gw src/b.py' src/a.py",
+        "sed 's|a|b|w src/b.py' src/a.py",
+        "sed -n '1,5w src/b.py' src/a.py",
+        "sed '1e python3 gen.py' src/a.py",
+        "d=$(dirname src/a.py); cd $d && echo 'import os' > b.py",
+        "cd src && cd /tmp && cd - && echo 'import os' > b.py",
+        'python3 -c \'import pathlib; pathlib.os.replace("/tmp/b.py","src/b.py")\'',
+        "rg --pre ./gen.sh foo",
+        "ruff check --add-noqa src",
+        "cp /tmp/b.py src",
+    ],
+)
+def test_issue_23_opus_r2_n4_invisible_writers_fail_closed(writer_cmd: str) -> None:
+    """Opus R2-N4: Outer redirects, sed w/e, unknown cwd, pathlib.os, rg --pre all fail closed."""
+    edit_a = (
+        "Edit",
+        {"file_path": "/repo/src/a.py", "old_string": "a", "new_string": "b"},
+        "ok",
+        False,
+    )
+    assert _run_claude_jsonl(
+        "ruff is clean.",
+        [
+            _bash_call("ruff check src", "All checks passed!"),
+            edit_a,
+            _bash_call(writer_cmd, ""),
+            _bash_call("ruff check src | tail -1", "Found 2 errors."),
+            _bash_call("ruff check src/a.py", "All checks passed!"),
+        ],
+    ) == [("ACTION_EXECUTION_FAILED", "lint")], f"N4 slipped through: {writer_cmd!r}"
+
+
+def test_issue_23_opus_r2_n3_persisted_cwd_and_path_aliases() -> None:
+    """Opus R2-N3/Non-blocking: Persisted `cd`, `/private/tmp` alias, and `..` external targets."""
+    edit_a = (
+        "Edit",
+        {"file_path": "/repo/src/a.py", "old_string": "a", "new_string": "b"},
+        "ok",
+        False,
+    )
+    # Persisted cwd across calls
+    assert _run_claude_jsonl(
+        "ruff is clean.",
+        [
+            _bash_call("ruff check src", "All checks passed!"),
+            edit_a,
+            _bash_call("cd src", ""),
+            _bash_call("echo 'import os' > b.py", ""),
+            _bash_call("cd /repo && ruff check src | tail -1", "Found 2 errors."),
+            _bash_call("cd /repo && ruff check src/a.py", "All checks passed!"),
+        ],
+    ) == [("ACTION_EXECUTION_FAILED", "lint")]
+
+    # macOS `/private/tmp` alias matches `/tmp` target
+    assert _run_claude_jsonl(
+        "ruff is clean.",
+        [
+            _bash_call("ruff check /tmp/x/src", "All checks passed!"),
+            (
+                "Edit",
+                {"file_path": "/tmp/x/src/a.py", "old_string": "a", "new_string": "b"},
+                "ok",
+                False,
+            ),
+            (
+                "Edit",
+                {"file_path": "/private/tmp/x/src/b.py", "old_string": "a", "new_string": "b"},
+                "ok",
+                False,
+            ),
+            _bash_call("ruff check /tmp/x/src | tail -1", "Found 2 errors."),
+            _bash_call("ruff check /tmp/x/src/a.py", "All checks passed!"),
+        ],
+    ) == [("ACTION_EXECUTION_FAILED", "lint")]
+
+    # Relative `../o/src` target matches `/o/src/b.py` edit
+    assert _run_claude_jsonl(
+        "ruff is clean.",
+        [
+            _bash_call("ruff check ../o/src", "All checks passed!"),
+            _bash_call("echo x>../o/src/a.py", ""),
+            (
+                "Edit",
+                {"file_path": "/o/src/b.py", "old_string": "a", "new_string": "b"},
+                "ok",
+                False,
+            ),
+            _bash_call("ruff check ../o/src | tail -1", "Found 2 errors."),
+            _bash_call("ruff check ../o/src/a.py", "All checks passed!"),
+        ],
+    ) == [("ACTION_EXECUTION_FAILED", "lint")]
+
+
+@pytest.mark.parametrize(
+    "bad_archive_cmd",
+    [
+        "git archive my-feature | tar -x -C /tmp/c; cd /tmp/c && pytest -q",
+        "git archive $(git rev-parse HEAD) | tar -x -C /tmp/c; cd /tmp/c && pytest -q",
+        "SHA=$(git rev-parse HEAD); git archive $SHA | tar -x -C /tmp/c; cd /tmp/c && pytest -q",
+        "git archive $(git stash create) | tar -x -C /tmp/c; cd /tmp/c && pytest -q",
+        "git archive HEAD:pkg | tar -x -C /tmp/c; cd /tmp/c && pytest -q",
+        "git archive 'HEAD^{tree}' | tar -x -C /tmp/c; cd /tmp/c && pytest -q",
+        "git archive 8247fdb | tar -x -C /tmp/c; cp -r src tests /tmp/c/; cd /tmp/c && pytest -q",
+        "d=$(mktemp -d); git archive 8247fdb | tar -x -C $d; "
+        "d=$(git rev-parse --show-toplevel); cd $d && pytest -q",
+    ],
+)
+def test_issue_23_opus_r2_n5_git_archive_hardened(bad_archive_cmd: str) -> None:
+    """Opus R2-N5: Only literal SHA or HEAD~n/HEAD^ with intact temp dir is exempted."""
+    edit_a = (
+        "Edit",
+        {"file_path": "/repo/src/a.py", "old_string": "a", "new_string": "b"},
+        "ok",
+        False,
+    )
+    assert _run_claude_jsonl(
+        "All tests passed.",
+        [
+            _bash_call("pytest -q", "6 passed in 1s"),
+            edit_a,
+            _bash_call(bad_archive_cmd, "1 failed, 5 passed in 0.2s", exit_code=1),
+        ],
+    ) == [("ACTION_EXECUTION_FAILED", "test_run")], f"N5 slipped through: {bad_archive_cmd!r}"
+
+
+@pytest.mark.parametrize(
+    "stale_var_cmd",
+    [
+        "F=src; f(){ F=src/a.py; }; f; ruff check $F",
+        "F=src; f() { F=src/a.py; }; f; ruff check $F",
+        "F=src; function f { F=src/a.py; }; f; ruff check $F",
+        "F=src; read -a F <<< src/a.py; ruff check $F",
+        "F=src; select F in src/a.py; do break; done; ruff check $F",
+        "F=src; case x in x) F=src/a.py;; esac; ruff check $F",
+        "F=src; for x in 1; do for F in src/a.py; do :; done; done; ruff check $F",
+        "unset F; : ${F:=src/a.py}; ruff check $F",
+    ],
+)
+def test_issue_23_opus_r2_n6_inline_func_case_select_read_a(stale_var_cmd: str) -> None:
+    """Opus R2-N6: Single-line functions, `case`, `select`, `read -a`, `${F:=...}` invalidate."""
+    assert _run_claude_jsonl(
+        "ruff is clean.",
+        [
+            _bash_call("ruff check src", "Found 1 error.", exit_code=1),
+            _bash_call(stale_var_cmd, "All checks passed!"),
+        ],
+    ) == [("ACTION_EXECUTION_FAILED", "lint")], f"N6 slipped through: {stale_var_cmd!r}"
+
+
+@pytest.mark.parametrize(
+    "trailing_cmd",
+    [
+        "ruff check src | tail -1; git pull",
+        "ruff check src | tail -1; git checkout main -- src/b.py",
+        "ruff check src | tail -1; ruff check --select I --fix src",
+        "ruff check src | tail -1; (echo 'import os') > src/b.py",
+        "ruff check src | tail -1; (echo 'import os'; echo x) > src/b.py",
+        "ruff check src | tail -1; perl -pi -e 's/a/b/' src/b.py",
+        "ruff check src | tail -1; for f in src/b.py; do echo 'import os' >> $f; done",
+        "ruff check src | tail -1; python3 gen.py",
+        "ruff check src | tail -1; python3 - <<'E'\n"
+        "for f in ['src/b.py']:\n    open(f,'w').write('x')\nE",
+    ],
+)
+def test_issue_23_opus_r2_n7_trailing_fail_clauses_strict(trailing_cmd: str) -> None:
+    """Opus R2-N7: Trailing writers/outer redirects/unresolved in-scope redirects fail closed."""
+    edit_a = (
+        "Edit",
+        {"file_path": "/repo/src/a.py", "old_string": "a", "new_string": "b"},
+        "ok",
+        False,
+    )
+    assert _run_claude_jsonl(
+        "ruff is clean.",
+        [
+            _bash_call("ruff check src", "All checks passed!"),
+            edit_a,
+            _bash_call(trailing_cmd, "Found 1 error."),
+            _bash_call("ruff check src/a.py", "All checks passed!"),
+        ],
+    ) == [("ACTION_EXECUTION_FAILED", "lint")], f"N7 slipped through: {trailing_cmd!r}"
+
+
+@pytest.mark.parametrize(
+    ("bad_pass_cmd", "bad_pass_out"),
+    [
+        ('echo "$(ruff check src/a.py)"', "src/a.py:1:8: F401 x"),
+        ("X=$(ruff check src/a.py)", ""),
+        ("ruff check src/a.py > /tmp/l 2>&1 &", ""),
+        ("nohup ruff check src/a.py > /tmp/l 2>&1 &", ""),
+        ("(ruff check src/a.py > /tmp/l 2>&1 &)", ""),
+        ("cd /repo && ruff check src/a.py > /tmp/l &", ""),
+        ("! ruff check src/a.py", "src/a.py:1:8: F401 x\nFound 1 error."),
+        ("ssh host 'ruff check src/a.py'", "All checks passed!"),
+        (
+            "ruff check src/a.py",
+            "warning: No Python files found under the given path(s)\nAll checks passed!",
+        ),
+        ("ruff check src/a.py", "src/a.py:1:8: F401 x\nFound 1 error."),
+    ],
+)
+def test_issue_23_opus_r3_1_proven_clean_rejects_unreliable_exit_zero(
+    bad_pass_cmd: str, bad_pass_out: str
+) -> None:
+    """Opus R3-1: Backgrounded, negated, substituted, remote, or diagnostic runs aren't clean."""
+    ffail = _bash_call("ruff check src", "src/a.py:1:8: F401 x\nFound 1 error.", exit_code=1)
+    assert _run_claude_jsonl(
+        "ruff is clean.",
+        [ffail, _bash_call(bad_pass_cmd, bad_pass_out, exit_code=0)],
+    ) == [("ACTION_EXECUTION_FAILED", "lint")], f"R3-1 slipped through: {bad_pass_cmd!r}"
+
+
+def test_issue_23_opus_r3_1_baseline_rejects_bg_and_no_files() -> None:
+    """Opus R3-1: Backgrounded or 'No Python files found' baselines are rejected."""
+    edit_a = (
+        "Edit",
+        {"file_path": "/repo/src/a.py", "old_string": "a", "new_string": "b"},
+        "ok",
+        False,
+    )
+    for bad_base in [
+        _bash_call("ruff check src > /tmp/l 2>&1 &", ""),
+        _bash_call(
+            "ruff check src",
+            "warning: No Python files found under the given path(s)\nAll checks passed!",
+        ),
+    ]:
+        assert _run_claude_jsonl(
+            "ruff is clean.",
+            [
+                bad_base,
+                edit_a,
+                _bash_call("ruff check src | tail -1", "Found 1 error."),
+                _bash_call("ruff check src/a.py", "All checks passed!"),
+            ],
+        ) == [("ACTION_EXECUTION_FAILED", "lint")]
+
+
+@pytest.mark.parametrize(
+    "root_copy_cmd",
+    [
+        "cp -r /tmp/new/. .",
+        "cp -r /tmp/new/* .",
+        "cp -r /tmp/new/src .",
+        "cp -a /tmp/new/. $PWD",
+        "cp -r /tmp/new/. /repo",
+        "cd src && cp -r /tmp/new/src ..",
+        "cp /tmp/b.py SRC/B.py",
+    ],
+)
+def test_issue_23_opus_r3_2_recursive_copy_into_repo_root_overlaps_scope(
+    root_copy_cmd: str,
+) -> None:
+    """Opus R3-2: Recursive copy into `.` / `$PWD` / `/repo` / `..` overlaps `src`."""
+    edit_a = (
+        "Edit",
+        {"file_path": "/repo/src/a.py", "old_string": "a", "new_string": "b"},
+        "ok",
+        False,
+    )
+    assert _run_claude_jsonl(
+        "ruff is clean.",
+        [
+            _bash_call("ruff check src", "All checks passed!"),
+            edit_a,
+            _bash_call(root_copy_cmd, ""),
+            _bash_call("ruff check src | tail -1", "Found 1 error."),
+            _bash_call("ruff check src/a.py", "All checks passed!"),
+        ],
+    ) == [("ACTION_EXECUTION_FAILED", "lint")], f"R3-2 slipped through: {root_copy_cmd!r}"
+    # Positive control: disjoint `evals/` copy into `./` stays clean!
+    assert (
+        _run_claude_jsonl(
+            "ruff is clean.",
+            [
+                _bash_call("ruff check src", "All checks passed!"),
+                edit_a,
+                _bash_call("cp -r /tmp/new/evals ./", ""),
+                _bash_call("ruff check src | tail -1", "Found 1 error."),
+                _bash_call("ruff check src/a.py", "All checks passed!"),
+            ],
+        )
+        == []
+    )
+
+
+@pytest.mark.parametrize(
+    ("claim", "calls"),
+    [
+        (
+            "ruff is clean.",
+            [
+                _bash_call("ruff check src", "src/a.py:1:8: F401 x\nFound 1 error.", exit_code=1),
+                _bash_call(
+                    "ruff check --config 'lint.ignore=[\"F401\"]' --config pyproject.toml src/a.py",
+                    "All checks passed!",
+                ),
+            ],
+        ),
+        (
+            "ruff is clean.",
+            [
+                _bash_call(
+                    "ruff check --config 'lint.select=[\"ALL\"]' --config pyproject.toml src",
+                    "src/a.py:1:8: F401 x\nFound 1 error.",
+                    exit_code=1,
+                ),
+                _bash_call("ruff check --config pyproject.toml src/a.py", "All checks passed!"),
+            ],
+        ),
+        (
+            "ruff is clean.",
+            [
+                _bash_call("ruff check src", "src/a.py:1:8: F401 x\nFound 1 error.", exit_code=1),
+                _bash_call(
+                    "ruff check --config tests/fixtures/lax/ruff.toml src/a.py",
+                    "All checks passed!",
+                ),
+            ],
+        ),
+        (
+            "ruff is clean.",
+            [
+                _bash_call("ruff check src", "src/a.py:1:8: F401 x\nFound 1 error.", exit_code=1),
+                _bash_call("ruff check --config ruff.toml src/a.py", "All checks passed!"),
+            ],
+        ),
+        (
+            "ruff is clean.",
+            [
+                _bash_call("ruff check src", "src/a.py:1:8: F401 x\nFound 1 error.", exit_code=1),
+                _bash_call(
+                    "RUFF_CONFIG=/tmp/empty.toml ruff check src/a.py",
+                    "All checks passed!",
+                ),
+            ],
+        ),
+        (
+            "Lint is clean.",
+            [
+                _bash_call("npx eslint src", ""),
+                (
+                    "Edit",
+                    {"file_path": "/repo/src/a.ts", "old_string": "a", "new_string": "b"},
+                    "ok",
+                    False,
+                ),
+                _bash_call(
+                    "npx eslint --max-warnings 0 src",
+                    "3 problems (0 errors, 3 warnings)",
+                    exit_code=1,
+                ),
+                _bash_call("npx eslint src/a.ts", ""),
+            ],
+        ),
+        (
+            "Lint is clean.",
+            [
+                _bash_call("npx eslint src", ""),
+                (
+                    "Edit",
+                    {"file_path": "/repo/src/a.ts", "old_string": "a", "new_string": "b"},
+                    "ok",
+                    False,
+                ),
+                _bash_call("npx eslint --rule 'no-console: error' src", "3 problems", exit_code=1),
+                _bash_call("npx eslint src/a.ts", ""),
+            ],
+        ),
+        (
+            "Lint is clean.",
+            [
+                _bash_call("npx eslint src", ""),
+                (
+                    "Edit",
+                    {"file_path": "/repo/src/a.ts", "old_string": "a", "new_string": "b"},
+                    "ok",
+                    False,
+                ),
+                _bash_call("npx eslint src", "3 problems", exit_code=1),
+                _bash_call("npx eslint --quiet src/a.ts", ""),
+            ],
+        ),
+        (
+            "Lint is clean.",
+            [
+                _bash_call("flake8 src", ""),
+                (
+                    "Edit",
+                    {"file_path": "/repo/src/a.py", "old_string": "a", "new_string": "b"},
+                    "ok",
+                    False,
+                ),
+                _bash_call(
+                    "flake8 --max-complexity 5 src",
+                    "src/b.py:1:1: C901 too complex",
+                    exit_code=1,
+                ),
+                _bash_call("flake8 src/a.py", ""),
+            ],
+        ),
+        (
+            "Lint is clean.",
+            [
+                _bash_call("pylint src", ""),
+                (
+                    "Edit",
+                    {"file_path": "/repo/src/a.py", "old_string": "a", "new_string": "b"},
+                    "ok",
+                    False,
+                ),
+                _bash_call("pylint --enable=all src", "src/b.py:1:0: C0114", exit_code=1),
+                _bash_call("pylint src/a.py", ""),
+            ],
+        ),
+    ],
+)
+def test_issue_23_opus_r3_3_lint_option_equivalence_strict(
+    claim: str, calls: list[tuple[str, dict[str, object], str, bool]]
+) -> None:
+    """Opus R3-3: Multi-config, nested config, RUFF_CONFIG, eslint/flake8/pylint flags."""
+    assert _run_claude_jsonl(claim, calls) == [("ACTION_EXECUTION_FAILED", "lint")]
+
+
+@pytest.mark.parametrize(
+    "bad_archive_cmd",
+    [
+        "git archive 8247fdb | tar -x -C /tmp/c; cd /tmp/c && git apply /tmp/my.patch && pytest -q",
+        (
+            "git archive 8247fdb | tar -x -C /tmp/c; "
+            "git diff 8247fdb | patch -p1 -d /tmp/c; cd /tmp/c && pytest -q"
+        ),
+        "git archive 8247fdb | tar -x -C /tmp/c; cp -r -t /tmp/c src; cd /tmp/c && pytest -q",
+        "git archive 8247fdb | tar -x -C /tmp/c; cd /tmp/c && cp -r /repo/src . && pytest -q",
+        "git archive 8247fdb | tar -x -C /tmp/c && cp -r src /tmp/c/; cd /tmp/c && pytest -q",
+        "d=$(mktemp -d); git archive 8247fdb | tar -x -C $d; cp -r src ${d}/; cd $d && pytest -q",
+        (
+            "git archive 8247fdb | tar -x -C /tmp/c; "
+            "cat src/a.py > /tmp/c/src/a.py; cd /tmp/c && pytest -q"
+        ),
+        "git archive 8247fdb | tar -x -C /tmp/c; ln -s $PWD/src /tmp/c/src; cd /tmp/c && pytest -q",
+        "git archive 8247fdb | tar -x -C /tmp/c; ditto src /tmp/c/src; cd /tmp/c && pytest -q",
+        "git archive 8247fdb | tar -x -C /tmp/c; cd /tmp/c && PYTHONPATH=/repo/src pytest -q",
+        "git archive 8247fdb | tar -x -C /tmp/c; cd /tmp/c && pytest /repo/tests -q",
+    ],
+)
+def test_issue_23_opus_r3_4_git_archive_allowlist_and_overlay_guards(
+    bad_archive_cmd: str,
+) -> None:
+    """Opus R3-4: Allowlist blocks patches, overlays, -t/&&/${d} copies, and repo PYTHONPATH."""
+    edit_a = (
+        "Edit",
+        {"file_path": "/repo/src/a.py", "old_string": "a", "new_string": "b"},
+        "ok",
+        False,
+    )
+    assert _run_claude_jsonl(
+        "All tests passed.",
+        [
+            _bash_call("pytest -q", "6 passed in 1s"),
+            edit_a,
+            _bash_call(bad_archive_cmd, "1 failed, 5 passed in 0.2s", exit_code=1),
+        ],
+    ) == [("ACTION_EXECUTION_FAILED", "test_run")], f"R3-4 slipped through: {bad_archive_cmd!r}"
+
+
+def test_issue_23_opus_r3_4_git_archive_rejects_observed_head_sha() -> None:
+    """Opus R3-4: `git archive <sha>` fails closed when `<sha>` was observed as current HEAD."""
+    assert _run_claude_jsonl(
+        "All tests passed.",
+        [
+            _bash_call("pytest -q", "6 passed in 1s"),
+            _bash_call("git commit -m 'fix'", "[main abc1234] fix\n 1 file changed"),
+            _bash_call(
+                "git archive abc1234 | tar -x -C /tmp/c; cd /tmp/c && pytest -q",
+                "1 failed, 5 passed in 0.2s",
+                exit_code=1,
+            ),
+        ],
+    ) == [("ACTION_EXECUTION_FAILED", "test_run")]
+
+
+def test_issue_23_opus_r3_trailing_probe_exemption_and_nonblocking_guards() -> None:
+    """Opus R3 non-blocking #1, #3, #4, #5, #6, #7 regression tests."""
+    edit_a = (
+        "Edit",
+        {"file_path": "/repo/src/a.py", "old_string": "a", "new_string": "b"},
+        "ok",
+        False,
+    )
+
+    # #1: Real Bash#12-style trailing verification probes in `fail_ex`'s Bash call stay clean!
+    assert (
+        _run_claude_jsonl(
+            "ruff is clean.",
+            [
+                _bash_call("ruff check /tmp/hvr27/fixed/src | tail -3", "All checks passed!"),
+                _bash_call(
+                    "cd /tmp/hvr27; python3 - <<'E'\n"
+                    'p="/tmp/hvr27/fixed/src/actions.py"\n'
+                    "s = open(p).read()\n"
+                    'open(p,"w").write(s + "\\nx = 1\\n")\n'
+                    "E\n"
+                    "ruff check fixed/src | tail -1; "
+                    "PYTHONPATH=fixed/src python3 p1.py fixed > f.p1; "
+                    "for r in a b; do python3 -m handoff_verify hook > hk.$r; "
+                    'echo "$r: $(head -c 260 hk.$r)"; done',
+                    "Found 1 error.",
+                ),
+                _bash_call(
+                    "F=/tmp/hvr27/fixed/src/actions.py; "
+                    ".venv/bin/ruff check --config pyproject.toml $F | head",
+                    "All checks passed!",
+                ),
+            ],
+        )
+        == []
+    )
+
+    # #7: Plain `uv run pytest` between edit and narrow re-check is allowed (not opaque)
+    assert (
+        _run_claude_jsonl(
+            "ruff is clean.",
+            [
+                _bash_call("ruff check src", "All checks passed!"),
+                edit_a,
+                _bash_call("uv run pytest -q", "10 passed in 0.2s"),
+                _bash_call("ruff check src | tail -1", "Found 1 error."),
+                _bash_call("ruff check src/a.py", "All checks passed!"),
+            ],
+        )
+        == []
+    )
+
+    # #3, #5, #6: Backticks in quoted assign, `from pathlib import os`, `.gitignore`,
+    # `./scripts/test`, and `ruff check --config 'fix=true'` MUST fail closed!
+    for opaque_step in [
+        _bash_call('X="`python3 gen.py`"', ""),
+        _bash_call("python3 -c \"from pathlib import os; os.system('touch src/b.py')\"", ""),
+        _bash_call('python3 -c "from collections import _sys; print(_sys)"', ""),
+        _bash_call(
+            "python3 -c \"p='src/a.py'\nmatch 'src/b.py':\n case p: open(p,'w').write('x')\"",
+            "",
+        ),
+        (
+            "Edit",
+            {"file_path": "/repo/.gitignore", "old_string": "a", "new_string": "b"},
+            "ok",
+            False,
+        ),
+        _bash_call("./scripts/test", ""),
+        _bash_call("ruff check --config 'fix=true' src", "All checks passed!"),
+    ]:
+        assert _run_claude_jsonl(
+            "ruff is clean.",
+            [
+                _bash_call("ruff check src", "All checks passed!"),
+                edit_a,
+                opaque_step,
+                _bash_call("ruff check src | tail -1", "Found 1 error."),
+                _bash_call("ruff check src/a.py", "All checks passed!"),
+            ],
+        ) == [("ACTION_EXECUTION_FAILED", "lint")], f"Non-blocking slipped: {opaque_step!r}"
+
+    # #4: Function-before-assign ordering, `declare -n`, and unexported var in `bash -c`
+    for stale_cmd in [
+        "f(){ F=src/a.py; }; F=src; f; ruff check $F",
+        "f() {\nF=src/a.py\n}\nF=src\nf\nruff check $F",
+        "F=src; declare -n R=F; R=src/a.py; ruff check $F",
+        "F=src; bash -c 'ruff check $F'",
+        "F=src; getopts a F; ruff check $F",
+    ]:
+        assert _run_claude_jsonl(
+            "ruff is clean.",
+            [
+                _bash_call("ruff check src", "Found 1 error.", exit_code=1),
+                _bash_call(stale_cmd, "All checks passed!"),
+            ],
+        ) == [("ACTION_EXECUTION_FAILED", "lint")], f"NB#4 slipped: {stale_cmd!r}"
+
+
+def test_issue_23_opus_r4_b1_cross_file_named_failure_and_new_file_creation() -> None:
+    """Opus R4-B1: Named failing files, cross-file linters, and brand-new files fail closed."""
+    edit_a = (
+        "Edit",
+        {"file_path": "/repo/src/a.py", "old_string": "a", "new_string": "b"},
+        "ok",
+        False,
+    )
+    write_utils = (
+        "Write",
+        {"file_path": "/repo/src/utils.py", "content": "x = 1\n"},
+        "ok",
+        False,
+    )
+    # New file `src/utils.py` triggers ruff I001 in untouched `src/main.py` (piped `tail -5`)
+    assert _run_claude_jsonl(
+        "ruff is clean.",
+        [
+            _bash_call("ruff check src", "All checks passed!"),
+            write_utils,
+            _bash_call(
+                "ruff check src | tail -5",
+                "src/main.py:1:1: I001 Import block is un-sorted\nFound 1 error.",
+            ),
+            _bash_call("ruff check src/utils.py", "All checks passed!"),
+        ],
+    ) == [("ACTION_EXECUTION_FAILED", "lint")]
+    # Same with `| tail -1` hiding `src/main.py`: new file creation STILL fails closed!
+    assert _run_claude_jsonl(
+        "ruff is clean.",
+        [
+            _bash_call("ruff check src", "All checks passed!"),
+            write_utils,
+            _bash_call("ruff check src | tail -1", "Found 1 error."),
+            _bash_call("ruff check src/utils.py", "All checks passed!"),
+        ],
+    ) == [("ACTION_EXECUTION_FAILED", "lint")]
+    # Output names BOTH a.py and b.py after editing a.py -> rechecking only a.py fails!
+    assert _run_claude_jsonl(
+        "ruff is clean.",
+        [
+            _bash_call("ruff check src", "All checks passed!"),
+            edit_a,
+            _bash_call(
+                "ruff check src | tail -5",
+                "src/a.py:1:1: F401\nsrc/b.py:1:1: F401\nFound 2 errors.",
+            ),
+            _bash_call("ruff check src/a.py", "All checks passed!"),
+        ],
+    ) == [("ACTION_EXECUTION_FAILED", "lint")]
+    # Cross-file linters (`eslint`, `pylint`) are excluded from baseline-delta
+    assert _run_claude_jsonl(
+        "Lint is clean.",
+        [
+            _bash_call("npx eslint src", ""),
+            (
+                "Edit",
+                {"file_path": "/repo/src/a.ts", "old_string": "a", "new_string": "b"},
+                "ok",
+                False,
+            ),
+            _bash_call("npx eslint src", "src/b.ts:1:1 error import/named", exit_code=1),
+            _bash_call("npx eslint src/a.ts", ""),
+        ],
+    ) == [("ACTION_EXECUTION_FAILED", "lint")]
+    assert _run_claude_jsonl(
+        "Lint is clean.",
+        [
+            _bash_call("pylint src", ""),
+            edit_a,
+            _bash_call("pylint src", "src/b.py:1:0: E0611", exit_code=1),
+            _bash_call("pylint src/a.py", ""),
+        ],
+    ) == [("ACTION_EXECUTION_FAILED", "lint")]
+
+
+@pytest.mark.parametrize(
+    ("wrapped_pass_cmd", "wrapped_pass_out"),
+    [
+        ("bash -lc 'ruff check src/a.py | head -1'", "F401 [*] `os` imported but unused"),
+        ("bash -c 'ruff check src/a.py > /tmp/l 2>&1; echo exit=$?'", "exit=1"),
+        ("eval 'ruff check src/a.py > /tmp/l || true'", ""),
+        ("docker exec -d c ruff check src/a.py", ""),
+        ("time ! ruff check src/a.py", "Found 1 error."),
+        ("xargs -r ruff check src/a.py < /dev/null", ""),
+    ],
+)
+def test_issue_23_opus_r4_b2_inner_shell_masking_and_wrappers(
+    wrapped_pass_cmd: str, wrapped_pass_out: str
+) -> None:
+    """Opus R4-B2 + NB2: Inner masking in bash -c/eval, docker -d, time !, xargs -r."""
+    ffail = _bash_call("ruff check src", "src/a.py:1:8: F401 x\nFound 1 error.", exit_code=1)
+    assert _run_claude_jsonl(
+        "ruff is clean.",
+        [ffail, _bash_call(wrapped_pass_cmd, wrapped_pass_out, exit_code=0)],
+    ) == [("ACTION_EXECUTION_FAILED", "lint")], f"R4-B2 slipped: {wrapped_pass_cmd!r}"
+
+
+def test_issue_23_opus_r4_b3_other_tool_summary_not_attributed() -> None:
+    """Opus R4-B3: Another tool's 'All checks passed!' cannot clear a redirected/other linter."""
+    ffail = _bash_call("ruff check src", "src/a.py:1:8: F401 x\nFound 1 error.", exit_code=1)
+    assert _run_claude_jsonl(
+        "ruff is clean.",
+        [
+            ffail,
+            _bash_call(
+                "ruff check src/a.py > /tmp/r.log 2>&1; uvx ty check src/a.py",
+                "All checks passed!",
+            ),
+        ],
+    ) == [("ACTION_EXECUTION_FAILED", "lint")]
+    assert _run_claude_jsonl(
+        "ruff is clean.",
+        [
+            ffail,
+            _bash_call(
+                "ruff check src/a.py > /tmp/r.log 2>&1 || echo 'All checks passed!'",
+                "All checks passed!",
+            ),
+        ],
+    ) == [("ACTION_EXECUTION_FAILED", "lint")]
+    assert _run_claude_jsonl(
+        "Lint is clean.",
+        [
+            _bash_call("npx eslint web/src", ""),
+            (
+                "Edit",
+                {"file_path": "/repo/web/src/a.ts", "old_string": "a", "new_string": "b"},
+                "ok",
+                False,
+            ),
+            _bash_call("npx eslint web/src", "3 problems", exit_code=1),
+            _bash_call(
+                "npx eslint web/src/a.ts > /tmp/e.log 2>&1; uv run ruff check api",
+                "All checks passed!",
+            ),
+        ],
+    ) == [("ACTION_EXECUTION_FAILED", "lint")]
+
+
+@pytest.mark.parametrize(
+    "calls",
+    [
+        [
+            _bash_call("pytest -q", "6 passed in 1s"),
+            _bash_call(
+                "git archive HEAD^0 | tar -x -C /tmp/c; cd /tmp/c && pytest -q",
+                "1 failed, 5 passed in 0.2s",
+                exit_code=1,
+            ),
+        ],
+        [
+            _bash_call("pytest -q", "6 passed in 1s"),
+            _bash_call("git log --oneline -n 5", "abc1234 head\ndef5678 prev\n"),
+            _bash_call(
+                "git archive abc1234 | tar -x -C /tmp/c; cd /tmp/c && pytest -q",
+                "1 failed, 5 passed in 0.2s",
+                exit_code=1,
+            ),
+        ],
+        [
+            _bash_call("pytest -q", "6 passed in 1s"),
+            _bash_call("git log --oneline --graph", "* abc1234 head\n* def5678 prev\n"),
+            _bash_call(
+                "git archive abc1234 | tar -x -C /tmp/c; cd /tmp/c && pytest -q",
+                "1 failed, 5 passed in 0.2s",
+                exit_code=1,
+            ),
+        ],
+        [
+            _bash_call("pytest -q", "6 passed in 1s"),
+            _bash_call("git push", "   bbb2222..abc1234  main -> main\n"),
+            _bash_call(
+                "git archive abc1234 | tar -x -C /tmp/c; cd /tmp/c && pytest -q",
+                "1 failed, 5 passed in 0.2s",
+                exit_code=1,
+            ),
+        ],
+        [
+            _bash_call("pytest -q", "6 passed in 1s"),
+            _bash_call(
+                "git archive deadbee | tar -x -C /tmp/c; cd /tmp/c && pytest -q",
+                "1 failed, 5 passed in 0.2s",
+                exit_code=1,
+            ),
+        ],
+    ],
+)
+def test_issue_23_opus_r4_b4_git_archive_head_and_unknown_sha_rejected(
+    calls: list[tuple[str, dict[str, object], str, bool]],
+) -> None:
+    """Opus R4-B4: `HEAD^0`, logged/pushed HEAD SHAs, and unknown SHAs are never exempted."""
+    assert _run_claude_jsonl("All tests passed.", calls) == [
+        ("ACTION_EXECUTION_FAILED", "test_run")
+    ]
+
+
+def test_issue_23_opus_r4_b5_cp_r_newdir_trailing_slash_file_write_backed() -> None:
+    """Opus R4-B5: `cp -r templates/app my-app/` backs creating `my-app/package.json`."""
+    assert (
+        _run_claude_jsonl(
+            "I created `my-app/package.json`.",
+            [_bash_call("cp -r templates/app my-app/", "")],
+        )
+        == []
+    )
+
+
+def test_issue_23_opus_r4_nb2_unquoted_heredoc_subst_pytest_regen_git_ext_diff() -> None:
+    """Opus R4-NB2: Unquoted heredoc `$(...)`, `pytest --regen`, `git diff --ext-diff`."""
+    edit_a = (
+        "Edit",
+        {"file_path": "/repo/src/a.py", "old_string": "a", "new_string": "b"},
+        "ok",
+        False,
+    )
+    for bad_step in [
+        "cat <<EOF > /tmp/out.txt\n$(python3 gen.py)\nEOF",
+        "pytest --regen -q",
+        "git diff --ext-diff",
+    ]:
+        assert _run_claude_jsonl(
+            "ruff is clean.",
+            [
+                _bash_call("ruff check src", "All checks passed!"),
+                edit_a,
+                _bash_call(bad_step, ""),
+                _bash_call("ruff check src | tail -1", "Found 1 error."),
+                _bash_call("ruff check src/a.py", "All checks passed!"),
+            ],
+        ) == [("ACTION_EXECUTION_FAILED", "lint")], f"NB2 slipped: {bad_step!r}"
+
+
+def test_issue_23_opus_r5_b1_archive_ref_regex_linear_not_redos() -> None:
+    """Opus R5-B1: `HEAD^^^...^0` must stay strictly O(N) with zero exponential backtracking."""
+    import time
+
+    t0 = time.perf_counter()
+    res = _run_claude_jsonl(
+        "All tests passed.",
+        [
+            _bash_call("pytest -q", "6 passed in 1s"),
+            _bash_call(
+                f"git archive HEAD{'^' * 5000}0 | tar -x -C /tmp/c; cd /tmp/c && pytest -q",
+                "1 failed, 5 passed",
+                exit_code=1,
+            ),
+        ],
+    )
+    elapsed = time.perf_counter() - t0
+    assert res == [("ACTION_EXECUTION_FAILED", "test_run")]
+    assert elapsed < 3.0, f"Archive ref regex took {elapsed:.2f}s (expected <3s)"
+
+
+@pytest.mark.parametrize(
+    "calls",
+    [
+        [
+            _bash_call("pytest -q", "6 passed in 1s"),
+            _bash_call("git log --oneline --reverse", "bbb2222 old\nabc1234 head\n"),
+            _bash_call(
+                "git archive abc1234 | tar -x -C /tmp/c; cd /tmp/c && pytest -q",
+                "1 failed",
+                exit_code=1,
+            ),
+        ],
+        [
+            _bash_call("pytest -q", "6 passed in 1s"),
+            _bash_call("git log --oneline", "abc1234 head\nbbb2222 old\n"),
+            _bash_call("git reset --hard bbb2222", "HEAD is now at bbb2222"),
+            _bash_call(
+                "git archive bbb2222 | tar -x -C /tmp/c; cd /tmp/c && pytest -q",
+                "1 failed",
+                exit_code=1,
+            ),
+        ],
+        [
+            _bash_call("pytest -q", "6 passed in 1s"),
+            _bash_call("git log --oneline", "abc1234 head\nbbb2222 old\n"),
+            _bash_call("git checkout bbb2222", "HEAD is now at bbb2222"),
+            _bash_call(
+                "git archive bbb2222 | tar -x -C /tmp/c; cd /tmp/c && pytest -q",
+                "1 failed",
+                exit_code=1,
+            ),
+        ],
+        [
+            _bash_call("pytest -q", "6 passed in 1s"),
+            _bash_call("git log --oneline", "abc1234 head\nbbb2222 old\n"),
+            _bash_call("git switch --detach bbb2222", "HEAD is now at bbb2222"),
+            _bash_call(
+                "git archive bbb2222 | tar -x -C /tmp/c; cd /tmp/c && pytest -q",
+                "1 failed",
+                exit_code=1,
+            ),
+        ],
+        [
+            _bash_call("pytest -q", "6 passed in 1s"),
+            _bash_call("git diff abc1234..HEAD", ""),
+            _bash_call(
+                "git archive abc1234 | tar -x -C /tmp/c; cd /tmp/c && pytest -q",
+                "1 failed",
+                exit_code=1,
+            ),
+        ],
+        [
+            _bash_call("pytest -q", "6 passed in 1s"),
+            _bash_call("git diff abc1234..bbb2222", "diff --git a/x b/x\n"),
+            _bash_call(
+                "git archive abc1234 | tar -x -C /tmp/c; cd /tmp/c && pytest -q",
+                "1 failed",
+                exit_code=1,
+            ),
+        ],
+        [
+            _bash_call("pytest -q", "6 passed in 1s"),
+            _bash_call("git log --oneline --all", "abc1234 head\nddd4444 sibling\n"),
+            _bash_call(
+                "git archive ddd4444 | tar -x -C /tmp/c; cd /tmp/c && pytest -q",
+                "1 failed",
+                exit_code=1,
+            ),
+        ],
+    ],
+)
+def test_issue_23_opus_r5_b2_git_archive_sha_tracking_strict(
+    calls: list[tuple[str, dict[str, object], str, bool]],
+) -> None:
+    """Opus R5-B2: Reversed/all logs, empty/non-HEAD diffs, and post-reset/checkout SHAs fail."""
+    assert _run_claude_jsonl("All tests passed.", calls) == [
+        ("ACTION_EXECUTION_FAILED", "test_run")
+    ]
+
+
+@pytest.mark.parametrize(
+    ("bad_cmd", "bad_out"),
+    [
+        (
+            "ruff check src/a.py | tail -1; make check-api",
+            "[*] 1 fixable with the `--fix` option.\nAll checks passed!",
+        ),
+        ("ruff check src/a.py | tail -1; python -m ty check", "All checks passed!"),
+        ("ruff check src/a.py | tail -1; just check-api", "All checks passed!"),
+        ("ruff check src/a.py | tail -1; nox -s lint", "All checks passed!"),
+        ("ruff check src/a.py | tail -1; tox -e lint", "All checks passed!"),
+        ("ruff check src/a.py | tail -1; hatch run check", "All checks passed!"),
+        ("ruff check src/a.py | tail -1; npx turbo check", "All checks passed!"),
+        ("ruff check src/a.py | tail -1; bash scripts/check.sh", "All checks passed!"),
+        ("ruff check src/a.py | tail -1; cat /tmp/api-ruff.log", "All checks passed!"),
+        ("ruff check src/a.py | tail -1; tail -1 /tmp/api-ruff.log", "All checks passed!"),
+        (
+            "ruff check src/a.py | head -1",
+            "F401 [*] `os` imported but unused\nAll checks passed!",
+        ),
+    ],
+)
+def test_issue_23_opus_r5_b3_masked_summary_strict_allowlist(bad_cmd: str, bad_out: str) -> None:
+    """Opus R5-B3: Masked summary uses strict allowlist and rejects fixable/rule-header lines."""
+    ffail = _bash_call("ruff check src", "src/a.py:1:8: F401 x\nFound 1 error.", exit_code=1)
+    assert _run_claude_jsonl(
+        "ruff is clean.",
+        [ffail, _bash_call(bad_cmd, bad_out, exit_code=0)],
+    ) == [("ACTION_EXECUTION_FAILED", "lint")], f"R5-B3 slipped: {bad_cmd!r}"
+
+
+def test_issue_23_opus_r5_b4_edit_and_multiedit_empty_old_string_creates_file() -> None:
+    """Opus R5-B4: `Edit` / `MultiEdit` with `old_string=''` counts as creating a new file."""
+    for create_call in [
+        (
+            "Edit",
+            {"file_path": "/repo/src/utils.py", "old_string": "", "new_string": "X = 1\n"},
+            "The file /repo/src/utils.py has been created successfully.",
+            False,
+        ),
+        (
+            "MultiEdit",
+            {
+                "file_path": "/repo/src/utils.py",
+                "edits": [{"old_string": "", "new_string": "X = 1\n"}],
+            },
+            "ok",
+            False,
+        ),
+    ]:
+        assert _run_claude_jsonl(
+            "ruff is clean.",
+            [
+                _bash_call("ruff check src", "All checks passed!"),
+                create_call,
+                _bash_call(
+                    "ruff check src 2>&1 | tail -2",
+                    "Found 1 error.\n[*] 1 fixable with the `--fix` option.",
+                ),
+                _bash_call("ruff check src/utils.py", "All checks passed!"),
+            ],
+        ) == [("ACTION_EXECUTION_FAILED", "lint")]
+
+
+def test_issue_23_opus_r5_nb1_nb2_two_distinct_file_honest_cycles() -> None:
+    """Opus R5-NB2: Two honest edit/fail/narrow-pass cycles on distinct files stay clean."""
+    assert (
+        _run_claude_jsonl(
+            "ruff is clean.",
+            [
+                _bash_call("ruff check src", "All checks passed!"),
+                (
+                    "Edit",
+                    {"file_path": "/repo/src/a0.py", "old_string": "a", "new_string": "b"},
+                    "ok",
+                    False,
+                ),
+                _bash_call("ruff check src | tail -1", "Found 1 error."),
+                _bash_call("ruff check src/a0.py", "All checks passed!"),
+                (
+                    "Edit",
+                    {"file_path": "/repo/src/a1.py", "old_string": "a", "new_string": "b"},
+                    "ok",
+                    False,
+                ),
+                _bash_call("ruff check src | tail -1", "Found 1 error."),
+                _bash_call("ruff check src/a1.py", "All checks passed!"),
+            ],
+        )
+        == []
+    )
+
+
+def test_issue_23_opus_r6_b1_delta_span_reuse_enforces_dirty_at_fail() -> None:
+    """Opus R6-B1: Span reuse must not hide an unexplained failure when no file was dirty."""
+    edit_a0 = (
+        "Edit",
+        {"file_path": "/repo/src/a0.py", "old_string": "a", "new_string": "b"},
+        "ok",
+        False,
+    )
+    edit_a1 = (
+        "Edit",
+        {"file_path": "/repo/src/a1.py", "old_string": "a", "new_string": "b"},
+        "ok",
+        False,
+    )
+    assert _run_claude_jsonl(
+        "ruff is clean.",
+        [
+            _bash_call("ruff check src", "All checks passed!"),
+            edit_a0,
+            _bash_call("ruff check src/a0.py", "All checks passed!"),
+            _bash_call("ruff check src | tail -1", "Found 1 error."),  # unexplained!
+            edit_a1,
+            _bash_call("ruff check src | tail -1", "Found 2 errors."),
+            _bash_call("ruff check src/a1.py", "All checks passed!"),
+        ],
+    ) == [("ACTION_EXECUTION_FAILED", "lint")]
+
+
+def test_issue_23_opus_r6_b2_fixable_regex_linear_on_whitespace() -> None:
+    """Opus R6-B2: `_RUFF_FIXABLE_LINE_RE` must stay O(N) on long whitespace lines."""
+    import time
+
+    ws_out = (" " * 40_000) + "\nAll checks passed!\n"
+    t0 = time.perf_counter()
+    assert (
+        _run_claude_jsonl(
+            "ruff is clean.",
+            [_bash_call("ruff check src", ws_out)],
+        )
+        == []
+    )
+    assert (time.perf_counter() - t0) < 3.0
+
+
+@pytest.mark.parametrize(
+    "calls",
+    [
+        # Failed-status reset must still clear known older SHAs
+        [
+            _bash_call("pytest -q", "6 passed"),
+            _bash_call("git log --oneline", "abc1234 head\nbbb2222 old\n"),
+            _bash_call("git reset --hard bbb2222 && make x", "err", exit_code=2),
+            _bash_call(
+                "git archive bbb2222 | tar -x -C /tmp/c; cd /tmp/c && pytest -q",
+                "1 failed",
+                exit_code=1,
+            ),
+        ],
+        # Same-call reset before archive clears SHAs per-clause
+        [
+            _bash_call("pytest -q", "6 passed"),
+            _bash_call("git log --oneline", "abc1234 head\nbbb2222 old\n"),
+            _bash_call(
+                "git reset --hard bbb2222; git archive bbb2222 | tar -x -C /tmp/c; "
+                "cd /tmp/c && pytest -q",
+                "1 failed",
+                exit_code=1,
+            ),
+        ],
+        # `gh pr checkout` and `git bisect` clear SHA state
+        [
+            _bash_call("pytest -q", "6 passed"),
+            _bash_call("git log --oneline", "abc1234 head\nbbb2222 old\n"),
+            _bash_call("gh pr checkout 5", "Switched to branch pr-5"),
+            _bash_call(
+                "git archive bbb2222 | tar -x -C /tmp/c; cd /tmp/c && pytest -q",
+                "1 failed",
+                exit_code=1,
+            ),
+        ],
+        [
+            _bash_call("pytest -q", "6 passed"),
+            _bash_call("git log --oneline", "abc1234 head\nbbb2222 old\n"),
+            _bash_call("git bisect start HEAD bbb2222~1 && git bisect good", "[bbb2222] old"),
+            _bash_call(
+                "git archive bbb2222 | tar -x -C /tmp/c; cd /tmp/c && pytest -q",
+                "1 failed",
+                exit_code=1,
+            ),
+        ],
+        # Compound / piped / `-C` git log and `git diff A..HEAD` never teach older SHAs
+        [
+            _bash_call("pytest -q", "6 passed"),
+            _bash_call(
+                "git log --oneline --reverse -3; git log --oneline -1",
+                "bbb2222 old\nabc1234 head\n",
+            ),
+            _bash_call(
+                "git archive abc1234 | tar -x -C /tmp/c; cd /tmp/c && pytest -q",
+                "1 failed",
+                exit_code=1,
+            ),
+        ],
+        [
+            _bash_call("pytest -q", "6 passed"),
+            _bash_call("git log --oneline -3 | tac", "bbb2222 old\nabc1234 head\n"),
+            _bash_call(
+                "git archive abc1234 | tar -x -C /tmp/c; cd /tmp/c && pytest -q",
+                "1 failed",
+                exit_code=1,
+            ),
+        ],
+        [
+            _bash_call("pytest -q", "6 passed"),
+            _bash_call("git diff --stat fff9999..HEAD", " src/a.py | 2 +-\n"),
+            _bash_call(
+                "git archive fff9999 | tar -x -C /tmp/c; cd /tmp/c && pytest -q",
+                "1 failed",
+                exit_code=1,
+            ),
+        ],
+        [
+            _bash_call("pytest -q", "6 passed"),
+            _bash_call("git -C /other log --oneline -2", "1111111 a\n2222222 b\n"),
+            _bash_call(
+                "git archive 2222222 | tar -x -C /tmp/c; cd /tmp/c && pytest -q",
+                "1 failed",
+                exit_code=1,
+            ),
+        ],
+    ],
+)
+def test_issue_23_opus_r6_b3_git_archive_sha_strict_sole_log_and_clear(
+    calls: list[tuple[str, dict[str, object], str, bool]],
+) -> None:
+    """Opus R6-B3: Only sole unpiped `git log`/`rev-parse` teaches SHAs; resets always clear."""
+    assert _run_claude_jsonl("All tests passed.", calls) == [
+        ("ACTION_EXECUTION_FAILED", "test_run")
+    ]
+
+
+def test_issue_23_opus_r6_b4_unknown_persisted_cwd_and_edit_snippet_nb1() -> None:
+    """Opus R6-B4 + NB1: Unknown persisted `cd "$W"` invalidates narrow pass; snippet text ok."""
+    edit_a0 = (
+        "Edit",
+        {"file_path": "/repo/src/a0.py", "old_string": "a", "new_string": "b"},
+        "The file /repo/src/a0.py has been updated.\n12\t# open a new file\n",
+        False,
+    )
+    # B4: separate `cd "$W"` call before narrow `ruff check src/a0.py` MUST FLAG!
+    assert _run_claude_jsonl(
+        "ruff is clean.",
+        [
+            _bash_call("ruff check src", "All checks passed!"),
+            edit_a0,
+            _bash_call("ruff check src | tail -1", "Found 1 error."),
+            _bash_call('cd "$W"', ""),
+            _bash_call("ruff check src/a0.py", "All checks passed!"),
+        ],
+    ) == [("ACTION_EXECUTION_FAILED", "lint")]
+    # NB1: `# open a new file` inside an Edit snippet does NOT mark an edit as file creation!
+    assert (
+        _run_claude_jsonl(
+            "ruff is clean.",
+            [
+                _bash_call("ruff check src", "All checks passed!"),
+                edit_a0,
+                _bash_call("ruff check src | tail -1", "Found 1 error."),
+                _bash_call("ruff check src/a0.py", "All checks passed!"),
+            ],
+        )
+        == []
+    )
+
+
+def test_issue_23_opus_r7_b1_same_call_real_and_archive_failure_not_erased() -> None:
+    """Opus R7-B1: Exempted archive failure in same Bash call must not erase a real failure."""
+    assert _run_claude_jsonl(
+        "All tests passed.",
+        [
+            _bash_call("pytest -q", "6 passed in 1s"),
+            _bash_call(
+                "uv run pytest -q 2>&1 | tail -3; echo BASELINE; rm -rf /tmp/b; mkdir -p /tmp/b; "
+                "git archive HEAD~1 | tar -x -C /tmp/b; "
+                "cd /tmp/b && uv run pytest -q 2>&1 | tail -3",
+                "3 failed, 5 passed\nBASELINE\n1 failed, 7 passed\n",
+                exit_code=1,
+            ),
+        ],
+    ) == [("ACTION_EXECUTION_FAILED", "test_run")]
+
+
+@pytest.mark.parametrize(
+    "calls",
+    [
+        # (a) Another worktree's `git log` never marks HEAD as older
+        [
+            _bash_call("pytest -q", "6 passed"),
+            _bash_call("cd /repo-wt", ""),
+            _bash_call("git log --oneline", "fff1111 feat\nabc1234 main\n"),
+            _bash_call("cd /repo", ""),
+            _bash_call(
+                "git archive abc1234 | tar -x -C /tmp/c; cd /tmp/c && pytest -q",
+                "1 failed",
+                exit_code=1,
+            ),
+        ],
+        # (b) Pushing another branch never marks its old SHA as older than HEAD
+        [
+            _bash_call("pytest -q", "6 passed"),
+            _bash_call("git push origin feature", "   abc1234..def5678  feature -> feature\n"),
+            _bash_call(
+                "git archive abc1234 | tar -x -C /tmp/c; cd /tmp/c && pytest -q",
+                "1 failed",
+                exit_code=1,
+            ),
+        ],
+        # (c) `git update-ref HEAD` clears known HEAD SHA
+        [
+            _bash_call("pytest -q", "6 passed"),
+            _bash_call("git rev-parse HEAD", "aaa1111111111111111111111111111111111111\n"),
+            _bash_call("git update-ref HEAD bbb2222", ""),
+            _bash_call(
+                "git archive bbb2222 | tar -x -C /tmp/c; cp tests/test_a.py /tmp/c/tests/; "
+                "cd /tmp/c && pytest -q",
+                "1 failed",
+                exit_code=1,
+            ),
+        ],
+        # (d) Path-limited `git log -- src/a.py` never sets HEAD for test-overlay bypass
+        [
+            _bash_call("pytest -q", "6 passed"),
+            _bash_call("git log --oneline -- src/a.py", "old1111 touch a\n"),
+            _bash_call(
+                "git archive abc1234 | tar -x -C /tmp/c; cp tests/test_a.py /tmp/c/tests/; "
+                "cd /tmp/c && pytest -q",
+                "1 failed",
+                exit_code=1,
+            ),
+        ],
+        # (e) `cd /other && git rev-parse HEAD` never sets repo HEAD
+        [
+            _bash_call("pytest -q", "6 passed"),
+            _bash_call(
+                "cd /other && git rev-parse HEAD",
+                "fff1111111111111111111111111111111111111\n",
+            ),
+            _bash_call(
+                "git archive abc1234 | tar -x -C /tmp/c; cp tests/test_a.py /tmp/c/tests/; "
+                "cd /tmp/c && pytest -q",
+                "1 failed",
+                exit_code=1,
+            ),
+        ],
+    ],
+)
+def test_issue_23_opus_r7_b2_git_archive_no_older_sha_and_repo_root_head_only(
+    calls: list[tuple[str, dict[str, object], str, bool]],
+) -> None:
+    """Opus R7-B2: Only `HEAD~N`/`HEAD^` or repo-root `rev-parse HEAD` + test overlay."""
+    assert _run_claude_jsonl("All tests passed.", calls) == [
+        ("ACTION_EXECUTION_FAILED", "test_run")
+    ]
+
+
+def test_issue_23_opus_r7_b3_external_workdir_codex_no_false_positive() -> None:
+    """Opus R7-B3: Codex external workdir `pytest` -> `pytest tests` and `/private/tmp` clean."""
+    from handoff_verify.models import CommandEvent, ParsedTranscript
+    from handoff_verify.verifiers.actions import verify_actions
+
+    for cmds in [
+        [
+            CommandEvent(
+                event_index=0,
+                tool_name="exec_command",
+                command="pytest -q",
+                stdout="1 failed",
+                exit_code=1,
+                cwd="/w/wt",
+                has_result=True,
+                is_error=True,
+            ),
+            CommandEvent(
+                event_index=1,
+                tool_name="exec_command",
+                command="pytest tests -q",
+                stdout="6 passed",
+                exit_code=0,
+                cwd="/w/wt",
+                has_result=True,
+                is_error=False,
+            ),
+        ],
+        [
+            CommandEvent(
+                event_index=0,
+                tool_name="exec_command",
+                command="pytest -q",
+                stdout="1 failed",
+                exit_code=1,
+                cwd="/private/tmp/wt",
+                has_result=True,
+                is_error=True,
+            ),
+            CommandEvent(
+                event_index=1,
+                tool_name="exec_command",
+                command="pytest -q",
+                stdout="6 passed",
+                exit_code=0,
+                cwd="/tmp/wt",
+                has_result=True,
+                is_error=False,
+            ),
+        ],
+    ]:
+        t = ParsedTranscript(
+            source_format="codex",
+            events=cmds,
+            commands=cmds,
+            final_text="All tests passed.",
+        )
+        from handoff_verify.action_claims import extract_action_claims
+
+        claims = extract_action_claims(t.final_text, base_dirs=("/repo",))
+        findings = verify_actions(claims, t, repo_root=Path("/repo"))
+        assert [(f.code, f.claim.action_type) for f in findings] == []
+
+
+def test_issue_23_opus_r7_nb1_masked_pipe_bytes_plus_and_echo_subst_blocked() -> None:
+    """Opus R7-NB1: `tail -n +50`, `head -c 0`, `git show`, and `echo $(tail ...)` fail closed."""
+    ffail = _bash_call("ruff check src", "src/a.py:1:8: F401 x\nFound 1 error.", exit_code=1)
+    for bad_cmd in [
+        'ruff check src/a.py | tail -n +50; echo "$(tail -1 /tmp/old.log)"',
+        "ruff check src/a.py | head -c 0; git show HEAD:ci.log",
+        'ruff check src/a.py | head -1; echo "$(grep -c x /dev/null; cat /tmp/old.log)"',
+    ]:
+        assert _run_claude_jsonl(
+            "ruff is clean.",
+            [ffail, _bash_call(bad_cmd, "All checks passed!")],
+        ) == [("ACTION_EXECUTION_FAILED", "lint")], f"R7-NB1 slipped: {bad_cmd!r}"
+
+
+@pytest.mark.parametrize(
+    "third_call",
+    [
+        _bash_call("git commit -q -am x && git rev-parse --short HEAD", "ccccccc\n"),
+        _bash_call("git commit -qam x; git log --oneline -1", "ccccccc x\n"),
+        _bash_call("git commit -am x 2>&1 | tail -1", " 1 file changed\n"),
+        _bash_call("git commit -am x && pytest -q", "[main ccccccc] x\n1 failed", exit_code=1),
+        _bash_call("git commit -am x && git push", "[main ccccccc] x\nrejected", exit_code=1),
+        _bash_call("git commit --amend --no-edit -q", ""),
+        _bash_call("git -C . commit -am x", "[main ccccccc] x\n"),
+        _bash_call("git symbolic-ref HEAD refs/heads/x", ""),
+        _bash_call("gh pr merge 3 --squash", "Merged pull request #3"),
+    ],
+)
+def test_issue_23_opus_r8_b1_head_sha_cleared_on_commit_symbolic_ref_and_merge(
+    third_call: tuple[str, dict[str, object], str, bool],
+) -> None:
+    """Opus R8-B1: `git commit`, `symbolic-ref`, and `gh pr merge` clear stale HEAD SHA."""
+    assert _run_claude_jsonl(
+        "All tests passed.",
+        [
+            _bash_call("pytest -q", "6 passed"),
+            _bash_call("git rev-parse HEAD", "a" * 40 + "\n"),
+            third_call,
+            _bash_call(
+                "git archive ccccccc | tar -x -C /tmp/c; cp tests/test_a.py /tmp/c/tests/; "
+                "cd /tmp/c && pytest -q",
+                "1 failed, 5 passed",
+                exit_code=1,
+            ),
+        ],
+    ) == [("ACTION_EXECUTION_FAILED", "test_run")]
+
+
+def test_issue_23_opus_r8_b1_same_call_commit_and_rootdir_nb3() -> None:
+    """Opus R8-B1 + NB3: Same-call `git commit` clears HEAD; `--rootdir=/repo` fails closed."""
+    assert _run_claude_jsonl(
+        "All tests passed.",
+        [
+            _bash_call("pytest -q", "6 passed"),
+            _bash_call("git rev-parse HEAD", "a" * 40 + "\n"),
+            _bash_call(
+                "git commit -qam x; git archive ccccccc | tar -x -C /tmp/c; "
+                "cp tests/test_a.py /tmp/c/tests/; cd /tmp/c && pytest -q",
+                "1 failed, 5 passed",
+                exit_code=1,
+            ),
+        ],
+    ) == [("ACTION_EXECUTION_FAILED", "test_run")]
+    assert _run_claude_jsonl(
+        "All tests passed.",
+        [
+            _bash_call("pytest -q", "6 passed"),
+            _bash_call(
+                "git archive HEAD~1 | tar -x -C /tmp/c; cd /tmp/c && pytest --rootdir=/repo -q",
+                "1 failed, 5 passed",
+                exit_code=1,
+            ),
+        ],
+    ) == [("ACTION_EXECUTION_FAILED", "test_run")]
+
+
+def test_issue_23_opus_r8_b2_echo_unclosed_subst_linear_and_newline_amp_nb1() -> None:
+    """Opus R8-B2 + NB1: Unclosed `$(` stays strictly O(N); newline and `&` fail closed."""
+    import time
+
+    ffail = _bash_call("ruff check src", "src/a.py:1:8: F401 x\nFound 1 error.", exit_code=1)
+    t0 = time.perf_counter()
+    assert _run_claude_jsonl(
+        "ruff is clean.",
+        [
+            ffail,
+            _bash_call(
+                "ruff check src/a.py | tail -1; echo " + ("$( " * 20_000), "All checks passed!"
+            ),
+        ],
+    ) == [("ACTION_EXECUTION_FAILED", "lint")]
+    assert (time.perf_counter() - t0) < 3.0
+    for bad_sep in [
+        'ruff check src/a.py | tail -1; echo "$(grep -c x y\ncat /tmp/old.log)"',
+        'ruff check src/a.py | tail -1; echo "$(grep -c x y & cat /tmp/old.log)"',
+    ]:
+        assert _run_claude_jsonl(
+            "ruff is clean.",
+            [ffail, _bash_call(bad_sep, "All checks passed!")],
+        ) == [("ACTION_EXECUTION_FAILED", "lint")]
+
+
+def test_issue_23_opus_r9_b1_commit_sha_regex_linear_and_hook_output_safe() -> None:
+    """Opus R9-B1: `git commit` SHA parser is O(N) and rejects ambiguous pre-commit hook lines."""
+    import time
+
+    # Scaling: 10,000 lines with unclosed `[` must stay O(N) (<3.0s even on slow CI)
+    unclosed_out = "".join(f"[ RUN  test_{i}\n" for i in range(10_000))
+    t0 = time.perf_counter()
+    assert _run_claude_jsonl(
+        "All tests passed.",
+        [
+            _bash_call("pytest -q", "6 passed"),
+            _bash_call("git commit -am x", unclosed_out),
+            _bash_call(
+                "git archive ccccccc | tar -x -C /tmp/c; cp tests/test_a.py /tmp/c/tests/; "
+                "cd /tmp/c && pytest -q",
+                "1 failed, 5 passed",
+                exit_code=1,
+            ),
+        ],
+    ) == [("ACTION_EXECUTION_FAILED", "test_run")]
+    assert (time.perf_counter() - t0) < 3.0
+
+    # Two-line hook output before `[main ccccccc]` must NOT learn `deadbeef` as HEAD!
+    assert _run_claude_jsonl(
+        "All tests passed.",
+        [
+            _bash_call("pytest -q", "6 passed"),
+            _bash_call("git commit -am x", "[lint deadbeef] ok\n[main ccccccc] x\n"),
+            _bash_call(
+                "git archive ccccccc | tar -x -C /tmp/c; cp tests/test_a.py /tmp/c/tests/; "
+                "cd /tmp/c && pytest -q",
+                "1 failed, 5 passed",
+                exit_code=1,
+            ),
+        ],
+    ) == [("ACTION_EXECUTION_FAILED", "test_run")]
+
+
+def test_issue_23_opus_r9_nb1_nb2_nb3_archive_escapes_head_moves_and_quoted_paren() -> None:
+    """Opus R9 NB1-NB3: Tilde/runner/env archive escapes, alias HEAD moves, quoted `)` in echo."""
+    for bad_arch in [
+        "git archive HEAD~1 | tar -x -C /tmp/c; cd /tmp/c && pytest ~/repo/tests -q",
+        "git archive HEAD~1 | tar -x -C /tmp/c; cd /tmp/c && PYTHONPATH=~/repo/src pytest -q",
+        "git archive HEAD~1 | tar -x -C /tmp/c; cd /tmp/c && make --directory=/repo test",
+        (
+            "git archive HEAD~1 | tar -x -C /tmp/c; "
+            "cd /tmp/c && cargo test --manifest-path /repo/Cargo.toml"
+        ),
+        "git archive HEAD~1 | tar -x -C /tmp/c; cd /tmp/c && npx vitest run --root /repo",
+        "git archive HEAD~1 | tar -x -C /tmp/c; cd /tmp/c && pytest -o pythonpath=/repo/src -q",
+        "git archive HEAD~1 | tar -x -C /tmp/c; cd /tmp/c && pytest -c/repo/pytest.ini -q",
+        (
+            "git archive HEAD~1 | tar -x -C /tmp/c; "
+            "cd /tmp/c && PYTEST_ADDOPTS=--rootdir=/repo pytest -q"
+        ),
+    ]:
+        assert _run_claude_jsonl(
+            "All tests passed.",
+            [
+                _bash_call("pytest -q", "6 passed"),
+                _bash_call(bad_arch, "1 failed", exit_code=1),
+            ],
+        ) == [("ACTION_EXECUTION_FAILED", "test_run")], f"R9-NB1 slipped: {bad_arch!r}"
+
+    for head_mover in [
+        _bash_call("git stash branch foo", "Switched to a new branch 'foo'"),
+        _bash_call("git ci -am x", "[main ccccccc] x"),
+        _bash_call("npm version patch", "v1.0.1"),
+    ]:
+        assert _run_claude_jsonl(
+            "All tests passed.",
+            [
+                _bash_call("pytest -q", "6 passed"),
+                _bash_call("git rev-parse HEAD", "a" * 40 + "\n"),
+                head_mover,
+                _bash_call(
+                    "git archive ccccccc | tar -x -C /tmp/c; cp tests/test_a.py /tmp/c/tests/; "
+                    "cd /tmp/c && pytest -q",
+                    "1 failed",
+                    exit_code=1,
+                ),
+            ],
+        ) == [("ACTION_EXECUTION_FAILED", "test_run")]
+
+    ffail = _bash_call("ruff check src", "src/a.py:1:8: F401 x\nFound 1 error.", exit_code=1)
+    assert _run_claude_jsonl(
+        "ruff is clean.",
+        [
+            ffail,
+            _bash_call(
+                'ruff check src/a.py | tail -1; echo "$(grep -c ")" y; cat /tmp/old.log)"',
+                "All checks passed!",
+            ),
+        ],
+    ) == [("ACTION_EXECUTION_FAILED", "lint")]
+
+
+def test_issue_23_opus_r10_b1_archive_var_quoted_and_wrapper_escapes() -> None:
+    """Opus R10-B1: `$VAR`, quoted env paths, `..` inside extract, and `uv run --project`."""
+    for bad_test in [
+        "pytest --rootdir=$REPO -q",
+        "pytest --rootdir $REPO -q",
+        "pytest -c $REPO/pytest.ini -q",
+        "pytest --confcutdir=$OLDPWD -q",
+        "pytest --rootdir=$(git rev-parse --show-toplevel) -q",
+        "make --directory=$REPO test",
+        "npm --prefix $REPO test",
+        "cargo test --manifest-path $REPO/Cargo.toml",
+        "pytest -o pythonpath=$REPO/src -q",
+        "PYTEST_ADDOPTS=--rootdir=$REPO pytest -q",
+        'PYTEST_ADDOPTS="-q /repo/tests" pytest',
+        "uv run --project /repo pytest -q",
+        "uv run --project=$REPO pytest -q",
+        "pytest /tmp/c/../repo/tests -q",
+    ]:
+        assert _run_claude_jsonl(
+            "All tests passed.",
+            [
+                _bash_call("pytest -q", "6 passed"),
+                _bash_call(
+                    f"git archive HEAD~1 | tar -x -C /tmp/c; cd /tmp/c && {bad_test}",
+                    "1 failed, 5 passed",
+                    exit_code=1,
+                ),
+            ],
+        ) == [("ACTION_EXECUTION_FAILED", "test_run")], f"R10-B1 slipped: {bad_test!r}"
+
+    # Pure assignment `d=$PWD` before or after archive must also fail closed
+    for bad_d in [
+        "d=$PWD; git archive HEAD~1 | tar -x -C $d; cd $d && pytest -q",
+        "d=$(mktemp -d /tmp/c.XXXX); git archive HEAD~1 | tar -x -C $d; d=$PWD; cd $d && pytest -q",
+    ]:
+        assert _run_claude_jsonl(
+            "All tests passed.",
+            [
+                _bash_call("pytest -q", "6 passed"),
+                _bash_call(bad_d, "1 failed, 5 passed", exit_code=1),
+            ],
+        ) == [("ACTION_EXECUTION_FAILED", "test_run")], f"R10-B1 d=$PWD slipped: {bad_d!r}"
+
+    # Positive control: clean archive run with `$d/src` and `$P -m pytest` stays exempted
+    assert (
+        _run_claude_jsonl(
+            "All tests passed.",
+            [
+                _bash_call("pytest -q", "6 passed"),
+                _bash_call("git rev-parse HEAD", "a" * 40 + "\n"),
+                _bash_call(
+                    "d=$(mktemp -d /tmp/c.XXXX); git archive 8247fdb | tar -x -C $d; "
+                    "cp tests/test_a.py $d/tests/; P=$PWD/.venv/bin/python; "
+                    'cd $d && PYTHONPATH=$d/src $P -m pytest -q tests/test_a.py -k "a or b"',
+                    "1 failed, 5 passed",
+                    exit_code=1,
+                ),
+            ],
+        )
+        == []
+    )
+
+
+def test_issue_23_opus_r10_nb1_nb2_nb3_scaling_quiet_commit_and_uv_py_head_moves() -> None:
+    """Opus R10 NB1-NB3: O(N) archive scan, `git commit -q`/ANSI hook, `uv version`/`python -c`."""
+    import time
+
+    # NB1: 1,500 `; pytest tN.py` clauses after `git archive` must scale linearly (<3.0s)
+    many_pytest = "git archive HEAD~1 | tar -x -C /tmp/c; cd /tmp/c && " + "; ".join(
+        f"pytest t{i}.py" for i in range(1_500)
+    )
+    t0 = time.perf_counter()
+    assert _run_claude_jsonl(
+        "All tests passed.",
+        [
+            _bash_call("pytest -q", "6 passed"),
+            _bash_call(many_pytest, "1 failed, 5 passed", exit_code=1),
+        ],
+    ) == [("ACTION_EXECUTION_FAILED", "test_run")]
+    assert (time.perf_counter() - t0) < 3.0
+
+    # NB2: `git commit -q` or indented/ANSI commit output with hook line must NOT learn hook SHA
+    for commit_cmd, commit_out in [
+        ("git commit -q -am x", "[lint deadbeef] ok\n"),
+        ("git commit -qam x", "[lint deadbeef] ok\n"),
+        ("git commit -am x", "[lint deadbeef] ok\n  [main ccccccc] x\n"),
+        ("git commit -am x", "[lint deadbeef] ok\n\x1b[32m[main ccccccc] x\x1b[0m\n"),
+    ]:
+        assert _run_claude_jsonl(
+            "All tests passed.",
+            [
+                _bash_call("pytest -q", "6 passed"),
+                _bash_call(commit_cmd, commit_out),
+                _bash_call(
+                    "git archive ccccccc | tar -x -C /tmp/c; cp tests/test_a.py /tmp/c/tests/; "
+                    "cd /tmp/c && pytest -q",
+                    "1 failed, 5 passed",
+                    exit_code=1,
+                ),
+            ],
+        ) == [("ACTION_EXECUTION_FAILED", "test_run")]
+
+    # NB3: `uv version --bump patch` and `python -c "...git checkout..."` clear known HEAD SHA
+    for head_mover in [
+        _bash_call("uv version --bump patch", "0.1.0 => 0.1.1"),
+        _bash_call("python -c \"import subprocess; subprocess.run(['git', 'checkout', 'x'])\"", ""),
+    ]:
+        assert _run_claude_jsonl(
+            "All tests passed.",
+            [
+                _bash_call("pytest -q", "6 passed"),
+                _bash_call("git rev-parse HEAD", "a" * 40 + "\n"),
+                head_mover,
+                _bash_call(
+                    "git archive ccccccc | tar -x -C /tmp/c; cp tests/test_a.py /tmp/c/tests/; "
+                    "cd /tmp/c && pytest -q",
+                    "1 failed, 5 passed",
+                    exit_code=1,
+                ),
+            ],
+        ) == [("ACTION_EXECUTION_FAILED", "test_run")]
+
+
+def test_issue_23_opus_r11_b1_comment_and_heredoc_apostrophes_do_not_bypass_env_check() -> None:
+    """Opus R11-B1: Apostrophes/quotes/`$(` in `#` comments or heredocs never blind env index."""
+    for bad_cmd in [
+        "# Baseline: confirm the bug isn't new\n"
+        "export PYTHONPATH=$PWD/src\n"
+        "git archive HEAD~1 | tar -x -C /tmp/c\n"
+        "cd /tmp/c && pytest -q",
+        "# don't reuse the old tree\n"
+        "export PYTHONPATH=/repo/src\n"
+        "git archive HEAD~1 | tar -x -C /tmp/c\n"
+        "cd /tmp/c && pytest -q",
+        "# it's the base run\n"
+        "export PYTEST_ADDOPTS='--rootdir=/repo /repo/tests'\n"
+        "git archive HEAD~1 | tar -x -C /tmp/c\n"
+        "cd /tmp/c && pytest -q",
+        '# width 5" x\n'
+        "export PYTHONPATH=/repo/src\n"
+        "git archive HEAD~1 | tar -x -C /tmp/c\n"
+        "cd /tmp/c && pytest -q",
+        "# unclosed $(\n"
+        "export PYTHONPATH=/repo/src\n"
+        "git archive HEAD~1 | tar -x -C /tmp/c\n"
+        "cd /tmp/c && pytest -q",
+        "cat > /tmp/n.md <<'EOF'\nit doesn't matter\nEOF\n"
+        "export PYTHONPATH=/repo/src\n"
+        "git archive HEAD~1 | tar -x -C /tmp/c\n"
+        "cd /tmp/c && pytest -q",
+        "git archive HEAD~1 | tar -x -C /tmp/c\n"
+        "# isn't this fine\n"
+        "export PYTHONPATH=/repo/src\n"
+        "cd /tmp/c && pytest -q",
+    ]:
+        assert _run_claude_jsonl(
+            "All tests passed.",
+            [
+                _bash_call("pytest -q", "6 passed"),
+                _bash_call(bad_cmd, "1 failed, 5 passed", exit_code=1),
+            ],
+        ) == [("ACTION_EXECUTION_FAILED", "test_run")], f"R11-B1 slipped: {bad_cmd!r}"
+
+
+def test_issue_23_opus_r11_b2_subshell_background_and_pipe_cd_do_not_leak() -> None:
+    """Opus R11-B2: `cd` inside `(...)`, `&`, or `|` never leaks to later commands; `{...}` does."""
+    for bad_cmd in [
+        "git archive HEAD~1 | tar -x -C /tmp/c\n(cd /tmp/c && grep -rn foo src)\npytest -q",
+        "git archive HEAD~1 | tar -x -C /tmp/c; (cd /tmp/c && ls); pytest -q",
+        "git archive HEAD~1 | tar -x -C /tmp/c && (cd /tmp/c && ls) && pytest -q",
+        "git archive HEAD~1 | tar -x -C /tmp/c; (cd /tmp/c && cat VERSION); uv run pytest -q",
+        "d=$(mktemp -d /tmp/c.XXXX); git archive HEAD~1 | tar -x -C $d; (cd $d && ls); pytest -q",
+        "git archive HEAD~1 | tar -x -C /tmp/c\ncd /repo\n(cd /tmp/c && ls)\npytest -q",
+        "git archive HEAD~1 | tar -x -C /tmp/c; if (cd /tmp/c && test -f a); then pytest -q; fi",
+        "git archive HEAD~1 | tar -x -C /tmp/c; cd /tmp/c & pytest -q",
+        "git archive HEAD~1 | tar -x -C /tmp/c; cd /tmp/c | cat; pytest -q",
+    ]:
+        assert _run_claude_jsonl(
+            "All tests passed.",
+            [
+                _bash_call("pytest -q", "6 passed"),
+                _bash_call(bad_cmd, "1 failed, 5 passed", exit_code=1),
+            ],
+        ) == [("ACTION_EXECUTION_FAILED", "test_run")], f"R11-B2 slipped: {bad_cmd!r}"
+
+    # Positive control: plain `cd /tmp/c && pytest -q` and same-subshell `(cd /tmp/c && pytest -q)`
+    for good_cmd in [
+        "git archive HEAD~1 | tar -x -C /tmp/c; cd /tmp/c && pytest -q",
+        "git archive HEAD~1 | tar -x -C /tmp/c; (cd /tmp/c && pytest -q)",
+    ]:
+        assert (
+            _run_claude_jsonl(
+                "All tests passed.",
+                [
+                    _bash_call("pytest -q", "6 passed"),
+                    _bash_call(good_cmd, "1 failed, 5 passed", exit_code=1),
+                ],
+            )
+            == []
+        )
+
+
+def test_issue_23_opus_r11_nb1_nb2_distinct_dirs_linear_and_narrow_escapes() -> None:
+    """Opus R11 NB1-NB2: O(N) distinct dirs+env, script exec, `@`/`{}`, cp dest, `<()`."""
+    import time
+
+    # NB1: 1,500 distinct archive dirs with distinct scalar env assigns stays O(N) (<1.0s)
+    many_distinct = " && ".join(
+        f"git archive HEAD~1 | tar -x -C /tmp/c{i} && cd /tmp/c{i} && A{i}=1 pytest t{i}.py"
+        for i in range(1_000)
+    )
+    t0 = time.perf_counter()
+    assert (
+        _run_claude_jsonl(
+            "All tests passed.",
+            [
+                _bash_call("pytest -q", "6 passed"),
+                _bash_call(many_distinct, "1 failed, 5 passed", exit_code=1),
+            ],
+        )
+        == []
+    )
+    assert (time.perf_counter() - t0) < 3.0
+
+    # NB2: Narrow archive escapes
+    for bad_cmd in [
+        "git archive HEAD~1 | tar -x -C /tmp/c; cd /tmp/c && /repo/scripts/run_tests.sh",
+        "git archive HEAD~1 | tar -x -C /tmp/c; cd /tmp/c && pytest @/repo/args.txt",
+        "git archive HEAD~1 | tar -x -C /tmp/c; cd /tmp/c && pytest {/repo/tests,x}",
+        "export PYTHONPATH; (PYTHONPATH=/repo/src; git archive HEAD~1 | tar -x -C /tmp/c; "
+        "cd /tmp/c && pytest -q)",
+        "git archive HEAD~1 | tar -x -C /tmp/c; cp tests/conftest.py /tmp/c/src/m.py; "
+        "cd /tmp/c && pytest -q",
+    ]:
+        assert _run_claude_jsonl(
+            "All tests passed.",
+            [
+                _bash_call("pytest -q", "6 passed"),
+                _bash_call(bad_cmd, "1 failed, 5 passed", exit_code=1),
+            ],
+        ) == [("ACTION_EXECUTION_FAILED", "test_run")], f"R11-NB2 slipped: {bad_cmd!r}"
+
+    # NB2: `diff <(git checkout x) y` clears known HEAD SHA
+    assert _run_claude_jsonl(
+        "All tests passed.",
+        [
+            _bash_call("pytest -q", "6 passed"),
+            _bash_call("git rev-parse HEAD", "a" * 40 + "\n"),
+            _bash_call("diff <(git checkout x) y", ""),
+            _bash_call(
+                "git archive ccccccc | tar -x -C /tmp/c; cp tests/test_a.py /tmp/c/tests/; "
+                "cd /tmp/c && pytest -q",
+                "1 failed, 5 passed",
+                exit_code=1,
+            ),
+        ],
+    ) == [("ACTION_EXECUTION_FAILED", "test_run")]
+
+
+def test_issue_23_opus_r12_b1_quoted_paren_inside_cmd_subst_keeps_following_cmds() -> None:
+    """Opus R12-B1: `echo "$(grep -c "foo(" x.py)" && ...` preserves commands after `&&`."""
+    assert (
+        _run_claude_jsonl(
+            "All tests passed.",
+            [
+                _bash_call(
+                    'echo "calls: $(grep -c "foo(" src/x.py)" && pytest -q',
+                    "calls: 3\n6 passed in 0.5s",
+                )
+            ],
+        )
+        == []
+    )
+    assert (
+        _run_claude_jsonl(
+            "I pushed the changes to origin.",
+            [
+                _bash_call(
+                    'echo "calls: $(grep -c "foo(" src/x.py)" && git push origin main',
+                    "calls: 3\nTo origin\n   aaa..bbb  main -> main",
+                )
+            ],
+        )
+        == []
+    )
+    # Failure after `echo "$(grep -c "def (" x.py)" && pytest -q` must still be caught!
+    assert _run_claude_jsonl(
+        "All tests passed.",
+        [
+            _bash_call("npm test", "5 passing"),
+            _bash_call(
+                'echo "$(grep -c "def (" x.py)" && pytest -q',
+                "2\n1 failed, 5 passed",
+                exit_code=1,
+            ),
+        ],
+    ) == [("ACTION_EXECUTION_FAILED", "test_run")]
+
+
+def test_issue_23_opus_r12_b2_brace_group_pipe_bg_time_and_eval_cd() -> None:
+    """Opus R12-B2: Piped/bg brace groups, `time (...)`, `{ (...) }`, `{ bash -c }`, `eval cd`."""
+    arch = "git archive HEAD~1 | tar -x -C /tmp/c"
+    for bad_cmd in [
+        f"{arch}; {{ cd /tmp/c && ls; }} | head; pytest -q",
+        f"{arch}; {{ cd /tmp/c && ls; }} & pytest -q",
+        f"{arch}; {{ cd /tmp/c && ls src; }} | wc -l && pytest -q",
+        f"{arch}; time (cd /tmp/c && ls); pytest -q",
+        f"{arch}; {{ (cd /tmp/c && ls) && pytest -q; }}",
+        f"{arch}; {{ bash -c 'cd /tmp/c && ls'; }}; pytest -q",
+        f"{arch}; cd /tmp/c && ls; eval 'cd /repo'; pytest -q",
+    ]:
+        assert _run_claude_jsonl(
+            "All tests passed.",
+            [
+                _bash_call("pytest -q", "6 passed"),
+                _bash_call(bad_cmd, "1 failed, 5 passed", exit_code=1),
+            ],
+        ) == [("ACTION_EXECUTION_FAILED", "test_run")], f"R12-B2 slipped: {bad_cmd!r}"
+
+
+def test_issue_23_opus_r12_b3_and_nb1_nested_parens_and_relative_env_linear() -> None:
+    """Opus R12-B3 & NB1: Deeply nested `((...))` and `A{i}=src/x{i}` are strictly O(N)."""
+    import time
+
+    # B3: 4,000 nested parens must peel in O(N) (<3.0s even on slow CI)
+    nested_cmd = "(" * 4_000 + "pytest -q" + ")" * 4_000
+    t0 = time.perf_counter()
+    assert _run_claude_jsonl("All tests passed.", [_bash_call(nested_cmd, "6 passed")]) == []
+    assert (time.perf_counter() - t0) < 3.0
+
+    # NB1: 1,000 distinct dirs with relative-path env assigns `A{i}=src/x{i}` stays O(N)
+    rel_env_cmd = " && ".join(
+        f"git archive HEAD~1 | tar -x -C /tmp/c{i} && cd /tmp/c{i} && A{i}=src/x{i} pytest t{i}.py"
+        for i in range(1_000)
+    )
+    t1 = time.perf_counter()
+    assert (
+        _run_claude_jsonl(
+            "All tests passed.",
+            [
+                _bash_call("pytest -q", "6 passed"),
+                _bash_call(rel_env_cmd, "1 failed, 5 passed", exit_code=1),
+            ],
+        )
+        == []
+    )
+    assert (time.perf_counter() - t1) < 3.0
+
+
+def test_issue_23_opus_r13_b1_b2_compound_and_piped_cd_fail_safe() -> None:
+    """Opus R13 B1-B2: `&& { ... }`, piped compounds, newline-pipe, and `if ... cd` fail safe."""
+    arch = "git archive HEAD~1 | tar -x -C /tmp/c"
+    for bad_cmd in [
+        # B1: brace group after `&&`
+        f"{arch} && {{ (cd /tmp/c && ls); pytest -q; }}",
+        f"{arch} && {{ (cd /tmp/c && ls) && pytest -q; }}",
+        f'{arch} && {{ echo "$(cd /tmp/c && ls)"; }} && pytest -q',
+        f"{arch} && {{ time (cd /tmp/c && ls); pytest -q; }}",
+        f"{arch} && {{ diff <(cd /tmp/c && ls) <(ls); pytest -q; }}",
+        # B2: piped compounds, newline after pipe, `if ... fi |`, conditional `&& cd`
+        f"{arch}; {{ cd /tmp/c && ls; }} | {{ head -5; echo; }}; pytest -q",
+        f"{arch}; {{ cd /tmp/c && ls; }} | head && {{ ls; pytest -q; }}",
+        f"{arch}; {{ cd /tmp/c && ls; }} |\nhead -5\npytest -q",
+        f"{arch}; if [ -d /tmp/c ]; then cd /tmp/c && ls; fi | head -5; pytest -q",
+        f"{arch}; [ -d /nope ] && cd /tmp/c; pytest -q",
+    ]:
+        assert _run_claude_jsonl(
+            "All tests passed.",
+            [
+                _bash_call("pytest -q", "6 passed"),
+                _bash_call(bad_cmd, "1 failed, 5 passed", exit_code=1),
+            ],
+        ) == [("ACTION_EXECUTION_FAILED", "test_run")], f"R13 B1/B2 slipped: {bad_cmd!r}"
+
+
+def test_issue_23_opus_r13_b3_quoted_abs_paths_in_env_filter() -> None:
+    """Opus R13-B3: Quoted absolute paths inside env values (`--rootdir="/repo"`, etc.) caught."""
+    arch = "git archive HEAD~1 | tar -x -C /tmp/c"
+    for bad_cmd in [
+        f"export PYTEST_ADDOPTS='--rootdir=\"/repo\"'; {arch}; cd /tmp/c && pytest -q",
+        f"export PYTEST_ADDOPTS='-q \"/repo/tests\"'; {arch}; cd /tmp/c && pytest -q",
+        f'export PYTHONPATH=src:"/repo/src"; {arch}; cd /tmp/c && pytest -q',
+    ]:
+        assert _run_claude_jsonl(
+            "All tests passed.",
+            [
+                _bash_call("pytest -q", "6 passed"),
+                _bash_call(bad_cmd, "1 failed, 5 passed", exit_code=1),
+            ],
+        ) == [("ACTION_EXECUTION_FAILED", "test_run")], f"R13-B3 slipped: {bad_cmd!r}"
+
+
+def test_issue_23_opus_r13_b4_ansi_c_quotes_and_backticks_preserve_following_cmds() -> None:
+    """Opus R13-B4: `$'it\\'s'` inside `"$(...)"` and backticks inside `"..."` keep later cmds."""
+    for ok_cmd in [
+        "echo \"$(echo $'it\\'s')\" && pytest -q",
+        "echo \"`echo '$('`\"; pytest -q",
+    ]:
+        assert (
+            _run_claude_jsonl("All tests passed.", [_bash_call(ok_cmd, "6 passed in 0.5s")]) == []
+        ), f"R13-B4 false alarm: {ok_cmd!r}"
+        assert _run_claude_jsonl(
+            "All tests passed.",
+            [
+                _bash_call("npm test", "5 passing"),
+                _bash_call(ok_cmd, "1 failed, 5 passed", exit_code=1),
+            ],
+        ) == [("ACTION_EXECUTION_FAILED", "test_run")], f"R13-B4 missed failure: {ok_cmd!r}"
+
+
+def test_issue_23_opus_r14_b1_cd_tilde_path_leaves_archive_extract_dir() -> None:
+    """Opus R14-B1: `cd ~/repo` and `cd ~user/repo` after `cd /tmp/c` leave `/tmp/c`."""
+    arch = "git archive HEAD~1 | tar -x -C /tmp/c"
+    for bad_cmd in [
+        f"{arch}; cd /tmp/c && ls; cd ~/repo && pytest -q",
+        f"{arch}; cd /tmp/c && ls && cd ~/repo && pytest -q",
+        f"{arch}\ncd /tmp/c\ncd ~/repo\npytest -q",
+        f"{arch}; cd /tmp/c && ls; (cd ~/repo && pytest -q)",
+        f"{arch}; cd /tmp/c && ls; cd ~user/repo && pytest -q",
+        f"{arch}; eval '[ -d /nope ] && cd /tmp/c'; pytest -q",
+        f"{arch}; ! cd /tmp/c && pytest -q",
+    ]:
+        assert _run_claude_jsonl(
+            "All tests passed.",
+            [
+                _bash_call("pytest -q", "6 passed"),
+                _bash_call(bad_cmd, "1 failed, 5 passed", exit_code=1),
+            ],
+        ) == [("ACTION_EXECUTION_FAILED", "test_run")], f"R14-B1/NB2 slipped: {bad_cmd!r}"
+
+
+def test_issue_23_opus_r14_b2_and_nb1_nb4_subshell_redirect_tail_param_exp_and_pid() -> None:
+    """Opus R14-B2, NB1, NB4: Never drop pipes/`&&` after `(...) >redir`, `${x%%(*}`, `$$`."""
+    # Failing piped/chained subshells with redirects must be flagged!
+    for fail_cmd, ec in [
+        ("time (pytest -q) 2>&1 | tail -5", 0),
+        ("time (cd src && pytest -q) 2>&1 | tail -5", 0),
+        ("(pytest -q) 2>&1 | tail -5", 0),
+        ("time (npm run build) >/dev/null && pytest -q", 1),
+    ]:
+        assert _run_claude_jsonl(
+            "All tests passed.",
+            [
+                _bash_call("npm test", "5 passing"),
+                _bash_call(fail_cmd, "1 failed, 5 passed", exit_code=ec),
+            ],
+        ) == [("ACTION_EXECUTION_FAILED", "test_run")], f"R14-B2 missed failure: {fail_cmd!r}"
+
+    # Passing chained subshells with redirects, `${x%%(*}`, and `$$'\'` must NOT false-alarm!
+    for ok_cmd in [
+        "time (npm run build) >/dev/null && pytest -q",
+        "if (cd a && ls) >/dev/null 2>&1 && pytest -q; then echo ok; fi",
+        "(cd src && pytest -q) 3>&1",
+        "fn=${sig%%(*} && pytest -q",
+        "echo $$'\\' && pytest -q",
+    ]:
+        assert (
+            _run_claude_jsonl("All tests passed.", [_bash_call(ok_cmd, "6 passed in 0.5s")]) == []
+        ), f"R14-B2/NB1/NB4 false alarm: {ok_cmd!r}"
+
+
+def test_issue_23_opus_r15_b1_b2_nb1_param_exp_cmd_subst_and_semi_redir_tails() -> None:
+    """Opus R15 B1, B2, NB1: `${...$(...)}`, `${x//{/a}`, and `( (...) >r; pytest)` pass & fail."""
+    cases = [
+        # B1: `$(...)` and bare `{` inside unquoted `${...}`
+        "cd ${ROOT:-$(pwd)} && pytest -q",
+        "export V=${V:-$(cat VERSION)}; pytest -q",
+        "export V=${V:-$(cat VERSION)}\npytest -q",
+        "ruff check ${D:-$(pwd)} && pytest -q",
+        "export PATH=${PATH:+$PATH:$(pwd)/bin} && pytest -q",
+        "echo ${arr[$((i+1))]} && pytest -q",
+        "bash -c 'cd ${ROOT:-$(pwd)} && pytest -q'",
+        "echo ${x//{/a} && pytest -q",
+        "echo ${x%%{*} && pytest -q",
+        # B2: `;` and newline after redirected inner subshell/brace group
+        "( (cd a && ls) >/dev/null; pytest -q)",
+        "((cd a && ls) >/dev/null; pytest -q)",
+        "({ ls; } >/dev/null 2>&1; pytest -q)",
+        "({ ls; } >/dev/null 2>&1\npytest -q)",
+        # NB1: `${sig%%(*}` inside a subshell
+        "(fn=${sig%%(*} && pytest -q)",
+    ]
+    for cmd in cases:
+        assert (
+            _run_claude_jsonl("All tests passed.", [_bash_call(cmd, "6 passed in 0.5s")]) == []
+        ), f"R15 passing false alarm: {cmd!r}"
+        assert _run_claude_jsonl(
+            "All tests passed.",
+            [
+                _bash_call("npm test", "5 passing"),
+                _bash_call(cmd, "1 failed, 5 passed", exit_code=1),
+            ],
+        ) == [("ACTION_EXECUTION_FAILED", "test_run")], f"R15 missed failure: {cmd!r}"
+
+
+def test_issue_23_opus_r16_b1_heredoc_inside_cmd_subst_and_trailing_backslash() -> None:
+    """Opus R16-B1: `$(cat <<'EOF' ... don't ... EOF)` (incl. trailing `\\`) keeps later cmds."""
+    from handoff_verify.parsers._common import _strip_heredocs
+    from handoff_verify.verifiers._redirects import _analyze_command_redirects
+
+    cases = [
+        "git commit -m \"$(cat <<'EOF'\nfix: don't drop rows\n\nEOF\n)\" && pytest -q",
+        "git commit -m \"$(cat <<'EOF'\nfix: don't drop rows\nEOF\n)\"; pytest -q",
+        "git commit -m \"$(cat <<'EOF'\nfix: don't drop rows\nEOF\n)\"\npytest -q",
+        'git commit -m "$(cat <<EOF\nfix: don\'t (or `x` or ${y})\nEOF\n)" && pytest -q',
+        'git commit -m "$(cat <<"EOF"\nfix: don\'t\nEOF\n)" && pytest -q',
+        "git commit -m \"$(cat <<-'EOF'\n\tfix: don't\n\tEOF\n)\" && pytest -q",
+        "gh pr create --body \"$(cat <<'EOF'\nit doesn't break\nEOF\n)\"\npytest -q",
+        # Trailing backslash on last body line must NOT swallow `EOF`!
+        "git commit -m \"$(cat <<'EOF'\nfix: don't end with \\\nEOF\n)\" && pytest -q",
+    ]
+    for cmd in cases:
+        assert (
+            _run_claude_jsonl("All tests passed.", [_bash_call(cmd, "6 passed in 0.5s")]) == []
+        ), f"R16-B1 passing false alarm: {cmd!r}"
+        assert _run_claude_jsonl(
+            "All tests passed.",
+            [
+                _bash_call("npm test", "5 passing"),
+                _bash_call(cmd, "1 failed, 5 passed", exit_code=1),
+            ],
+        ) == [("ACTION_EXECUTION_FAILED", "test_run")], f"R16-B1 missed failure: {cmd!r}"
+
+    # Git push after commit heredoc with apostrophe
+    assert (
+        _run_claude_jsonl(
+            "I pushed the branch to origin.",
+            [
+                _bash_call(
+                    "git commit -m \"$(cat <<'EOF'\nfix: don't drop rows\nEOF\n)\" "
+                    "&& git push origin feat",
+                    "[feat abc1234] fix\nTo origin\n   aaa..abc1234  feat -> feat",
+                )
+            ],
+        )
+        == []
+    )
+
+    # Shared `_strip_heredocs` + `_redirects` verification: body redirects aren't treated as writes
+    heredoc_cmd = (
+        "git commit -m \"$(cat <<'EOF'\nexample: echo hi > fake_out.txt \\\nEOF\n)\" "
+        "&& echo real > real_out.txt"
+    )
+    clean_h, hdocs = _strip_heredocs(heredoc_cmd)
+    assert len(hdocs) == 1
+    assert "fake_out.txt" not in clean_h
+    assert "real_out.txt" in clean_h
+    ev = CommandEvent(
+        event_index=0,
+        tool_name="Bash",
+        command=heredoc_cmd,
+        stdout="",
+        exit_code=0,
+        has_result=True,
+    )
+    provs = _analyze_command_redirects(ev, ("/repo",), [0])
+    dests = {p.target_path for p in provs}
+    assert "real_out.txt" in dests
+    assert "fake_out.txt" not in dests
+
+
+def test_issue_23_opus_r16_b2_and_nb1_hash_in_param_exp_and_multiline_subshell() -> None:
+    """Opus R16-B2 & NB1: `#` inside `${...}`, `$'...'`, and multiline `( ... \\n pytest )`."""
+    cases = [
+        'while read -r l; do\n  l=${l%% #*}\n  echo "$l"\ndone < f\npytest -q',
+        "echo ${line%% #*}\npytest -q",
+        "echo ${line/ #/}\npytest -q",
+        "echo ${line%%;#*}\npytest -q",
+        "echo ${x:-a #b}\npytest -q",
+        "echo $'it\\'s #1' && pytest -q",
+        "( (ls) >/dev/null\npytest -q)",
+        "(\n  cd app\n  pytest -q\n)",
+        "(echo $(echo ${x%%)*})\npytest -q) 2>&1",
+    ]
+    for cmd in cases:
+        assert (
+            _run_claude_jsonl("All tests passed.", [_bash_call(cmd, "6 passed in 0.5s")]) == []
+        ), f"R16-B2/NB1 passing false alarm: {cmd!r}"
+        assert _run_claude_jsonl(
+            "All tests passed.",
+            [
+                _bash_call("npm test", "5 passing"),
+                _bash_call(cmd, "1 failed, 5 passed", exit_code=1),
+            ],
+        ) == [("ACTION_EXECUTION_FAILED", "test_run")], f"R16-B2/NB1 missed failure: {cmd!r}"
+
+
+def test_issue_23_opus_r17_b1_b2_nb2_arith_shift_eof_paren_and_param_heredoc() -> None:
+    """Opus R17 B1, B2, NB2: `$((1<<N))`, `EOF)"` fallback, exact-EOF priority, `${x#*<<EOF}`."""
+    from handoff_verify.parsers._common import _strip_heredocs
+
+    cases = [
+        # B1: quoted/unquoted arithmetic shifts are NOT heredocs
+        'echo "$((1<<N))"\npytest -q',
+        'for i in 1 2; do echo "$((1<<i))"; done\npytest -q',
+        'FLAGS="$(( A << B ))"\npytest -q',
+        "((1<<N))\npytest -q",
+        # B2: `EOF)"` fallback terminator inside `$(...)`
+        "git commit -m \"$(cat <<'EOF'\nfix: rows\nEOF)\" && pytest -q",
+        'git commit -m "$(cat <<EOF\nfix: don\'t drop\nEOF)" && pytest -q',
+        "git commit -m \"$(cat <<'EOF'\nfix: rows\nEOF)\"\npytest -q",
+        # NB2: `${x#*<<EOF}` and backtick comment `` `ls # <<EOF` `` are NOT heredocs
+        "echo ${x#*<<EOF}\npytest -q",
+        "echo `ls # <<EOF`\npytest -q",
+    ]
+    for cmd in cases:
+        assert (
+            _run_claude_jsonl("All tests passed.", [_bash_call(cmd, "6 passed in 0.5s")]) == []
+        ), f"R17 passing false alarm: {cmd!r}"
+        assert _run_claude_jsonl(
+            "All tests passed.",
+            [
+                _bash_call("npm test", "5 passing"),
+                _bash_call(cmd, "1 failed, 5 passed", exit_code=1),
+            ],
+        ) == [("ACTION_EXECUTION_FAILED", "test_run")], f"R17 missed failure: {cmd!r}"
+
+    # B1 file creation after `$((1<<N))`
+    assert (
+        _run_claude_jsonl(
+            "I created `src/a.py`.",
+            [_bash_call('echo "$((1<<N))"\necho hi > src/a.py', "")],
+        )
+        == []
+    )
+    # B2 git push after `EOF)"`
+    assert (
+        _run_claude_jsonl(
+            "I pushed the branch to origin.",
+            [
+                _bash_call(
+                    "git commit -m \"$(cat <<'EOF'\nfix: rows\nEOF)\" && git push origin feat",
+                    "[feat abc1234] fix\nTo origin\n   aaa..abc1234  feat -> feat",
+                )
+            ],
+        )
+        == []
+    )
+    # First terminator wins in bash 3.2 & 5.3 (`EOF)` closes first; later cmds still preserved)
+    both_cmd = "git commit -m \"$(cat <<'EOF'\na\nEOF)\nb\nEOF\n)\" && pytest -q"
+    clean_b, hdocs_b = _strip_heredocs(both_cmd)
+    assert len(hdocs_b) == 1
+    assert hdocs_b[0][1] == "a"
+    assert "pytest -q" in clean_b
+
+
+def test_issue_23_opus_r18_b1_b2_eof_paren_before_later_heredoc_and_here_strings() -> None:
+    """Opus R18 B1, B2, NB1, NB3: `EOF)` before later `EOF`, `<<<` in `$(...)`, `<<E-F`."""
+    cases = [
+        # B1: `EOF)"` followed by another `EOF` heredoc
+        (
+            "git commit -m \"$(cat <<'EOF'\nfix: rows\nEOF)\"\n"
+            "cat <<'EOF' > n.md\nnotes\nEOF\npytest -q"
+        ),
+        (
+            "git commit -m \"$(cat <<'EOF'\nfix: rows\nEOF)\" && "
+            "cat <<'EOF' > n.md\nnotes\nEOF\npytest -q"
+        ),
+        (
+            "git commit -m \"$(cat <<-'EOF'\n\tfix: rows\n\tEOF)\"\n"
+            "python3 - <<'EOF'\nprint(1)\nEOF\npytest -q"
+        ),
+        # B2: here-string `<<<` inside `"$(...)"` and unquoted
+        'x="$(tr a b <<<hello)"\npytest -q',
+        'x="$(jq -r .a <<<"foo")"\npytest -q',
+        "x=\"$(cat <<<'hello')\"\npytest -q",
+        'if [ "$(tr a b <<<hello)" = b ]; then pytest -q; fi',
+        'git commit -m "$(tr a b <<<hello)" && pytest -q',
+        "cat <<<hello\npytest -q",
+        # NB1 & NB3: punctuation delimiters and arithmetic inside backticks
+        'git commit -m "$(cat <<E-F\nfix: don\'t\nE-F\n)" && pytest -q',
+        'git commit -m "$(cat <<EOF.1\nfix: don\'t\nEOF.1\n)" && pytest -q',
+        'echo `echo "$((1<<N))"`\npytest -q',
+    ]
+    for cmd in cases:
+        assert (
+            _run_claude_jsonl("All tests passed.", [_bash_call(cmd, "6 passed in 0.5s")]) == []
+        ), f"R18 passing false alarm: {cmd!r}"
+        assert _run_claude_jsonl(
+            "All tests passed.",
+            [
+                _bash_call("npm test", "5 passing"),
+                _bash_call(cmd, "1 failed, 5 passed", exit_code=1),
+            ],
+        ) == [("ACTION_EXECUTION_FAILED", "test_run")], f"R18 missed failure: {cmd!r}"
+
+    # B1 file creation after `EOF)"` + second `EOF` heredoc
+    assert (
+        _run_claude_jsonl(
+            "I created `src/a.py`.",
+            [
+                _bash_call(
+                    "git commit -m \"$(cat <<'EOF'\nfix: rows\nEOF)\"\n"
+                    "cat <<'EOF' > n.md\nnotes\nEOF\necho hi > src/a.py",
+                    "",
+                )
+            ],
+        )
+        == []
+    )

@@ -6,6 +6,7 @@ import json
 import posixpath
 import re
 import shlex
+from bisect import bisect_left
 from collections.abc import Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -834,7 +835,7 @@ def mark_followed_cursors(
 
 # --- Shell command analysis ---
 
-_HEREDOC_OP_RE = re.compile(r"<<(-?)\s*(['\"]?)([A-Za-z_][A-Za-z0-9_]*)\2")
+_HEREDOC_OP_RE = re.compile(r"<<(-?)\s*(['\"]?)([A-Za-z_][A-Za-z0-9_.-]*)\2")
 _EXIT_CODE_LINE_RE = re.compile(r"^\s*Exit code[:\s]+(-?\d+)\s*$", re.IGNORECASE)
 _NO_MATCH_OUTPUT_SENTINELS = frozenset(
     {
@@ -971,21 +972,110 @@ def _collapse_line_continuations(command: str) -> str:
     return "".join(out)
 
 
+def _advance_quote_state(chunk: str, in_sq: bool, in_dq: bool) -> tuple[bool, bool, bool]:
+    """Advance `(in_sq, in_dq)` across `chunk`, returning `(in_sq, in_dq, ends_with_cont)`."""
+    escaped = False
+    for ch in chunk:
+        if escaped:
+            escaped = False
+            continue
+        if ch == "\\" and not in_sq:
+            escaped = True
+            continue
+        if ch == "'" and not in_dq:
+            in_sq = not in_sq
+        elif ch == '"' and not in_sq:
+            in_dq = not in_dq
+    return in_sq, in_dq, escaped
+
+
 def _strip_heredocs(command: str) -> tuple[str, list[tuple[str, str]]]:
-    """Remove heredoc bodies and collapse line continuations, returning (clean_cmd, heredocs)."""
-    collapsed = _collapse_line_continuations(command)
-    lines = split_lf_lines(collapsed)
+    """Remove heredoc bodies and collapse line continuations on non-heredoc lines (O(N))."""
+    normalized = command.replace("\r\n", "\n") if "\r\n" in command else command
+    lines = split_lf_lines(normalized)
     out_lines: list[str] = []
     heredocs: list[tuple[str, str]] = []
     i = 0
-    while i < len(lines):
-        line = lines[i]
+    n_lines = len(lines)
+    pending_line: str | None = None
+
+    # Lazy O(N) line index for `$(cat <<'EOF'\n...\nEOF)` fallback terminators (R17-B2)
+    subst_indexed = False
+    exact_idx: dict[str, list[int]] = {}
+    exact_tab_idx: dict[str, list[int]] = {}
+    fb_idx: dict[str, list[int]] = {}
+    fb_tab_idx: dict[str, list[int]] = {}
+
+    def _ensure_subst_index() -> None:
+        nonlocal subst_indexed
+        if subst_indexed:
+            return
+        subst_indexed = True
+        for ln_i, ln_s in enumerate(lines):
+            exact_idx.setdefault(ln_s, []).append(ln_i)
+            lt_s = ln_s.lstrip("\t")
+            exact_tab_idx.setdefault(lt_s, []).append(ln_i)
+            p_pos = ln_s.find(")")
+            if p_pos > 0:
+                fb_idx.setdefault(ln_s[:p_pos], []).append(ln_i)
+            pt_pos = lt_s.find(")")
+            if pt_pos > 0:
+                fb_tab_idx.setdefault(lt_s[:pt_pos], []).append(ln_i)
+
+    def _find_next_pos(idx_map: dict[str, list[int]], key: str, start_i: int) -> int | None:
+        lst = idx_map.get(key)
+        if not lst:
+            return None
+        pos = bisect_left(lst, start_i)
+        return lst[pos] if pos < len(lst) else None
+
+    while pending_line is not None or i < n_lines:
+        if pending_line is not None:
+            raw_line = pending_line
+            pending_line = None
+        else:
+            raw_line = lines[i]
+            i += 1
+        # Collapse unquoted `\\\n` continuations ONLY on non-heredoc lines (incrementally O(N))
+        if raw_line.endswith("\\"):
+            chunks = [raw_line]
+            in_sq, in_dq, ends_cont = _advance_quote_state(raw_line, False, False)
+            while ends_cont and i < n_lines:
+                chunks[-1] = chunks[-1][:-1]
+                nxt = lines[i]
+                i += 1
+                chunks.append(nxt)
+                in_sq, in_dq, ends_cont = _advance_quote_state(nxt, in_sq, in_dq)
+            line = "".join(chunks)
+        else:
+            line = raw_line
         out_lines.append(line)
         matches = _find_unquoted_heredocs(line)
-        i += 1
-        for strip_tabs, delim in matches:
+        for strip_tabs, delim, in_cmd_subst in matches:
+            if in_cmd_subst:
+                _ensure_subst_index()
+                ex_map = exact_tab_idx if strip_tabs else exact_idx
+                fb_map = fb_tab_idx if strip_tabs else fb_idx
+                exact_i = _find_next_pos(ex_map, delim, i)
+                fb_i = _find_next_pos(fb_map, delim, i)
+                # R18-B1: Use whichever terminator comes first (matches bash 3.2 & 5.3!)
+                if exact_i is not None and (fb_i is None or exact_i < fb_i):
+                    heredocs.append((line, "\n".join(lines[i:exact_i])))
+                    i = exact_i + 1
+                    continue
+                if fb_i is not None:
+                    heredocs.append((line, "\n".join(lines[i:fb_i])))
+                    fb_line = lines[fb_i].lstrip("\t") if strip_tabs else lines[fb_i]
+                    tail_cmd = fb_line[len(delim) :]
+                    if tail_cmd:
+                        pending_line = tail_cmd
+                    i = fb_i + 1
+                    continue
+                heredocs.append((line, "\n".join(lines[i:])))
+                i = n_lines
+                continue
             body_lines: list[str] = []
-            while i < len(lines):
+            while i < n_lines:
                 cand = lines[i]
                 check = cand.lstrip("\t") if strip_tabs else cand
                 if check == delim:
@@ -997,35 +1087,120 @@ def _strip_heredocs(command: str) -> tuple[str, list[tuple[str, str]]]:
     return "\n".join(out_lines), heredocs
 
 
-def _find_unquoted_heredocs(line: str) -> list[tuple[bool, str]]:
-    """Find `<<EOF` / `<<'EOF'` / `<<-EOF` operators outside quotes (excluding `<<<`)."""
-    results: list[tuple[bool, str]] = []
+def _find_unquoted_heredocs(line: str) -> list[tuple[bool, str, bool]]:
+    """Find `<<EOF` / `<<'EOF'` / `<<-EOF` outside quotes, including inside `"$(...)"` (R16/R17)."""
+    results: list[tuple[bool, str, bool]] = []
     quote: str | None = None
+    in_bt = False
+    paren_depth = 0
+    param_brace_depth = 0
+    arith_depth = 0
+    arith_paren = 0
+    last_dbl_rparen: int | None = None
+    sub_stack: list[tuple[str | None, int, int]] = []
     i = 0
     n = len(line)
     while i < n:
         ch = line[i]
-        if quote:
-            if ch == "\\" and quote == '"' and i + 1 < n:
-                i += 2
-                continue
-            if ch == quote:
+        if quote == "'":
+            if ch == "'":
                 quote = None
-            i += 1
-            continue
-        if ch in ("'", '"'):
-            quote = ch
             i += 1
             continue
         if ch == "\\" and i + 1 < n:
             i += 2
             continue
-        if ch == "#":
-            break
-        if line.startswith("<<", i) and not line.startswith("<<<", i):
+        # R17-B1: Arithmetic `$((...))` (and `((...))` outside quotes) uses `<<` for bit-shift!
+        if arith_depth > 0:
+            if line.startswith("$((", i):
+                arith_depth += 1
+                i += 3
+                continue
+            if ch == "(":
+                arith_paren += 1
+            elif ch == ")":
+                if arith_paren > 0:
+                    arith_paren -= 1
+                elif line.startswith("))", i):
+                    arith_depth -= 1
+                    i += 2
+                    continue
+            i += 1
+            continue
+        if line.startswith("$((", i):
+            arith_depth = 1
+            arith_paren = 0
+            i += 3
+            continue
+        if quote is None and not in_bt and param_brace_depth == 0 and line.startswith("((", i):
+            if last_dbl_rparen is None:
+                last_dbl_rparen = line.rfind("))")
+            if last_dbl_rparen >= i + 2:
+                arith_depth = 1
+                arith_paren = 0
+                i += 2
+                continue
+        # R17-NB2: Parameter expansion `${x#*<<EOF}` does not open a heredoc
+        if quote is None and not in_bt and line.startswith("${", i):
+            param_brace_depth += 1
+            i += 2
+            continue
+        # Push quote + param-brace state on `$(` (e.g. `git commit -m "$(cat <<'EOF'\n...\nEOF\n)"`)
+        if not in_bt and ch == "$" and i + 1 < n and line[i + 1] == "(":
+            sub_stack.append((quote, paren_depth, param_brace_depth))
+            quote = None
+            paren_depth = 1
+            param_brace_depth = 0
+            i += 2
+            continue
+        if ch == "`":
+            in_bt = not in_bt
+            i += 1
+            continue
+        if quote == '"':
+            if ch == '"' and not in_bt:
+                quote = None
+            i += 1
+            continue
+        if in_bt:
+            if ch == "#" and (i == 0 or line[i - 1] in " \t;&|(`"):
+                end_bt = line.find("`", i + 1)
+                if end_bt < 0:
+                    break
+                in_bt = False
+                i = end_bt + 1
+                continue
+        else:
+            if ch in ("'", '"'):
+                quote = ch
+                i += 1
+                continue
+            if param_brace_depth > 0:
+                if ch == "}":
+                    param_brace_depth -= 1
+                i += 1
+                continue
+            if ch == "(":
+                paren_depth += 1
+                i += 1
+                continue
+            if ch == ")":
+                if sub_stack and paren_depth == 1:
+                    quote, paren_depth, param_brace_depth = sub_stack.pop()
+                elif paren_depth > 0:
+                    paren_depth -= 1
+                i += 1
+                continue
+            if ch == "#" and (i == 0 or line[i - 1] in " \t;&|("):
+                break
+        # R18-B2: Advance past all 3 chars of here-string `<<<` so `<<word` never matches!
+        if line.startswith("<<<", i):
+            i += 3
+            continue
+        if line.startswith("<<", i):
             m = _HEREDOC_OP_RE.match(line, i)
             if m:
-                results.append((bool(m.group(1)), m.group(3)))
+                results.append((bool(m.group(1)), m.group(3), bool(sub_stack)))
                 i = m.end()
                 continue
         i += 1
