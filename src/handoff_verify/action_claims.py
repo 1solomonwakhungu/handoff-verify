@@ -2669,6 +2669,8 @@ def extract_action_claims(
                 for m_cmd in _BACKTICK_CMD_CLAIM_RE.finditer(scan_text):
                     abs_start = scan_offset + m_cmd.start()
                     abs_end = scan_offset + m_cmd.end()
+                    if re.match(r"^['’]s\b", sentence[abs_end:]):
+                        continue
                     if _is_suppressed_action_match(sentence, abs_start, abs_end, m_cmd.group(0)):
                         continue
                     cmd_candidates = [

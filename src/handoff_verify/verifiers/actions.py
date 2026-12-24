@@ -3388,34 +3388,35 @@ def _extract_gh_api_endpoint(args: tuple[str, ...]) -> str:
         if a.startswith("-"):
             continue
 
-        # R19-B1: Rejoin unquoted `$(...)` or backtick tokens split on whitespace until balanced.
-        def _subst_balance(s: str) -> tuple[int, int]:
-            d = 0
-            bt = 0
+        # R19-B1 / R20-B3: Rejoin unquoted `$(...)` or backtick tokens incrementally in O(N)
+        # (never re-scanning earlier tokens, and capped to prevent quadratic multi-segment stalls).
+        def _update_subst_balance(tok: str, d: int, bt: int) -> tuple[int, int]:
             k = 0
-            m_len = len(s)
+            m_len = len(tok)
             while k < m_len:
-                if s[k : k + 2] == "$(":
+                if tok[k : k + 2] == "$(":
                     d += 1
                     k += 2
                     continue
-                if s[k] == "(" and d > 0:
+                if tok[k] == "(" and d > 0:
                     d += 1
-                elif s[k] == ")" and d > 0:
+                elif tok[k] == ")" and d > 0:
                     d -= 1
-                elif s[k] == "`":
+                elif tok[k] == "`":
                     bt += 1
                 k += 1
             return d, bt
 
         parts = [a]
-        cur = a
-        d_sub, bt_cnt = _subst_balance(cur)
-        while (d_sub > 0 or bt_cnt % 2 == 1) and i < n:
-            parts.append(args[i].strip())
+        d_sub, bt_cnt = _update_subst_balance(a, 0, 0)
+        rejoined = 0
+        while (d_sub > 0 or bt_cnt % 2 == 1) and i < n and rejoined < 32:
+            nxt = args[i].strip()
             i += 1
-            cur = " ".join(parts)
-            d_sub, bt_cnt = _subst_balance(cur)
+            rejoined += 1
+            parts.append(nxt)
+            d_sub, bt_cnt = _update_subst_balance(nxt, d_sub, bt_cnt)
+        cur = " ".join(parts) if len(parts) > 1 else a
         ep = _collapse_shell_subst(cur.strip("'\""))
         return ep.split("?", 1)[0].rstrip("/")
     return ""
@@ -3603,34 +3604,79 @@ def _is_constant_target_checks_loop(raw_cmd: str) -> bool:
     if any_in_retry_loop:
         return True
     # Explicit sequential retry of the SAME constant PR (`gh pr checks 5; sleep 60; gh pr checks 5`)
-    # R19-B2: Check repo/dir switches ONLY between the first and last `gh pr checks` call (so a
-    # leading `cd /repo &&`, `export GH_REPO=o/r;`, or trailing `; cd /tmp` is allowed!), and
-    # allow identical constant `GH_REPO=o/r` repeated on both calls.
+    # R20-B4: Compute effective `(cwd, GH_REPO)` per call (including subshells and inline vs
+    # exported env vars) and require every call to run in the exact same context.
     if len(seq_chks) < 2:
         return False
-    between_unq = unq[seq_chks[0].end() : seq_chks[-1].start()]
-    if re.search(
-        r"(?:^|[;&|\n(]\s*|\b(?:do|then|else)\s+)"
-        r"(?:pushd\b|git\s+checkout\b|git\s+switch\b|gh\s+pr\s+checkout\b)",
-        between_unq,
-    ):
+    if not _sequential_checks_same_context(src, unq, seq_chks):
         return False
-    if re.search(r"(?:^|[;&|\n(]\s*|\b(?:do|then|else)\s+)cd\b", between_unq):
-        cd_targets = re.findall(r"\bcd\s+([^\s;&|\n)]+)", src)
-        norm_cds = {t.strip("'\"") for t in cd_targets}
-        # Allow repeating the exact same constant absolute `cd /repo &&` on both calls
-        if len(norm_cds) != 1 or any(not t.startswith("/") or "$" in t for t in norm_cds):
-            return False
-    if "GH_REPO=" in between_unq:
-        gh_repos = re.findall(r"\bGH_REPO=([^\s;&|\n]+)", src)
-        norm_repos = {r.strip("'\"") for r in gh_repos}
-        if len(norm_repos) != 1 or any("$" in r for r in norm_repos):
-            return False
     return bool(re.search(r"\bsleep\b", unq)) and "$" not in next(iter(norm_targets))
 
 
+def _sequential_checks_same_context(src: str, unq: str, seq_chks: list[re.Match[str]]) -> bool:
+    """Return True iff every sequential `gh pr checks` call runs under the same effective
+    `(cwd, GH_REPO)` including subshell `(...)` scoping and inline vs exported env vars (R20-B4)."""
+    if len(seq_chks) < 2:
+        return False
+    limit = seq_chks[-1].end()
+    chk_starts = {m.start() for m in seq_chks}
+    tok_re = re.compile(
+        r"\(|\)|&&|\|\||[;|\n]"
+        r"|\bexport\s+GH_REPO=([^\s;&|\n)]+)"
+        r"|\bGH_REPO=([^\s;&|\n)]+)"
+        r"|\bcd\b(?:[ \t]+([^\s;&|\n)]+))?"
+        r"|\b(?:pushd|popd|git\s+checkout|git\s+switch|gh\s+pr\s+checkout)\b"
+        r"|\bgh\s+(?:-[A-Za-z]\s+\S+\s+)*pr\s+checks\b"
+    )
+    stack: list[tuple[str, str]] = [("", "")]
+    inline_repo = ""
+    step_id = 0
+    observed: list[tuple[str, str]] = []
+    for m in tok_re.finditer(unq, 0, limit):
+        tok = m.group(0)
+        if tok == "(":
+            stack.append(stack[-1])
+            inline_repo = ""
+        elif tok == ")":
+            if len(stack) > 1:
+                stack.pop()
+            inline_repo = ""
+        elif tok in ("&&", "||", ";", "|", "\n"):
+            inline_repo = ""
+        elif tok.startswith("export"):
+            raw_val = src[m.start(1) : m.end(1)].strip("'\"")
+            if "$" in raw_val:
+                step_id += 1
+                raw_val = f"__dyn_{step_id}__"
+            stack[-1] = (stack[-1][0], raw_val)
+        elif tok.startswith("GH_REPO="):
+            raw_val = src[m.start(2) : m.end(2)].strip("'\"")
+            if "$" in raw_val:
+                step_id += 1
+                raw_val = f"__dyn_{step_id}__"
+            inline_repo = raw_val
+        elif tok == "cd" or tok.startswith(("cd ", "cd\t")):
+            if m.group(3) is None:
+                new_cwd = "~"
+            else:
+                raw_cd = src[m.start(3) : m.end(3)].strip("'\"")
+                if raw_cd.startswith("/") and "$" not in raw_cd:
+                    new_cwd = posixpath.normpath(raw_cd)
+                else:
+                    step_id += 1
+                    new_cwd = f"__rel_{step_id}__"
+            stack[-1] = (new_cwd, stack[-1][1])
+        elif tok.startswith("gh ") and m.start() in chk_starts:
+            observed.append((stack[-1][0], inline_repo or stack[-1][1]))
+        elif not tok.startswith("gh "):
+            step_id += 1
+            stack[-1] = (f"__mut_{step_id}__", stack[-1][1])
+    return len(observed) == len(seq_chks) and len(set(observed)) == 1
+
+
 def _final_pr_checks_exited_zero(raw_cmd: str, cmd_failed: bool) -> bool:
-    """Return True iff exit_code==0 proves the final `gh pr checks` exited 0 (R18-B2 / R19-N1)."""
+    """Return True iff exit_code==0 with this command shape indicates a final passing `gh pr checks`
+    (bare final command, pure `until`, or single-`break` loop gated on `gh pr checks`)."""
     if cmd_failed or not raw_cmd or "pr checks" not in raw_cmd:
         return False
     src = raw_cmd
@@ -5241,45 +5287,35 @@ def _classify_ci_output(
                     )
                     parsed_rows.append((idx_t, check_nm, st_val, raw_url))
 
-            # R18-B2 / R19-B3: In a verified constant-target retry loop, detect poll boundaries
-            # using real `gh pr checks` sort order (`fail` bucket first, sorted by name within each
-            # bucket): start a new poll ONLY when:
+            # R18-B2 / R20-B1: In a verified constant-target retry loop, detect poll boundaries
+            # ONLY on unambiguous cues (never assuming alphabetical sort order, since `gh` sorts
+            # inconsistently across case and `skipping` rows):
             # 1. a `(name, url)` pair repeats, OR
-            # 2. a `fail` row follows a non-`fail` row, OR
-            # 3. names go backwards within the same bucket for an already-seen check name.
+            # 2. a `fail` row follows a non-`fail` row.
             active_rows = parsed_rows
             saw_multi_poll = False
             if is_loop and parsed_rows:
                 polls: list[list[tuple[int, str, str, str]]] = [[]]
                 seen_in_poll: set[tuple[str, str]] = set()
-                seen_names_in_poll: set[str] = set()
                 saw_non_fail_in_poll = False
-                last_name_by_bucket: dict[str, str] = {}
                 for row in parsed_rows:
                     _, c_nm, s_val, r_url = row
                     cur_p = polls[-1]
                     bucket = _classify_ci_scalar(s_val)
-                    c_low = c_nm.lower()
-                    last_b = last_name_by_bucket.get(bucket)
                     is_new_poll = bool(
                         (r_url and (c_nm, r_url) in seen_in_poll)
                         or (bucket == "fail" and saw_non_fail_in_poll)
-                        or (last_b is not None and c_low < last_b and c_low in seen_names_in_poll)
                     )
                     if is_new_poll and cur_p:
                         polls.append([row])
                         seen_in_poll = {(c_nm, r_url)} if r_url else set()
-                        seen_names_in_poll = {c_low}
                         saw_non_fail_in_poll = bucket != "fail"
-                        last_name_by_bucket = {bucket: c_low}
                     else:
                         cur_p.append(row)
                         if r_url:
                             seen_in_poll.add((c_nm, r_url))
-                        seen_names_in_poll.add(c_low)
                         if bucket != "fail":
                             saw_non_fail_in_poll = True
-                        last_name_by_bucket[bucket] = c_low
                 if len(polls) >= 2:
                     saw_multi_poll = True
                     active_rows = polls[-1]
@@ -5959,7 +5995,7 @@ class _ActionEvidenceIndex:
                                 )
                             )
                             or bool(re.search(r"/actions/jobs/[^/\s]+$", ep_low))
-                            or bool(re.search(r"/check-(?:runs|suites)(?:/[^/\s]+)?$", ep_low))
+                            or bool(re.search(r"/check-runs(?:/[^/\s]+)?$", ep_low))
                             or last_seg in ("status", "statuses")
                         )
                         if is_runs_list:
@@ -6523,9 +6559,10 @@ class _ActionEvidenceIndex:
                                     is_hist = True
                             if not is_hist and not is_no_fail:
                                 m_wf_f = re.search(
-                                    r"\b(?:(?:workflow(?:\s+run)?|run)\s+"
+                                    r"(?<![-\w])(?:(?:workflow(?:\s+run)?|run)\s+"
                                     r"(?:(?:(?:titled|named)\s+)?QUOTED\s+|#?\d+\s+|"
-                                    r"\(#?\d+\)\s+|was\s+triggered\s+by\s+[^,.;]{1,40}\s+and\s+)?"
+                                    r"\(#?\d+\)\s+|was\s+triggered\s+(?:by|via|on|from)\s+"
+                                    r"[^,.;]{1,40}\s+and\s+)?"
                                     r"(?:was\s+|has\s+|is\s+)?(?:\*\*)?"
                                     r"(?:fail(?:ed|ing)?|cancell?ed|timed\s+out|"
                                     r"ended\s+in\s+failure)|"
@@ -6545,7 +6582,8 @@ class _ActionEvidenceIndex:
                                     r"QUOTED\s+and\s+QUOTED\s+jobs?\s+failed|"
                                     rf"(?:the\s+)?(?:job\s+(?<![\w-]){_wf_job_word}|"
                                     rf"(?<![\w-]){_wf_job_word}(?:\s+{_wf_job_word})?\s+jobs?)\s+"
-                                    r"(?:failed|didn['’]t\s+pass)|"
+                                    r"(?:failed|didn['’]t\s+pass|(?:was|were)\s+cancell?ed|"
+                                    r"timed\s+out)|"
                                     r"(?:the\s+)?(?:build|tests?)\s+failed|"
                                     r"did\s+not\s+complete\s+successfully|"
                                     r"[1-9]\d*\s+failed)\b",
@@ -6577,6 +6615,7 @@ class _ActionEvidenceIndex:
                             m_ok = re.search(
                                 r"\b(?:(?:all|every|[1-9]\d*)\s+(?:\d+\s+)?(?:jobs?|checks?)\s+"
                                 r"(?:have\s+)?passed|"
+                                r"attempt\s+\d+\s+(?:succeeded|passed)|"
                                 r"completed\s+successfully|"
                                 r"(?:workflow(?:\s+run)?|run)\s+(?:named\s+QUOTED\s+|QUOTED\s+)?"
                                 r"(?:succeeded|was\s+successful|passed))\b",

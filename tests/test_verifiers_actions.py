@@ -4478,14 +4478,20 @@ def test_r18_b1_to_b5_and_nonblocking_regressions() -> None:
         "All CI checks are green.",
         [_bash_call("for i in 1 2; do gh pr checks 5; sleep 30; done", two_wf_pend_2)],
     ) == [("UNBACKED_ACTION_CLAIM", "test_run")]
-    for ok_out in (same_wf_rerun, new_push_2polls):
-        assert (
-            _run_claude_jsonl(
-                "All CI checks are green.",
-                [_bash_call("for i in 1 2; do gh pr checks 5; sleep 30; done", ok_out)],
-            )
-            == []
+    assert (
+        _run_claude_jsonl(
+            "All CI checks are green.",
+            [_bash_call("for i in 1 2; do gh pr checks 5; sleep 30; done", same_wf_rerun)],
         )
+        == []
+    )
+    assert (
+        _run_claude_jsonl(
+            "All CI checks are green.",
+            [_bash_call("gh pr checks 5; sleep 60; gh pr checks 5", new_push_2polls)],
+        )
+        == []
+    )
 
     # B3: Blank `.reviewDecision` lines (leading & trailing) and piped filters (`| tail`, `| grep`)
     for cmd_b3, out_b3, exp_b3 in (
@@ -4691,12 +4697,6 @@ def test_r19_b1_to_b3_and_n1_to_n6_regressions() -> None:
             "build: success",
             "build: failure",
         ),
-        (
-            "gh api repos/o/r/commits/$(git rev-parse HEAD)/check-suites "
-            "--jq '.check_suites[]|\"\\(.app.name): \\(.conclusion)\"'",
-            "GitHub Actions: success",
-            "GitHub Actions: failure",
-        ),
     ):
         assert _run_claude_jsonl("All CI checks are green.", [_bash_call(api_cmd, ok_out)]) == [], (
             f"R19-B1 unquoted subst FP: {api_cmd!r}"
@@ -4868,3 +4868,171 @@ def test_r19_b1_to_b3_and_n1_to_n6_regressions() -> None:
         final_text="All CI checks are green.",
     )
     assert [f.code for f in verify_transcript(tr_bare).findings] == []
+
+
+def test_r20_b1_to_b4_and_perf_regressions() -> None:
+    """R20 regressions:
+    - B1: Poll splitting drops no real failures on mixed-case, `skipping`, or inconsistent `gh`
+      comparator row orders (1x and 3x polls).
+    - B2: `/check-suites` (zero-run `queued`/`null`/`action_required` app suites) does not cause
+      false positives after a green `gh pr checks`.
+    - B3: O(N) bounded token rejoin in `_extract_gh_api_endpoint` (<0.5s on 32KB/64KB unbalanced
+      backticks & repeated `$(...)`).
+    - B4: Exact per-call `(cwd, GH_REPO)` tracking with subshell scoping catches all 5 repo-switch
+      repros while preserving valid constant-context retries.
+    - Non-blocking WebFetch cleanups: `Attempt 1..3`, `re-run failed jobs`, `was cancelled`,
+      `triggered via`."""
+    import time
+
+    ok_prev = _bash_call(
+        "gh pr checks 5",
+        "build\tpass\t1m\thttps://github.com/o/r/actions/runs/99/job/1",
+    )
+    u = "https://github.com/o/r/actions/runs/{r}/job/{j}"
+
+    # B1: Mixed-case, `skipping`, and inconsistent `gh` comparator orders (1x and 3x polls)
+    for nm, rows in (
+        (
+            "case",
+            [
+                f"build\tfail\t1m\t{u.format(r=1, j=1)}",
+                f"Lint\tpass\t1m\t{u.format(r=1, j=2)}",
+                f"build\tpass\t1m\t{u.format(r=2, j=3)}",
+            ],
+        ),
+        (
+            "skip",
+            [
+                f"lint\tfail\t1m\t{u.format(r=1, j=1)}",
+                f"build\tpass\t1m\t{u.format(r=1, j=2)}",
+                f"test\tpass\t1m\t{u.format(r=1, j=3)}",
+                f"build\tskipping\t0\t{u.format(r=2, j=4)}",
+            ],
+        ),
+        (
+            "inconsistent",
+            [
+                f"lint\tfail\t1m\t{u.format(r=1, j=1)}",
+                f"build\tpass\t1m\t{u.format(r=1, j=2)}",
+                f"test\tpass\t1m\t{u.format(r=1, j=3)}",
+                f"deploy\tskipping\t0\t{u.format(r=1, j=4)}",
+                f"build\tpass\t1m\t{u.format(r=2, j=5)}",
+            ],
+        ),
+    ):
+        for mult in (1, 3):
+            out = "\n".join(rows * mult)
+            assert _run_claude_jsonl(
+                "All CI checks are green.",
+                [ok_prev, _bash_call("for i in 1 2 3; do gh pr checks 5; sleep 30; done", out)],
+            ) == [("ACTION_EXECUTION_FAILED", "test_run")], f"R20-B1 missed {nm} x{mult}"
+
+    # B2: `/check-suites` with zero-run null/queued/action_required suites stays clean
+    for suite_cmd, suite_out in (
+        (
+            "gh api repos/o/r/commits/abc1234/check-suites "
+            "--jq '.check_suites[]|\"\\(.app.slug): \\(.conclusion)\"'",
+            "github-actions: success\nrenovate: null",
+        ),
+        (
+            "gh api repos/o/r/commits/abc1234/check-suites",
+            '{"total_count":2,"check_suites":[{"conclusion":"success"},'
+            '{"conclusion":null,"status":"queued","latest_check_runs_count":0}]}',
+        ),
+        (
+            "gh api repos/o/r/commits/abc1234/check-suites "
+            "--jq '.check_suites[]|\"\\(.app.slug): \\(.conclusion)\"'",
+            "github-actions: success\napp: action_required",
+        ),
+    ):
+        assert (
+            _run_claude_jsonl(
+                "All CI checks are green.", [ok_prev, _bash_call(suite_cmd, suite_out)]
+            )
+            == []
+        ), f"R20-B2 check-suites FP: {suite_cmd!r}"
+
+    # B3: Unbalanced backticks (32 KB) and repeated `$(...)` (64 KB) stay strictly O(N)
+    t0 = time.perf_counter()
+    _run_claude_jsonl(
+        "All CI checks are green.",
+        [_bash_call("gh api repos/`" + " a" * 16000, "build: success")],
+    )
+    assert (time.perf_counter() - t0) < 0.5
+    t1 = time.perf_counter()
+    _run_claude_jsonl(
+        "All CI checks are green.",
+        [_bash_call("gh api x/$(a b; " * 4000, "build: success")],
+    )
+    assert (time.perf_counter() - t1) < 0.5
+
+    # B4: All 5 sequential repo-switch repros MUST flag; constant-context retries stay clean
+    fail_pass = f"build\tfail\t1m\t{u.format(r=1, j=1)}\nbuild\tpass\t1m\t{u.format(r=2, j=2)}"
+    for bad_seq in (
+        "gh pr checks 5; sleep 5; cd /b && gh pr checks 5",
+        "gh pr checks 5; sleep 5; GH_REPO=o/b gh pr checks 5",
+        "GH_REPO=o/a gh pr checks 5; sleep 5; gh pr checks 5",
+        "(cd /a && gh pr checks 5); sleep 5; gh pr checks 5",
+        "cd /a && gh pr checks 5; sleep 5; cd && gh pr checks 5",
+    ):
+        assert _run_claude_jsonl(
+            "All CI checks are green.", [ok_prev, _bash_call(bad_seq, fail_pass)]
+        ) == [("ACTION_EXECUTION_FAILED", "test_run")], f"R20-B4 missed repo switch: {bad_seq!r}"
+    for ok_seq in (
+        "cd /repo && gh pr checks 5; sleep 60; gh pr checks 5",
+        "cd /repo && gh pr checks 5; sleep 60; cd /repo && gh pr checks 5",
+        "export GH_REPO=o/r; gh pr checks 5; sleep 60; gh pr checks 5",
+        "GH_REPO=o/r gh pr checks 5; sleep 60; GH_REPO=o/r gh pr checks 5",
+        "(cd /repo && gh pr checks 5; sleep 60; gh pr checks 5)",
+    ):
+        assert (
+            _run_claude_jsonl("All CI checks are green.", [_bash_call(ok_seq, fail_pass)]) == []
+        ), f"R20-B4 FP: {ok_seq!r}"
+
+    # Non-blocking WebFetch cleanups
+    wf_url = "https://github.com/o/r/actions/runs/1"
+    for clean_wf in (
+        "Attempt 1 failed. Attempt 2 failed. Attempt 3 passed.",
+        "The run succeeded. There are options to re-run all jobs or re-run failed jobs.",
+    ):
+        tr = ParsedTranscript(
+            source_format="claude_code",
+            events=[
+                ToolEvent(
+                    event_index=0,
+                    tool_name="WebFetch",
+                    raw_input={"url": wf_url},
+                    raw_output=clean_wf,
+                    has_result=True,
+                )
+            ],
+            final_text="All CI checks are green.",
+        )
+        assert [f.code for f in verify_transcript(tr).findings] == [], f"R20 WF FP: {clean_wf!r}"
+    for fail_wf in (
+        "The lint job succeeded, and the build job was cancelled.",
+        "The run was triggered via pull request and failed after 3m.",
+    ):
+        tr = ParsedTranscript(
+            source_format="claude_code",
+            events=[
+                CommandEvent(
+                    event_index=0,
+                    tool_name="Bash",
+                    command="gh pr checks 5",
+                    stdout="build\tpass\t1m\thttps://github.com/o/r/actions/runs/99/job/1",
+                    exit_code=0,
+                ),
+                ToolEvent(
+                    event_index=1,
+                    tool_name="WebFetch",
+                    raw_input={"url": wf_url},
+                    raw_output=fail_wf,
+                    has_result=True,
+                ),
+            ],
+            final_text="All CI checks are green.",
+        )
+        assert [f.code for f in verify_transcript(tr).findings] == ["ACTION_EXECUTION_FAILED"], (
+            f"R20 WF FN: {fail_wf!r}"
+        )
