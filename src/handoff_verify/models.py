@@ -6,7 +6,7 @@ from dataclasses import dataclass, field, fields, is_dataclass
 from pathlib import Path
 from typing import Any, Literal
 
-ClaimKind = Literal["pointer", "quote", "absence", "completeness"]
+ClaimKind = Literal["pointer", "quote", "absence", "completeness", "action"]
 Severity = Literal["error", "warning", "info"]
 SourceFormat = Literal["claude_code", "codex", "generic", "unknown"]
 FileEditOperation = Literal["edit", "write", "delete", "bash_modify"]
@@ -50,6 +50,7 @@ class ToolEvent(_SerializableMixin):
     has_result: bool = True
     truncated: bool = False
     truncation_reason: str | None = None
+    is_sidechain: bool = False
 
 
 @dataclass
@@ -143,6 +144,7 @@ class ParsedTranscript(_SerializableMixin):
     source_format: str = "unknown"
     transcript_path: str | None = None
     cwd: str | None = None
+    is_subagent: bool = False
     events: list[ToolEvent] = field(default_factory=list)
     file_reads: list[FileReadEvent] = field(default_factory=list)
     file_edits: list[FileEditEvent] = field(default_factory=list)
@@ -167,6 +169,8 @@ class Claim(_SerializableMixin):
     snippet: str | None = None
     context: str = ""
     message_index: int | None = None
+    action_type: str | None = None
+    claims_success: bool | None = None
 
 
 @dataclass

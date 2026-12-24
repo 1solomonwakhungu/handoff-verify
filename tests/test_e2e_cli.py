@@ -217,7 +217,7 @@ def test_e2e_claude_code_hook_fail_open_fail_closed_and_subagent_isolation() -> 
 def test_e2e_eval_subcommand(tmp_path: Path) -> None:
     proc_text = _run_cli("eval")
     assert proc_text.returncode == 0
-    assert "EVAL PASS: 32 cases" in proc_text.stdout
+    assert "EVAL PASS: 44 cases" in proc_text.stdout
     assert "Precision:        100.0%" in proc_text.stdout
     assert "Recall:           100.0%" in proc_text.stdout
 
@@ -230,7 +230,7 @@ def test_e2e_eval_subcommand(tmp_path: Path) -> None:
     assert proc_json.returncode == 0
     payload = json.loads(proc_json.stdout)
     assert payload["passed_targets"] is True
-    assert payload["metrics"]["total"] == 32
+    assert payload["metrics"]["total"] == 44
     assert payload["metrics"]["fp"] == 0
     assert payload["metrics"]["recall"] == 1.0
 

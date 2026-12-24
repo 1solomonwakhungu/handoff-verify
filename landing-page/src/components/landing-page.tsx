@@ -17,6 +17,7 @@ import {
   Sun,
   Terminal,
   X,
+  Zap,
 } from "lucide-react";
 import { SurfaceTile } from "@/components/tonal/surface-tile";
 import { TonalChip } from "@/components/tonal/chip";
@@ -66,6 +67,7 @@ const PILLAR_ICONS = {
   pointers: FileCode2,
   quotes: Quote,
   scope: Radar,
+  actions: Zap,
 } as const;
 
 function SeverityChip({ severity }: { severity: FindingSeverity }) {
@@ -106,7 +108,7 @@ export function LandingPage({
   const [installMethod, setInstallMethod] =
     React.useState<InstallMethodId>("uvx");
   const [demoScenario, setDemoScenario] =
-    React.useState<DemoScenarioId>("truncated");
+    React.useState<DemoScenarioId>("action");
   const [severityFilter, setSeverityFilter] =
     React.useState<SeverityFilter>("all");
   const [codeQuery, setCodeQuery] = React.useState("");
@@ -248,7 +250,7 @@ export function LandingPage({
                 aria-hidden="true"
                 className="h-1.5 w-1.5 rounded-full bg-[var(--t-success)]"
               />
-              v0.1.1 · $0 Open Source · Zero LLM calls · {UPDATED_LABEL}
+              v0.2.0 · $0 Open Source · Zero LLM calls · {UPDATED_LABEL}
             </TonalChip>
 
             <div className="flex flex-col gap-4">
@@ -264,8 +266,10 @@ export function LandingPage({
                 <code className="font-mono text-[0.9em] rounded px-1.5 py-0.5 bg-[var(--t-surface-muted)] text-[var(--t-ink)]">
                   path:line
                 </code>
-                ), altered code quotes, and unbacked{" "}
-                <em>&ldquo;no other callers&rdquo;</em> claims. Run it as a
+                ), altered code quotes, unbacked{" "}
+                <em>&ldquo;no other callers&rdquo;</em> claims, and{" "}
+                <em>&ldquo;I sent the message / all tests passed&rdquo;</em>{" "}
+                action claims with zero tool calls behind them. Run it as a
                 Claude Code Stop hook or CLI to audit subagent handoff reports
                 and Codex CLI transcripts locally — zero LLM calls, zero
                 third-party runtime dependencies, no API key.
@@ -333,7 +337,7 @@ export function LandingPage({
                   </span>
                 </div>
                 <TonalChip tone="mint" className="text-[11px] px-2.5 py-0.5">
-                  0.60 ms median
+                  0.54 ms median
                 </TonalChip>
               </div>
 
@@ -387,7 +391,7 @@ export function LandingPage({
               <div className="flex flex-wrap items-center justify-between gap-2 pt-1 text-[12.5px] text-[var(--t-ink-muted)]">
                 <span>Silent on clean passes with --quiet-on-pass</span>
                 <ChevronLink href="#demo" className="text-[13px]">
-                  Explore all 4 outputs
+                  Explore all 5 outputs
                 </ChevronLink>
               </div>
             </SurfaceTile>
@@ -494,11 +498,11 @@ export function LandingPage({
           </SurfaceTile>
         </section>
 
-        {/* 3 Verification Pillars Bento */}
+        {/* 4 Verification Pillars Bento */}
         <section id="checks" className="flex flex-col gap-6">
           <div className="max-w-2xl">
             <TonalChip tone="blue" className="mb-3">
-              Three Deterministic Checks
+              Four Deterministic Checks
             </TonalChip>
             <h2 className="t-headline text-[28px] sm:text-[36px] mb-2">
               Every claim cross-checked against observed tool evidence
@@ -506,12 +510,12 @@ export function LandingPage({
             <p className="t-body text-[15px] text-[var(--t-ink-muted)]">
               Instead of grading prose with another model, handoff-verify
               extracts structured claims from the final turn and reconciles them
-              against file reads, edits, searches, command outputs, and
-              pagination cursors.
+              against file reads, edits, searches, command executions, MCP tool
+              calls, and pagination cursors.
             </p>
           </div>
 
-          <div className="grid grid-cols-1 lg:grid-cols-3 gap-5">
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-5">
             {VERIFICATION_PILLARS.map((pillar) => {
               const Icon =
                 PILLAR_ICONS[pillar.id as keyof typeof PILLAR_ICONS] ??
@@ -578,7 +582,7 @@ export function LandingPage({
           </div>
         </section>
 
-        {/* All 12 Finding Codes Reference */}
+        {/* All 14 Finding Codes Reference */}
         <section id="codes" className="flex flex-col gap-6">
           <div className="flex flex-col xl:flex-row xl:items-end justify-between gap-4">
             <div className="max-w-2xl">
@@ -586,7 +590,7 @@ export function LandingPage({
                 Stable Finding Codes
               </TonalChip>
               <h2 className="t-headline text-[28px] sm:text-[36px] mb-2">
-                All 12 deterministic finding codes
+                All 14 deterministic finding codes
               </h2>
               <p className="t-body text-[15px] text-[var(--t-ink-muted)]">
                 Every finding emits a stable code, severity, extracted claim,
@@ -837,10 +841,10 @@ export function LandingPage({
             </h2>
             <p className="t-body text-[15px] text-[var(--t-ink-muted)]">
               Measured on macOS (<code className="font-mono text-[0.9em]">arm64</code>,
-              Python 3.13.14) across the bundled 32-case seeded evaluation suite
-              (16 clean / 16 planted failures via{" "}
+              Python 3.13.14) across the bundled 44-case seeded evaluation suite
+              (22 clean / 22 planted failures via{" "}
               <code className="font-mono text-[0.9em]">handoff-verify eval</code>
-              ), synthetic multi-megabyte transcripts, and a real-world corpus.
+              ), synthetic multi-megabyte transcripts, and real-world corpora.
             </p>
           </div>
 
@@ -859,7 +863,7 @@ export function LandingPage({
                   Scaling & CLI wall-clock latency
                 </h3>
                 <TonalChip tone="neutral" className="font-mono text-[11px]">
-                  up to 94.7 MB/s
+                  up to 113.2 MB/s
                 </TonalChip>
               </div>
 
@@ -917,7 +921,7 @@ export function LandingPage({
                 <code className="font-mono text-[var(--t-ink-secondary)]">
                   uv run handoff-verify eval --format markdown
                 </code>
-                . The 32-case suite is a deterministic regression benchmark
+                . The 44-case suite is a deterministic regression benchmark
                 authored alongside the verifier, not a held-out production
                 corpus.
               </p>

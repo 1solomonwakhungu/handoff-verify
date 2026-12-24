@@ -10,7 +10,7 @@
     {
       "name": "handoff-verify",
       "source": "./",
-      "description": "Deterministic, zero-LLM verification of agent file pointers, verbatim code quotes, and search/pagination scope receipts."
+      "description": "Deterministic, zero-LLM verification of agent file pointers, verbatim code quotes, search/pagination scope receipts, and tool-backed action claims."
     }
   ]
 }

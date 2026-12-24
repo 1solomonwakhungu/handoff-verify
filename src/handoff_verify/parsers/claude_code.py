@@ -57,6 +57,7 @@ class _PendingToolCall:
     is_error: bool = False
     tool_use_result: Any = None
     has_result: bool = False
+    is_sidechain: bool = False
 
 
 def _extract_negative_globs(raw_input: dict[str, Any]) -> list[str]:
@@ -176,26 +177,39 @@ def parse_claude_code(
     last_assistant_msg_id: str | None = None
     seen_text_blocks_by_msg_id: dict[str, set[str]] = {}
     suppressed_orphan_warnings = 0
+    conv_records = 0
+    sidechain_records = 0
 
     for line_no, record in loaded.records:
         if transcript.cwd is None and isinstance(record.get("cwd"), str) and record["cwd"].strip():
             transcript.cwd = record["cwd"].strip()
 
         rec_type = record.get("type")
-        # Strictly process only `assistant` and `user` records; ignore side-channel blobs
-        # such as `api-request-blob`, `progress`, `system`, `summary`, `file-history-snapshot`.
-        if rec_type not in ("assistant", "user"):
+        # Strictly process `assistant`, `user`, and `attachment` task notifications;
+        # ignore side-channel blobs (`api-request-blob`, `progress`, `system`, `summary`, etc.).
+        if rec_type not in ("assistant", "user", "attachment"):
             continue
+
+        if rec_type in ("assistant", "user"):
+            conv_records += 1
+            if record.get("isSidechain") is True or (
+                isinstance(record.get("agentId"), str) and record["agentId"].strip()
+            ):
+                sidechain_records += 1
 
         timestamp = record.get("timestamp") if isinstance(record.get("timestamp"), str) else None
         message = record.get("message")
         tool_use_result = record.get("toolUseResult")
 
-        if not isinstance(message, dict):
+        if rec_type != "attachment" and not isinstance(message, dict):
             continue
 
-        content = message.get("content")
-        msg_id = message.get("id") if isinstance(message.get("id"), str) else None
+        content = message.get("content") if isinstance(message, dict) else None
+        msg_id = (
+            message.get("id")
+            if isinstance(message, dict) and isinstance(message.get("id"), str)
+            else None
+        )
 
         if rec_type == "assistant":
             text_parts: list[str] = []
@@ -224,6 +238,7 @@ def parse_claude_code(
                             tool_name=tool_name,
                             raw_input=raw_input,
                             timestamp=timestamp,
+                            is_sidechain=(record.get("isSidechain") is True),
                         )
                         pending_list.append(call)
                         pending_by_id[tool_id] = call
@@ -258,29 +273,82 @@ def parse_claude_code(
                         )
                         last_assistant_msg_id = msg_id
 
-        elif rec_type == "user" and isinstance(content, list):
-            for block in content:
-                if not isinstance(block, dict) or block.get("type") != "tool_result":
-                    continue
-                tool_use_id = safe_str(block.get("tool_use_id"))
-                call = pending_by_id.get(tool_use_id)
-                if call is None:
-                    if len(transcript.parse_warnings) < MAX_PARSE_WARNINGS:
-                        transcript.parse_warnings.append(
-                            f"Line {line_no}: orphan tool_result for tool_use_id={tool_use_id!r}"
-                        )
-                    else:
-                        suppressed_orphan_warnings += 1
-                    continue
-                call.raw_output = extract_text_content(block.get("content"))
-                call.is_error = bool(block.get("is_error", False))
-                call.tool_use_result = tool_use_result
-                call.has_result = True
+        elif rec_type in ("user", "attachment"):
+            note_texts: list[str] = []
+            if rec_type == "attachment":
+                att = record.get("attachment")
+                if isinstance(att, dict):
+                    prompt = att.get("prompt")
+                    if isinstance(prompt, str) and "<task-notification>" in prompt:
+                        note_texts.append(prompt)
+            elif isinstance(content, list):
+                for block in content:
+                    if not isinstance(block, dict):
+                        continue
+                    btype = block.get("type")
+                    if btype == "text" and isinstance(block.get("text"), str):
+                        if "<task-notification>" in block["text"]:
+                            note_texts.append(block["text"])
+                        continue
+                    if btype != "tool_result":
+                        continue
+                    tool_use_id = safe_str(block.get("tool_use_id"))
+                    call = pending_by_id.get(tool_use_id)
+                    if call is None:
+                        if len(transcript.parse_warnings) < MAX_PARSE_WARNINGS:
+                            transcript.parse_warnings.append(
+                                f"Line {line_no}: orphan tool_result for "
+                                f"tool_use_id={tool_use_id!r}"
+                            )
+                        else:
+                            suppressed_orphan_warnings += 1
+                        continue
+                    call.raw_output = extract_text_content(block.get("content"))
+                    call.is_error = bool(block.get("is_error", False))
+                    call.tool_use_result = tool_use_result
+                    call.has_result = True
+            elif isinstance(content, str) and "<task-notification>" in content:
+                note_texts.append(content)
+
+            for ntext in note_texts:
+                m_tid = re.search(r"<task-id>\s*([^<\s]+)\s*</task-id>", ntext)
+                m_tuid = re.search(r"<tool-use-id>\s*([^<\s]+)\s*</tool-use-id>", ntext)
+                m_of = re.search(r"<output-file>\s*([^<\s]+)\s*</output-file>", ntext)
+                m_st = re.search(r"<status>\s*([^<\s]+)\s*</status>", ntext, re.I)
+                m_ec = re.search(r"\(exit code\s+(-?\d+)\)", ntext, re.I)
+                m_res = re.search(r"<result>(.*?)</result>", ntext, re.DOTALL | re.I)
+                st_val = m_st.group(1).lower() if m_st else ""
+                ec_val = int(m_ec.group(1)) if m_ec else None
+                is_err = st_val in ("failed", "error", "killed", "stopped") or (
+                    ec_val is not None and ec_val != 0
+                )
+                pending_list.append(
+                    _PendingToolCall(
+                        event_index=len(pending_list),
+                        event_id=f"task_note_{len(pending_list)}",
+                        tool_name="TaskNotification",
+                        raw_input={
+                            "task_id": m_tid.group(1) if m_tid else "",
+                            "tool_use_id": m_tuid.group(1) if m_tuid else "",
+                            "output_file": m_of.group(1) if m_of else "",
+                            "status": st_val,
+                            "exit_code": ec_val,
+                            "result": m_res.group(1).strip() if m_res else "",
+                        },
+                        timestamp=timestamp,
+                        raw_output=ntext,
+                        is_error=is_err,
+                        has_result=True,
+                    )
+                )
 
     if suppressed_orphan_warnings:
         transcript.parse_warnings.append(
             f"... and {suppressed_orphan_warnings} additional orphan tool_result warnings"
         )
+
+    # Mark as subagent transcript ONLY when ALL conversation records are sidechain (R9-I1)
+    transcript.is_subagent = conv_records > 0 and sidechain_records == conv_records
 
     # Convert pending calls in chronological order into typed events
     for call in pending_list:
@@ -554,6 +622,7 @@ def _materialize_claude_event(transcript: ParsedTranscript, call: _PendingToolCa
             has_result=True,
             truncated=truncated,
             truncation_reason=trunc_reason,
+            is_sidechain=call.is_sidechain,
             command=command,
             cwd=transcript.cwd,
             stdout=stdout,

@@ -860,10 +860,14 @@ def _file_mentioned_in_commands_or_tools(
     transcript: ParsedTranscript,
     claimed_path: str,
     base_dirs: tuple[str, ...],
+    *,
+    text_blob: str | None = None,
 ) -> bool:
     """Return True if a completed command or tool output mentions the file path."""
     norm_c = normalize_path(claimed_path, base_dirs=base_dirs)
     if not norm_c:
+        return False
+    if text_blob is not None and norm_c not in text_blob:
         return False
     pattern = re.compile(r"(?:^|[\s`'\"(/:=])" + re.escape(norm_c) + r"(?:$|[\s`'\"):,;\r\n])")
     for cmd in transcript.commands:
@@ -1047,6 +1051,29 @@ def verify_pointers(
         | moved_dests
         | output_line_index.tool_observed_paths
     )
+    reads_by_base: dict[str, list[FileReadEvent]] = {}
+    for r in valid_reads:
+        rb = posixpath.basename(normalize_path(r.file_path, base_dirs=base_dirs))
+        reads_by_base.setdefault(rb, []).append(r)
+    edits_by_base: dict[str, list[FileEditEvent]] = {}
+    for e in valid_edits:
+        eb = posixpath.basename(normalize_path(e.file_path, base_dirs=base_dirs))
+        edits_by_base.setdefault(eb, []).append(e)
+    listed_by_base: dict[str, set[str]] = {}
+    for lp in all_listed_paths:
+        lb = posixpath.basename(normalize_path(lp, base_dirs=base_dirs))
+        listed_by_base.setdefault(lb, set()).add(lp)
+    cmd_tool_parts: list[str] = []
+    for cmd in transcript.commands:
+        if cmd.has_result and not cmd.is_error:
+            if cmd.command:
+                cmd_tool_parts.append(cmd.command)
+            if cmd.stdout:
+                cmd_tool_parts.append(cmd.stdout)
+    for ev in transcript.events:
+        if ev.has_result and not ev.is_error and ev.raw_output:
+            cmd_tool_parts.append(ev.raw_output)
+    cmd_text_blob = "\n".join(cmd_tool_parts)
 
     findings: list[Finding] = []
     live_file_cache: dict[Path, list[str] | None] = {}
@@ -1069,25 +1096,33 @@ def verify_pointers(
 
         claimed_path = claim.file_path
         norm_path = normalize_path(claimed_path, base_dirs=base_dirs)
+        norm_base = posixpath.basename(norm_path)
         c_start = claim.start_line
         c_end = claim.end_line if claim.end_line is not None else c_start
 
         reads = sorted(
-            _filter_matching_events(valid_reads, lambda r: r.file_path, claimed_path, base_dirs),
+            _filter_matching_events(
+                reads_by_base.get(norm_base, []), lambda r: r.file_path, claimed_path, base_dirs
+            ),
             key=lambda e: e.event_index,
         )
         edits = sorted(
             (
                 e
                 for e in _filter_matching_events(
-                    valid_edits, lambda e: e.file_path, claimed_path, base_dirs
+                    edits_by_base.get(norm_base, []),
+                    lambda e: e.file_path,
+                    claimed_path,
+                    base_dirs,
                 )
                 if not _is_foreign_shell_edit(e, norm_path, base_dirs)
             ),
             key=lambda e: e.event_index,
         )
         output_lines = output_line_index.matching_lines(claimed_path) if c_start else set()
-        in_searches = _file_in_path_set(claimed_path, all_listed_paths, base_dirs)
+        in_searches = _file_in_path_set(
+            claimed_path, listed_by_base.get(norm_base, set()), base_dirs
+        )
 
         # B4: For slash-less, line-less bare names (e.g. `app.config`, `res.json`, `docs.rs`),
         # require that the name matches an observed transcript path or an actual file in repo_root;
@@ -1099,7 +1134,9 @@ def verify_pointers(
             and not reads
             and not edits
             and not in_searches
-            and not _file_mentioned_in_commands_or_tools(transcript, claimed_path, base_dirs)
+            and not _file_mentioned_in_commands_or_tools(
+                transcript, claimed_path, base_dirs, text_blob=cmd_text_blob
+            )
         ):
             if repo_root is None:
                 continue
@@ -1145,7 +1182,9 @@ def verify_pointers(
             in_commands = (
                 False
                 if (reads or edits or in_searches)
-                else _file_mentioned_in_commands_or_tools(transcript, claimed_path, base_dirs)
+                else _file_mentioned_in_commands_or_tools(
+                    transcript, claimed_path, base_dirs, text_blob=cmd_text_blob
+                )
             )
             if not reads and not edits and not in_searches and not in_commands:
                 unread_fired = True

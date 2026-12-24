@@ -521,7 +521,7 @@ def test_cli_eval_json_repo_tilde_init_env_and_doctor_v2_empty_plugin_list(
     assert main(["eval", "--json"]) == 0
     eval_data = json.loads(capsys.readouterr().out)
     assert eval_data["passed_targets"] is True
-    assert eval_data["metrics"]["total"] == 32
+    assert eval_data["metrics"]["total"] == 44
 
     # 2. `check --repo ~/myrepo` expands tilde cleanly
     fake_home = tmp_path / "home"
@@ -584,7 +584,7 @@ def test_documented_finding_codes_match_verifier_source() -> None:
     actual_codes: set[str] = set()
     for py_file in verifiers_dir.glob("*.py"):
         actual_codes.update(code_re.findall(py_file.read_text(encoding="utf-8")))
-    assert len(actual_codes) == 12
+    assert len(actual_codes) == 14
 
     readme_text = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
     skill_text = (REPO_ROOT / "skills" / "handoff-verify" / "SKILL.md").read_text(encoding="utf-8")

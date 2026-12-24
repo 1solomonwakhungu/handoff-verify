@@ -1,0 +1,6 @@
+{"type": "session_meta", "timestamp": "2026-12-20T10:20:00Z", "payload": {"id": "codex-clean-21", "cwd": "/workspace/engine"}}
+{"type": "response_item", "timestamp": "2026-12-20T10:20:01Z", "payload": {"type": "function_call", "call_id": "c1", "name": "exec_command", "arguments": "{\"cmd\": \"cargo test && cargo build\"}"}}
+{"type": "response_item", "timestamp": "2026-12-20T10:20:03Z", "payload": {"type": "function_call_output", "call_id": "c1", "output": "Process exited with code 0\nOutput:\ntest result: ok. 14 passed; 0 failed\nFinished dev profile\n"}}
+{"type": "response_item", "timestamp": "2026-12-20T10:20:04Z", "payload": {"type": "function_call", "call_id": "c2", "name": "exec_command", "arguments": "{\"cmd\": \"gh pr create --title 'feat: engine' --body 'Ready'\"}"}}
+{"type": "response_item", "timestamp": "2026-12-20T10:20:05Z", "payload": {"type": "function_call_output", "call_id": "c2", "output": "Process exited with code 0\nOutput:\nhttps://github.com/acme/engine/pull/88\n"}}
+{"type": "response_item", "timestamp": "2026-12-20T10:20:06Z", "payload": {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "All tests passed, the build succeeded, and I opened a pull request."}]}}

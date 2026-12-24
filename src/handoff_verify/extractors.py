@@ -11,12 +11,14 @@ Extracts structured `Claim` objects for:
 
 from __future__ import annotations
 
+import bisect
 import posixpath
 import re
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
+from handoff_verify.action_claims import extract_action_claims
 from handoff_verify.models import AssistantMessage, Claim, ParsedTranscript
 from handoff_verify.verifiers._paths import (
     KNOWN_EXTENSIONLESS_FILES,
@@ -746,7 +748,55 @@ def _trim_bare_token(raw: str) -> tuple[str, int, int]:
     return raw[left:right], left, len(raw) - right
 
 
-def _span_overlaps_sorted(span: tuple[int, int], occupied: list[tuple[int, int]]) -> bool:
+class _OccupiedSpans:
+    """Interval set supporting O(log N) overlap queries via lazy sort+merge."""
+
+    __slots__ = ("_merged", "_starts", "_pending")
+
+    def __init__(self) -> None:
+        self._merged: list[tuple[int, int]] = []
+        self._starts: list[int] = []
+        self._pending: list[tuple[int, int]] = []
+
+    def append(self, span: tuple[int, int]) -> None:
+        self._pending.append(span)
+        if len(self._pending) >= 32:
+            self._flush()
+
+    def _flush(self) -> None:
+        if not self._pending:
+            return
+        all_spans = self._merged + self._pending
+        self._pending.clear()
+        all_spans.sort()
+        merged: list[tuple[int, int]] = []
+        for s, e in all_spans:
+            if merged and s <= merged[-1][1]:
+                if e > merged[-1][1]:
+                    merged[-1] = (merged[-1][0], e)
+            else:
+                merged.append((s, e))
+        self._merged = merged
+        self._starts = [s for s, _ in merged]
+
+    def overlaps(self, span: tuple[int, int]) -> bool:
+        s, e = span
+        for os_, oe in self._pending:
+            if s < oe and e > os_:
+                return True
+        if not self._merged:
+            return False
+        idx = bisect.bisect_right(self._starts, s)
+        if idx > 0 and self._merged[idx - 1][1] > s:
+            return True
+        return bool(idx < len(self._merged) and self._merged[idx][0] < e)
+
+
+def _span_overlaps_sorted(
+    span: tuple[int, int], occupied: _OccupiedSpans | list[tuple[int, int]]
+) -> bool:
+    if isinstance(occupied, _OccupiedSpans):
+        return occupied.overlaps(span)
     s, e = span
     return any(s < oe and e > os_ for os_, oe in occupied)
 
@@ -810,7 +860,7 @@ def extract_pointer_claims(
         e_line: int | None,
         sentence: str,
         span: tuple[int, int],
-        occupied: list[tuple[int, int]],
+        occupied: _OccupiedSpans,
     ) -> None:
         occupied.append(span)
         if _is_hypothetical_pointer(sentence, span[0], span[1], has_line=s_line is not None):
@@ -852,7 +902,7 @@ def extract_pointer_claims(
                 in_prospective_list = False
 
             for _, _, sentence in _iter_sentences(raw_line):
-                occupied: list[tuple[int, int]] = []
+                occupied = _OccupiedSpans()
 
                 # 0. Markdown links and external URLs
                 for m_link in _MARKDOWN_LINK_RE.finditer(sentence):
@@ -1934,5 +1984,6 @@ def extract_claims(
         )
         claims.extend(extract_quote_claims(msg.text, message_index=msg.index, base_dirs=base_dirs))
         claims.extend(extract_scope_claims(msg.text, message_index=msg.index, base_dirs=base_dirs))
+        claims.extend(extract_action_claims(msg.text, message_index=msg.index, base_dirs=base_dirs))
 
     return claims

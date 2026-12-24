@@ -12,7 +12,7 @@ from handoff_verify.models import (
     ScopeReceipt,
     VerificationReport,
 )
-from handoff_verify.verifiers import verify_pointers, verify_quotes, verify_scope
+from handoff_verify.verifiers import verify_actions, verify_pointers, verify_quotes, verify_scope
 
 
 def _dedupe_preserve_order(items: list[str]) -> list[str]:
@@ -119,6 +119,7 @@ def verify_transcript(
     findings.extend(verify_pointers(claims, transcript, repo_root=repo_root))
     findings.extend(verify_quotes(claims, transcript, repo_root=repo_root))
     findings.extend(verify_scope(claims, transcript, scope_receipt, repo_root=repo_root))
+    findings.extend(verify_actions(claims, transcript, repo_root=repo_root))
 
     passed = not any(
         f.severity == "error" or (strict and f.severity == "warning") for f in findings

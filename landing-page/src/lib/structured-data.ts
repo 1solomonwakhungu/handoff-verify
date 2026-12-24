@@ -15,7 +15,7 @@ export function buildSoftwareApplicationSchema(pageUrl: string = SITE_URL) {
     name: "handoff-verify",
     alternateName: "handoff-verify CLI",
     description:
-      "Deterministic, zero-LLM CLI and Claude Code Stop/SubagentStop hook that verifies AI agent claims, catches hallucinated path:line pointers, checks verbatim code quotes, and audits search/pagination scope receipts against Claude Code, Codex CLI, and generic JSONL transcripts.",
+      "Deterministic, zero-LLM CLI and Claude Code Stop/SubagentStop hook that verifies AI agent claims, catches hallucinated path:line pointers, checks verbatim code quotes, audits search/pagination scope receipts, and flags unbacked or failed action-completion claims against Claude Code, Codex CLI, and generic JSONL transcripts.",
     applicationCategory: "DeveloperApplication",
     applicationSubCategory: "AI Agent Transcript Verification",
     operatingSystem: "macOS, Linux, Windows",
@@ -44,10 +44,11 @@ export function buildSoftwareApplicationSchema(pageUrl: string = SITE_URL) {
       "Verify path:line, path:start-end, and #L10-L20 file pointers against Read offset/limit windows and post-edit line shifts",
       "Check inline and fenced verbatim code quotes against observed reads, edits, searches, and command output",
       "Audit absence and completeness claims ('no other callers', 'not used anywhere', 'reviewed all pages') against search roots, truncation limits, and unread pagination cursors",
+      "Flag unbacked action-completion claims ('message was sent', 'all tests passed', 'pushed to origin', 'deployed') when zero matching tool calls ran or every execution failed",
       "Zero LLM calls, deterministic read-only execution, no network requests, no API key required",
       "Claude Code Stop and SubagentStop hooks with stop_hook_active infinite-loop guard",
       "Codex CLI rollout transcript auditing and Generic JSONL schema support",
-      "12 stable finding codes with text, Markdown, and JSON schema_version 1.0 outputs",
+      "14 stable finding codes with text, Markdown, and JSON schema_version 1.0 outputs",
     ],
   };
 }
