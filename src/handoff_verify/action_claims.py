@@ -600,6 +600,8 @@ class ParsedShellSegment:
     active_subdir: str | None = None
     is_last_in_pipe: bool = True
     from_child_shell: bool = False
+    cwd_unknown: bool = False
+    has_outer_redirect: bool = False
 
 
 @dataclass(frozen=True)
@@ -613,6 +615,7 @@ class ParsedShellClause:
     is_last_clause: bool
     has_git_stash_mutation: bool = False
     has_outer_redirect: bool = False
+    raw_clause: str = ""
 
 
 def _strip_shell_comments(command: str) -> str:
@@ -1666,12 +1669,103 @@ def _split_top_level_semicolons(command: str) -> list[str]:
 _SHELL_VAR_NAME_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 _STANDALONE_VAR_ASSIGN_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)(\+?=)(.*)$", re.DOTALL)
 _FOR_LOOP_VAR_RE = re.compile(
-    r"^(?:(?:do|then|else|elif|!)\s+)*for\s+([A-Za-z_][A-Za-z0-9_]*)\s+in\b"
+    r"^(?:(?:do|then|else|elif|!)\s+)*(?:for|select)\s+([A-Za-z_][A-Za-z0-9_]*)\s+in\b"
+)
+_INLINE_VAR_MUT_RE = re.compile(
+    r"(?:(?<![A-Za-z0-9_-])([A-Za-z_][A-Za-z0-9_]*)\+?=|"
+    r"\$\{([A-Za-z_][A-Za-z0-9_]*):?=|"
+    r"\b(?:for|select)\s+([A-Za-z_][A-Za-z0-9_]*)\s+in\b)"
 )
 _MAX_SHELL_VARS = 64
 _MAX_SHELL_VAR_LEN = 1024
 _MAX_EXPANDED_SEG_LEN = 32_768
 _START_PWD_SENTINEL = "\x00START_PWD"
+
+
+def _strip_single_quoted_spans(text: str) -> str:
+    """Replace `'...'` spans with spaces (outside double quotes) in O(N) for mutation scans."""
+    if "'" not in text:
+        return text
+    out: list[str] = []
+    in_sq = False
+    in_dq = False
+    escaped = False
+    for ch in text:
+        if escaped:
+            out.append(ch)
+            escaped = False
+            continue
+        if ch == "\\" and not in_sq:
+            out.append(ch)
+            escaped = True
+            continue
+        if ch == "'" and not in_dq:
+            in_sq = not in_sq
+            out.append(" ")
+            continue
+        if ch == '"' and not in_sq:
+            in_dq = not in_dq
+            out.append(ch)
+            continue
+        out.append(" " if in_sq else ch)
+    return "".join(out)
+
+
+def _invalidate_inline_var_mutations(text: str, shell_vars: dict[str, str]) -> None:
+    """Invalidate vars assigned inside inline blocks (`f(){ F=...; }`, `case`, `${F:=...}`)."""
+    if not shell_vars:
+        return
+    scan = _strip_single_quoted_spans(text)
+    for m in _INLINE_VAR_MUT_RE.finditer(scan):
+        v = m.group(1) or m.group(2) or m.group(3)
+        if v:
+            shell_vars.pop(v, None)
+
+
+def _has_unquoted_gt(text: str) -> bool:
+    """Return True if `text` contains an unquoted `>` outside `'...'` and `\"...\"`."""
+    if ">" not in text:
+        return False
+    in_sq = False
+    in_dq = False
+    escaped = False
+    for ch in text:
+        if escaped:
+            escaped = False
+            continue
+        if ch == "\\" and not in_sq:
+            escaped = True
+            continue
+        if ch == "'" and not in_dq:
+            in_sq = not in_sq
+            continue
+        if ch == '"' and not in_sq:
+            in_dq = not in_dq
+            continue
+        if not in_sq and not in_dq and ch == ">":
+            return True
+    return False
+
+
+def _mark_outer_redirect_segs(segs: list[ParsedShellSegment]) -> list[ParsedShellSegment]:
+    return [
+        ParsedShellSegment(
+            raw_segment=s.raw_segment,
+            tokens=s.tokens,
+            prog=s.prog,
+            args=s.args,
+            categories=s.categories,
+            core_sig=s.core_sig,
+            is_dry_run=s.is_dry_run,
+            is_noop=s.is_noop,
+            active_subdir=s.active_subdir,
+            is_last_in_pipe=s.is_last_in_pipe,
+            from_child_shell=s.from_child_shell,
+            cwd_unknown=s.cwd_unknown,
+            has_outer_redirect=True,
+        )
+        for s in segs
+    ]
 
 
 def _split_raw_shell_words(text: str) -> list[str]:
@@ -1866,7 +1960,8 @@ def _invalidate_vars_from_mutating_builtin(
             if w.startswith(("<", ">")):
                 break
             if w.startswith("-"):
-                if w in ("-p", "-d", "-n", "-N", "-t", "-u", "-a", "-i", "-C", "-c", "-O", "-s"):
+                # Note: `-a` in `read -a ARR` takes the variable name itself, so do NOT skip it!
+                if w in ("-p", "-d", "-n", "-N", "-t", "-u", "-i", "-C", "-c", "-O", "-s"):
                     skip_next = True
                 continue
             if _SHELL_VAR_NAME_RE.fullmatch(w):
@@ -2095,10 +2190,23 @@ def _parse_single_pipe_segment(
     is_whole_subshell = (stripped.startswith("(") and stripped.endswith(")")) or (
         stripped.startswith("{") and stripped.endswith("}")
     )
-    if is_whole_subshell and inner_bodies:
+    is_redir_subshell = (
+        stripped.startswith(("(", "{"))
+        and not is_whole_subshell
+        and bool(inner_bodies)
+        and inner_bodies[0] != stripped
+    )
+    if (is_whole_subshell or is_redir_subshell) and inner_bodies:
+        if is_redir_subshell:
+            pos_in = stripped.find(inner_bodies[0])
+            tail_after = stripped[pos_in + len(inner_bodies[0]) + 1 :] if pos_in >= 0 else ""
+        else:
+            tail_after = ""
+        has_outer = _has_unquoted_gt(tail_after)
         for body in inner_bodies:
             for clause in parse_shell_clauses(body, _depth=depth + 1, _env=child_env):
-                out.extend(clause.segments)
+                seg_list = list(clause.segments)
+                out.extend(_mark_outer_redirect_segs(seg_list) if has_outer else seg_list)
         return out
 
     for body in inner_bodies:
@@ -2131,6 +2239,7 @@ def _parse_single_pipe_segment(
     if not tokens:
         return out
 
+    seg_has_outer_redir = _has_unquoted_gt(raw_seg)
     base = posixpath.basename(tokens[0]).lower()
     # Recurse into `bash -lc '...'`, `eval "..."`, `ssh host '...'` (bounded to O(N))
     if (
@@ -2140,13 +2249,15 @@ def _parse_single_pipe_segment(
         and len(tokens[2]) <= _MAX_EXPANDED_SEG_LEN
     ):
         for clause in parse_shell_clauses(tokens[2], _depth=depth + 1, _env=child_env):
-            out.extend(clause.segments)
+            seg_list = list(clause.segments)
+            out.extend(_mark_outer_redirect_segs(seg_list) if seg_has_outer_redir else seg_list)
         return out
     if base == "eval" and len(tokens) >= 2:
         eval_body = " ".join(tokens[1:])
         if len(eval_body) <= _MAX_EXPANDED_SEG_LEN:
             for clause in parse_shell_clauses(eval_body, _depth=depth + 1, _env=child_env):
-                out.extend(clause.segments)
+                seg_list = list(clause.segments)
+                out.extend(_mark_outer_redirect_segs(seg_list) if seg_has_outer_redir else seg_list)
             return out
     if base == "ssh" and len(tokens) >= 3:
         s_idx = _skip_wrapper_flags(
@@ -2156,7 +2267,10 @@ def _parse_single_pipe_segment(
             remote_cmd = " ".join(tokens[s_idx + 1 :])
             if len(remote_cmd) <= _MAX_EXPANDED_SEG_LEN:
                 for clause in parse_shell_clauses(remote_cmd, _depth=depth + 1):
-                    out.extend(clause.segments)
+                    seg_list = list(clause.segments)
+                    out.extend(
+                        _mark_outer_redirect_segs(seg_list) if seg_has_outer_redir else seg_list
+                    )
                 return out
 
     cats, is_dry_run, is_noop = _classify_unwrapped_tokens(
@@ -2179,6 +2293,7 @@ def _parse_single_pipe_segment(
             active_subdir=active_subdir,
             is_last_in_pipe=is_last_in_pipe,
             from_child_shell=(depth > 0),
+            cwd_unknown=cwd_unknown,
         )
     )
     return out
@@ -2215,7 +2330,7 @@ def parse_shell_clauses(
             if hw in ("then", "else", "elif", "do", "!"):
                 wi += 1
                 continue
-            if hw in ("if", "for", "while", "until", "case"):
+            if hw in ("if", "for", "select", "while", "until", "case"):
                 control_block_depth += 1
                 wi += 1
                 continue
@@ -2229,16 +2344,29 @@ def parse_shell_clauses(
             control_block_depth = max(0, control_block_depth - (brace_closes - brace_opens))
 
         # Unwrap leading shell control keywords before subshell/group (`do (cd $r; gh ...)`)
+        orig_trimmed_clause = trimmed_clause
         trimmed_clause = re.sub(r"^(?:(?:do|then|else|!)\s+)+(?=[({])", "", trimmed_clause)
         clause_depth = _depth
         has_outer_redirect = False
+        # Catch trailing redirects on `done > file`, `fi > file`, `esac > file`, `} > file`!
+        if (
+            raw_head_words
+            and raw_head_words[0] in ("fi", "done", "esac", "}")
+            and _has_unquoted_gt(orig_trimmed_clause)
+        ):
+            has_outer_redirect = True
         # Strip `(a; b) > log 2>&1` ONCE, then strip nested `(((pytest)))` in O(N) total time
         if trimmed_clause.startswith("("):
             clause_depth = max(clause_depth, 1)
         if trimmed_clause.startswith(("(", "{")) and not trimmed_clause.endswith((")", "}")):
             inner_list = _extract_subshell_and_substitution_bodies(trimmed_clause)
             if inner_list and inner_list[0] != trimmed_clause:
-                has_outer_redirect = ">" in trimmed_clause[len(inner_list[0]) :]
+                pos_in = trimmed_clause.find(inner_list[0])
+                tail_after = (
+                    trimmed_clause[pos_in + len(inner_list[0]) + 1 :] if pos_in >= 0 else ""
+                )
+                if _has_unquoted_gt(tail_after):
+                    has_outer_redirect = True
                 trimmed_clause = inner_list[0]
         while (trimmed_clause.startswith("(") and trimmed_clause.endswith(")")) or (
             trimmed_clause.startswith("{") and trimmed_clause.endswith("}")
@@ -2266,11 +2394,21 @@ def parse_shell_clauses(
                                 is_last_clause=sub_cl.is_last_clause,
                                 has_git_stash_mutation=sub_cl.has_git_stash_mutation,
                                 has_outer_redirect=True,
+                                raw_clause=orig_trimmed_clause,
                             )
                         clauses.append(sub_cl)
                     if brace_opens > brace_closes:
                         control_block_depth += brace_opens - brace_closes
                     continue
+
+        # Detect single-line function/case/block definitions mutating variables (`f(){ F=...; }`).
+        if re.match(
+            r"^(?:function\s+[A-Za-z_][A-Za-z0-9_]*\s*(?:\(\s*\))?\s*\{|"
+            r"[A-Za-z_][A-Za-z0-9_]*\s*\(\s*\)\s*\{|"
+            r"case\b)",
+            orig_trimmed_clause,
+        ):
+            _invalidate_inline_var_mutations(orig_trimmed_clause, shell_vars)
 
         and_parts = _split_shell_segments(trimmed_clause, ("&&",))
         has_and = len(and_parts) > 1
@@ -2307,6 +2445,7 @@ def parse_shell_clauses(
                     _invalidate_vars_from_mutating_builtin(
                         _split_raw_shell_words(p_seg), shell_vars
                     )
+                    _invalidate_inline_var_mutations(p_seg, shell_vars)
                     parsed = _parse_single_pipe_segment(
                         p_seg,
                         depth=clause_depth,
@@ -2368,6 +2507,21 @@ def parse_shell_clauses(
                     is_last_clause=(idx == total - 1),
                     has_git_stash_mutation=has_stash,
                     has_outer_redirect=has_outer_redirect,
+                    raw_clause=orig_trimmed_clause,
+                )
+            )
+        elif has_outer_redirect:
+            # Keep closing clause (`done > b.py`, `fi > b.py`) so delta checks see outer redirects.
+            clauses.append(
+                ParsedShellClause(
+                    segments=(),
+                    has_and_chain=False,
+                    has_or_chain=False,
+                    has_pipe=False,
+                    is_last_clause=(idx == total - 1),
+                    has_git_stash_mutation=False,
+                    has_outer_redirect=True,
+                    raw_clause=orig_trimmed_clause,
                 )
             )
     return clauses
