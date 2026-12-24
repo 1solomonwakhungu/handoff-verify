@@ -9153,12 +9153,13 @@ class _ActionEvidenceIndex:
                     val_s = raw_v.strip("'\"")
                     skip_var_vals.setdefault(k_e, set()).add(val_s)
                     is_pp = k_e == "PYTHONPATH"
-                    # R12-NB1: Skip values that cannot escape ANY extract dir (e.g. `A0=src/x0`),
-                    # keeping N distinct dirs + N relative env assignments strictly O(N)!
+                    # R12-NB1 / R13-B3: Strip inner quotes before checking if `val_s` could
+                    # reference paths outside an extract dir (catches `--rootdir="/repo"`, etc.).
+                    val_unq = val_s.replace("'", "").replace('"', "")
                     if (
-                        any(tok in val_s for tok in ("~", "..", "$", "`", "@", "{"))
-                        or val_s.startswith("/")
-                        or bool(re.search(r"(?:^|[\s:=,]|-[a-zA-Z])/", val_s))
+                        any(tok in val_unq for tok in ("~", "..", "$", "`", "@", "{"))
+                        or val_unq.startswith("/")
+                        or bool(re.search(r"(?:^|[\s:=,]|-[a-zA-Z])/", val_unq))
                     ):
                         path_env_val_to_vars.setdefault((is_pp, val_s), set()).add(k_e)
 
@@ -9703,7 +9704,12 @@ class _ActionEvidenceIndex:
                             ):
                                 lint_proven_clean = True
                     is_archive_mut = False
-                    if cat == "test_run" and seg_st == "failed" and latest_extract_by_dir:
+                    if (
+                        cat == "test_run"
+                        and seg_st == "failed"
+                        and latest_extract_by_dir
+                        and not seg.cwd_in_compound
+                    ):
                         seg_sub = _norm_archive_var(seg.active_subdir or "")
                         if seg_sub:
                             matched_ex = latest_extract_by_dir.get(seg_sub)
