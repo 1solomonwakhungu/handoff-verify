@@ -8975,3 +8975,62 @@ def test_issue_23_opus_r16_b2_and_nb1_hash_in_param_exp_and_multiline_subshell()
                 _bash_call(cmd, "1 failed, 5 passed", exit_code=1),
             ],
         ) == [("ACTION_EXECUTION_FAILED", "test_run")], f"R16-B2/NB1 missed failure: {cmd!r}"
+
+
+def test_issue_23_opus_r17_b1_b2_nb2_arith_shift_eof_paren_and_param_heredoc() -> None:
+    """Opus R17 B1, B2, NB2: `$((1<<N))`, `EOF)"` fallback, exact-EOF priority, `${x#*<<EOF}`."""
+    from handoff_verify.parsers._common import _strip_heredocs
+
+    cases = [
+        # B1: quoted/unquoted arithmetic shifts are NOT heredocs
+        'echo "$((1<<N))"\npytest -q',
+        'for i in 1 2; do echo "$((1<<i))"; done\npytest -q',
+        'FLAGS="$(( A << B ))"\npytest -q',
+        "((1<<N))\npytest -q",
+        # B2: `EOF)"` fallback terminator inside `$(...)`
+        "git commit -m \"$(cat <<'EOF'\nfix: rows\nEOF)\" && pytest -q",
+        'git commit -m "$(cat <<EOF\nfix: don\'t drop\nEOF)" && pytest -q',
+        "git commit -m \"$(cat <<'EOF'\nfix: rows\nEOF)\"\npytest -q",
+        # NB2: `${x#*<<EOF}` and backtick comment `` `ls # <<EOF` `` are NOT heredocs
+        "echo ${x#*<<EOF}\npytest -q",
+        "echo `ls # <<EOF`\npytest -q",
+    ]
+    for cmd in cases:
+        assert (
+            _run_claude_jsonl("All tests passed.", [_bash_call(cmd, "6 passed in 0.5s")]) == []
+        ), f"R17 passing false alarm: {cmd!r}"
+        assert _run_claude_jsonl(
+            "All tests passed.",
+            [
+                _bash_call("npm test", "5 passing"),
+                _bash_call(cmd, "1 failed, 5 passed", exit_code=1),
+            ],
+        ) == [("ACTION_EXECUTION_FAILED", "test_run")], f"R17 missed failure: {cmd!r}"
+
+    # B1 file creation after `$((1<<N))`
+    assert (
+        _run_claude_jsonl(
+            "I created `src/a.py`.",
+            [_bash_call('echo "$((1<<N))"\necho hi > src/a.py', "")],
+        )
+        == []
+    )
+    # B2 git push after `EOF)"`
+    assert (
+        _run_claude_jsonl(
+            "I pushed the branch to origin.",
+            [
+                _bash_call(
+                    "git commit -m \"$(cat <<'EOF'\nfix: rows\nEOF)\" && git push origin feat",
+                    "[feat abc1234] fix\nTo origin\n   aaa..abc1234  feat -> feat",
+                )
+            ],
+        )
+        == []
+    )
+    # Exact `EOF` line must win over earlier `EOF)` inside body text (matches bash 3.2 & 5.3)
+    both_cmd = "git commit -m \"$(cat <<'EOF'\na\nEOF)\nb\nEOF\n)\" && pytest -q"
+    clean_b, hdocs_b = _strip_heredocs(both_cmd)
+    assert len(hdocs_b) == 1
+    assert hdocs_b[0][1] == "a\nEOF)\nb"
+    assert "pytest -q" in clean_b
