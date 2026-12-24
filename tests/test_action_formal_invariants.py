@@ -1744,6 +1744,26 @@ def test_invariant_9_ci_format_space_generator() -> None:
                 _make_transcript("CI is green.", [ok_prev, _ce(1, gh_cmd, line_sp)])
             ) == ["ACTION_EXECUTION_FAILED"], f"Joined space-sep missed fail: {line_sp!r}"
             generated += 2
+    for st_enum, exp_err in (
+        ("STARTUP_FAILURE", "ACTION_EXECUTION_FAILED"),
+        ("ACTION_REQUIRED", "ACTION_EXECUTION_FAILED"),
+        ("TIMED_OUT", "ACTION_EXECUTION_FAILED"),
+        ("CANCELLED", "ACTION_EXECUTION_FAILED"),
+        ("WAITING", "UNBACKED_ACTION_CLAIM"),
+        ("REQUESTED", "UNBACKED_ACTION_CLAIM"),
+        ("EXPECTED", "UNBACKED_ACTION_CLAIM"),
+        ("STALE", "UNBACKED_ACTION_CLAIM"),
+    ):
+        for ln_e in (
+            f"Unit Tests: {st_enum} Lint: SUCCESS",
+            f"Unit Tests={st_enum} Lint=SUCCESS",
+            f"Unit Tests {st_enum}, Lint SUCCESS",
+            f"Unit Tests {st_enum} | Lint SUCCESS",
+        ):
+            assert _action_finding_codes(
+                _make_transcript("CI is green.", [_ce(0, gh_cmd, ln_e)])
+            ) == [exp_err], f"Enum splitter missed: {ln_e!r}"
+            generated += 1
 
     # R13-B3: `gh run list` with title/branch/number/id/sha alongside workflowName
     rl_matrix = [

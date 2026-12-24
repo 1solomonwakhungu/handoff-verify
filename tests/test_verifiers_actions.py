@@ -3862,3 +3862,224 @@ def test_r15_b1_to_b5_and_important_regressions() -> None:
             final_text="All CI checks are green.",
         )
         assert [f.code for f in verify_transcript(tr).findings] == [], f"R15 WF FP: {clean_wf!r}"
+
+
+def test_r16_b1_to_b5_and_i1_to_i4_regressions() -> None:
+    """R16 regressions: constant-target loop dedupe (`while read`, derived var, counter, `cd`),
+    exact `.title` line skip (never when `--jq` omits `.title`), WebFetch contraction masking +
+    negated/conditional failures + quoted statuses + linear hyphen perf, `gh api /actions/runs`
+    history + `/logs` + REST `null`, `STALE` pending, full enum splitters, and O(N) echo headers."""
+    import time
+
+    ok_prev = _bash_call(
+        "gh pr checks 5", "build\tpass\t1m\thttps://github.com/o/r/actions/runs/1/job/1"
+    )
+    r_url = "https://github.com/o/r/actions/runs/{r}/job/1"
+    fk_url = f"build\tfail\t1m\t{r_url.format(r=1)}\nbuild\tpass\t1m\t{r_url.format(r=2)}"
+    pk_url = f"build\tpending\t1m\t{r_url.format(r=1)}\nbuild\tpass\t1m\t{r_url.format(r=2)}"
+    fk_nourl = "CodeRabbit\tfail\t0\t\tRate limited\nCodeRabbit\tpass\t0\t\tDone"
+    pk_nourl = "CodeRabbit\tpending\t0\t\tRunning\nCodeRabbit\tpass\t0\t\tDone"
+
+    # B1: Non-constant multi-PR loops MUST NOT dedupe (fail/pending with or without URLs)
+    multi_pr_loops = (
+        "gh pr list --json number -q '.[].number' | while read -r n; do gh pr checks \"$n\"; done",
+        'while read -r pr; do\n  gh pr checks "$pr"\ndone < prs.txt',
+        "for b in a b; do n=$(gh pr view $b --json number -q .number); gh pr checks $n; done",
+        "i=1; while [ $i -le 2 ]; do gh pr checks $i; i=$((i+1)); done",
+        "for i in 0 1; do gh pr checks ${prs[i]}; done",
+        "for d in a b; do\n  cd ../$d\n  gh pr checks\ndone",
+    )
+    for lcmd in multi_pr_loops:
+        for out_f in (fk_url, fk_nourl):
+            assert _run_claude_jsonl(
+                "All CI checks are green.", [ok_prev, _bash_call(lcmd, out_f)]
+            ) == [("ACTION_EXECUTION_FAILED", "test_run")], f"R16-B1 missed fail: {lcmd!r}"
+        for out_p in (pk_url, pk_nourl):
+            assert _run_claude_jsonl("All CI checks are green.", [_bash_call(lcmd, out_p)]) == [
+                ("UNBACKED_ACTION_CLAIM", "test_run")
+            ], f"R16-B1 missed pending: {lcmd!r}"
+
+    # B2 + I4: `--json title` without `.title` in `--jq` NEVER skips line 0; `.state, .title` skips
+    t0_cmd = (
+        "gh pr view 3 --json title,statusCheckRollup "
+        "--jq '.statusCheckRollup[]|\"\\(.name): \\(.conclusion) \\(.detailsUrl)\"'"
+    )
+    for line0 in (
+        "build: FAILURE https://github.com/o/r/actions/runs/1/job/2",
+        "build: ❌ FAILURE",
+        "build: FAILURE - required",
+        "build: FAILURE [CI]",
+        "build: COMPLETED -> FAILURE",
+    ):
+        assert _run_claude_jsonl(
+            "All CI checks are green.",
+            [ok_prev, _bash_call(t0_cmd, f"{line0}\nlint: SUCCESS https://x/3")],
+        ) == [("ACTION_EXECUTION_FAILED", "test_run")], f"R16-B2 dropped line0: {line0!r}"
+
+    st_title_cmd = (
+        "gh pr view 3 --json title,state,statusCheckRollup "
+        "--jq '.state, .title, (.statusCheckRollup[]|\"\\(.name): \\(.conclusion)\")'"
+    )
+    for title_ln in (
+        "add retry on failure, notify on success",
+        "Handle failure | report success",
+    ):
+        assert (
+            _run_claude_jsonl(
+                "All CI checks are green.",
+                [_bash_call(st_title_cmd, f"OPEN\n{title_ln}\nbuild: SUCCESS\nlint: SUCCESS")],
+            )
+            == []
+        ), f"R16-I4 title flagged: {title_ln!r}"
+
+    # B3 + B4 + WebFetch quoted statuses + linear hyphen perf
+    wf_url = "https://github.com/o/r/actions/runs/1"
+    for bad_wf in (
+        "Here's the summary: the workflow run failed. Here's what broke.",
+        "I can't see logs. The workflow run failed. I don't know why.",
+        "The run's summary shows 2 jobs failed in the author's PR.",
+        "The status is `failure`.",
+        'The workflow run "CI" failed.',
+        "**Status**: Timed out",
+    ):
+        tr = ParsedTranscript(
+            source_format="claude_code",
+            events=[
+                CommandEvent(
+                    event_index=0,
+                    tool_name="Bash",
+                    command="gh pr checks 5",
+                    stdout="build\tpass\t1m\thttps://github.com/o/r/actions/runs/1/job/1",
+                    exit_code=0,
+                ),
+                ToolEvent(
+                    event_index=1,
+                    tool_name="WebFetch",
+                    raw_input={"url": wf_url},
+                    raw_output=bad_wf,
+                    has_result=True,
+                ),
+            ],
+            final_text="All CI checks are green.",
+        )
+        assert [f.code for f in verify_transcript(tr).findings] == ["ACTION_EXECUTION_FAILED"], (
+            f"R16-B3 missed WF fail: {bad_wf!r}"
+        )
+
+    for ok_wf in (
+        "The workflow run completed successfully. It fixes the case where the build failed.",
+        "No build failed. All jobs passed.",
+        "If the build failed you would see an error. The run succeeded.",
+    ):
+        tr = ParsedTranscript(
+            source_format="claude_code",
+            events=[
+                ToolEvent(
+                    event_index=0,
+                    tool_name="WebFetch",
+                    raw_input={"url": wf_url},
+                    raw_output=ok_wf,
+                    has_result=True,
+                )
+            ],
+            final_text="All CI checks are green.",
+        )
+        assert [f.code for f in verify_transcript(tr).findings] == [], f"R16-B4 WF FP: {ok_wf!r}"
+
+    t0 = time.perf_counter()
+    tr_perf = ParsedTranscript(
+        source_format="claude_code",
+        events=[
+            ToolEvent(
+                event_index=0,
+                tool_name="WebFetch",
+                raw_input={"url": wf_url},
+                raw_output="a-" * 25000,
+                has_result=True,
+            )
+        ],
+        final_text="All CI checks are green.",
+    )
+    verify_transcript(tr_perf)
+    assert (time.perf_counter() - t0) < 0.2
+
+    # B5 + REST null: `gh api .../actions/runs` history, `/logs` ignored, REST `null` pending
+    assert (
+        _run_claude_jsonl(
+            "All CI checks are green.",
+            [
+                ok_prev,
+                _bash_call(
+                    "gh api repos/o/r/actions/runs "
+                    "--jq '.workflow_runs[]|\"\\(.name) \\(.conclusion)\"'",
+                    "CI success\nCI failure",
+                ),
+            ],
+        )
+        == []
+    )
+    assert (
+        _run_claude_jsonl(
+            "All CI checks are green.",
+            [
+                ok_prev,
+                _bash_call(
+                    "gh api repos/o/r/actions/runs/12/logs",
+                    "tests: 3 passed\nretry on failure\nlint: ok",
+                ),
+            ],
+        )
+        == []
+    )
+    assert _run_claude_jsonl(
+        "All CI checks are green.",
+        [
+            _bash_call(
+                "gh api repos/o/r/commits/x/check-runs "
+                "--jq '.check_runs[]|\"\\(.name): \\(.conclusion)\"'",
+                "build: null\nlint: success",
+            )
+        ],
+    ) == [("UNBACKED_ACTION_CLAIM", "test_run")]
+
+    # I1 + I2 + I3: Echo header 60 adjacent vars O(N), full enum splitters, STALE -> pending
+    adj_vars = "".join(f"${{V{i}}}" for i in range(60))
+    t1 = time.perf_counter()
+    _run_claude_jsonl(
+        "All CI checks are green.",
+        [
+            _bash_call(
+                f'echo "{adj_vars}:"; gh pr view 3 --json statusCheckRollup --jq ".x"',
+                f"https://example.com/{'x' * 150}:\nbuild: SUCCESS",
+            )
+        ],
+    )
+    assert (time.perf_counter() - t1) < 0.1
+
+    assert _run_claude_jsonl(
+        "All CI checks are green.",
+        [
+            _bash_call(
+                "gh pr view 3 --json statusCheckRollup --jq '.x'",
+                "build: STALE",
+            )
+        ],
+    ) == [("UNBACKED_ACTION_CLAIM", "test_run")]
+
+    for enum_tok, exp_code in (
+        ("STARTUP_FAILURE", "ACTION_EXECUTION_FAILED"),
+        ("ACTION_REQUIRED", "ACTION_EXECUTION_FAILED"),
+        ("WAITING", "UNBACKED_ACTION_CLAIM"),
+        ("REQUESTED", "UNBACKED_ACTION_CLAIM"),
+        ("EXPECTED", "UNBACKED_ACTION_CLAIM"),
+    ):
+        for line in (
+            f"Unit Tests: {enum_tok} Lint: SUCCESS",
+            f"Unit Tests={enum_tok} Lint=SUCCESS",
+            f"Unit Tests {enum_tok}, Lint SUCCESS",
+            f"Unit Tests {enum_tok} | Lint SUCCESS",
+        ):
+            assert _run_claude_jsonl(
+                "All CI checks are green.",
+                [_bash_call("gh pr view 3 --json statusCheckRollup --jq '.x'", line)],
+            ) == [(exp_code, "test_run")], f"R16-I2 enum missed: {line!r}"
