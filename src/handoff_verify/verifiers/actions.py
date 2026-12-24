@@ -5052,6 +5052,77 @@ def _classify_structured_line(
     return "none"
 
 
+def _preprocess_wf_tables(text: str) -> str:
+    """Strip markdown table headers, zero-count failure metric rows (`| Failed | 0 |`), and
+    superseded earlier rows of `Attempt` tables before WebFetch prose/fallback scanning (R24-B2)."""
+    if "|" not in text:
+        return text
+    lines = text.splitlines()
+    sep_re = re.compile(
+        r"^\s*(?:>\s*|[-*]\s+)?\|?(?:[\s:-]*-{2,}[\s:-]*\|)+[\s:-]*(?:-{2,}[\s:-]*)?\|?\s*$"
+    )
+    zero_metric_re = re.compile(
+        r"^\s*(?:>\s*|[-*]\s+)?\|?\s*(?:failed|failures?|cancell?ed|timed\s+out|errors?)\s*\|\s*0\s*\|?\s*$",
+        re.I,
+    )
+    out: list[str] = []
+    i = 0
+    n = len(lines)
+    while i < n:
+        ln = lines[i]
+        # Detect table header directly above a `---|---` separator line
+        if i + 1 < n and "|" in ln and sep_re.match(lines[i + 1]):
+            stripped_h = re.sub(r"^\s*(?:>\s*|[-*]\s+)?", "", ln).strip().strip("|")
+            hdr_cells = [c.strip().lower() for c in stripped_h.split("|")]
+            # Collect the full table body (all consecutive lines containing `|`)
+            j = i + 2
+            body_lines: list[str] = []
+            while j < n and "|" in lines[j] and lines[j].strip():
+                body_lines.append(lines[j])
+                j += 1
+            # Keep 2-cell `| Status/Conclusion/Result | Failed |` ONLY if not a metric table
+            is_kv_status = (
+                len(hdr_cells) == 2
+                and hdr_cells[0] in ("status", "conclusion", "result", "overall")
+                and not (body_lines and re.search(r"\|\s*\d+\s*\|?\s*$", body_lines[0]))
+            )
+            if is_kv_status:
+                out.append(ln)
+            is_attempt_tbl = any("attempt" in c for c in hdr_cells)
+            if is_attempt_tbl and body_lines:
+                # Keep only the latest row per job (or last row if 2-col Attempt|Status)
+                # when a later attempt succeeded!
+                has_later_ok = any(
+                    re.search(r"\b(?:success|succeeded|pass(?:ed)?|ok)\b", bl, re.I)
+                    for bl in body_lines[1:]
+                )
+                if has_later_ok:
+                    # Drop superseded earlier attempt rows whose status was fail/cancelled
+                    last_ok_idx = max(
+                        idx_b
+                        for idx_b, bl in enumerate(body_lines)
+                        if re.search(r"\b(?:success|succeeded|pass(?:ed)?|ok)\b", bl, re.I)
+                    )
+                    for idx_b, bl in enumerate(body_lines):
+                        if idx_b < last_ok_idx:
+                            continue
+                        if not zero_metric_re.match(bl):
+                            out.append(bl)
+                    i = j
+                    continue
+            for bl in body_lines:
+                if not zero_metric_re.match(bl):
+                    out.append(bl)
+            i = j
+            continue
+        if zero_metric_re.match(ln):
+            i += 1
+            continue
+        out.append(ln)
+        i += 1
+    return "\n".join(out)
+
+
 def _classify_ci_output(
     out: str,
     *,
@@ -6519,8 +6590,9 @@ class _ActionEvidenceIndex:
                         # unwrapping quoted statuses ONLY after status/conclusion/result/marked/as
                         # (so `The commit title is "failure"` stays masked!).
                         wf_sample = ev.raw_output[:20000]
+                        wf_clean_tbl = _preprocess_wf_tables(wf_sample)
 
-                        def _mask_wf_quote(m_q: re.Match[str], _sample: str = wf_sample) -> str:
+                        def _mask_wf_quote(m_q: re.Match[str], _sample: str = wf_clean_tbl) -> str:
                             inner = m_q.group(0)[1:-1].strip()
                             if _classify_ci_scalar(inner) != "none" or re.fullmatch(
                                 r"timed\s+out|in\s+progress", inner, re.I
@@ -6541,7 +6613,7 @@ class _ActionEvidenceIndex:
                         masked_wf = re.sub(
                             r"`[^`\n]{1,120}`|\"[^\"\n]{1,120}\"|(?<!\w)'[^'\n]{1,120}'(?!\w)",
                             _mask_wf_quote,
-                            wf_sample,
+                            wf_clean_tbl,
                         )
                         # R21 / R22: Resolve `failed/was cancelled and/but (then) re-run
                         # successfully` before splitting clauses on `and`/`but`
@@ -6552,30 +6624,6 @@ class _ActionEvidenceIndex:
                             masked_wf,
                             flags=re.I,
                         )
-                        # R23-B1: Drop markdown table header rows directly followed by `|---|`
-                        # (except 2-cell `| Status/Conclusion/Result | Failed |` key-value rows)
-                        wf_raw_lines = masked_wf.splitlines()
-                        wf_filtered_lines: list[str] = []
-                        for wf_li, wf_ln in enumerate(wf_raw_lines):
-                            if (
-                                wf_li + 1 < len(wf_raw_lines)
-                                and wf_ln.lstrip().startswith("|")
-                                and re.match(
-                                    r"^\s*\|[\s:-]+\|(?:[\s:-]+\|)+\s*$",
-                                    wf_raw_lines[wf_li + 1],
-                                )
-                            ):
-                                cells_hdr = [c.strip() for c in wf_ln.strip().strip("|").split("|")]
-                                is_kv_status = len(cells_hdr) == 2 and cells_hdr[0].lower() in (
-                                    "status",
-                                    "conclusion",
-                                    "result",
-                                    "overall",
-                                )
-                                if not is_kv_status:
-                                    continue
-                            wf_filtered_lines.append(wf_ln)
-                        masked_wf = "\n".join(wf_filtered_lines)
                         wf_clauses = [
                             c.strip()
                             for c in re.split(
@@ -6614,7 +6662,7 @@ class _ActionEvidenceIndex:
                         )
                         _wf_no_filler = (
                             r"(?:(?!(?:because|since|as|after|when|while|before|until|"
-                            r"if|where|that|so)\b)[\w-]+\s+){0,3}"
+                            r"if|where|that|so|although|though|once)\b)[\w-]+\s+){0,3}"
                         )
                         _wf_no_fail_re = re.compile(
                             rf"\b(?:no\s+{_wf_no_filler}"
@@ -6643,16 +6691,25 @@ class _ActionEvidenceIndex:
                                 wcl,
                                 flags=re.I,
                             )
-                            # R21-B3 / R22-B2 / R23-N2: Exclude GitHub Actions UI re-run menu
-                            # wording, but NEVER when `re-run` is a noun (`The re-run failed...`).
+                            # R21-B3 / R22-B2 / R23-N2 / R24-B1: Exclude GitHub Actions UI re-run
+                            # menu wording (ALWAYS when followed by `button|option|action|menu|
+                            # link|dropdown`, otherwise skip when `re-run` is a noun like
+                            # `The/Our/A/Its/The first re-run failed 2 jobs.`).
                             wcl_eff = re.sub(
-                                r"(\b(?:the|this|that|second|third|latest|workflow)\s+)?"
+                                r"(\b(?:the|a|an|this|that|our|its|my|first|second|third|"
+                                r"latest|workflow)\s+)?"
                                 r"\b(?:re-?run\s+(?:all\s+)?"
                                 r"(?:failed(?:\s+or\s+cancell?ed)?|cancell?ed)"
                                 r"(?:\s+[\w-]+)?\s+(?:jobs?|steps?|tests?|checks?)|"
                                 r"re-?run\s+all\s+(?:jobs?|steps?|tests?|checks?)|"
-                                r"(?:[\w-]+\s+)?failed\s+jobs?\s+(?:were|have\s+been)\s+re-?run)\b",
-                                lambda m_rr: m_rr.group(0) if m_rr.group(1) else "RERUN_MENU",
+                                r"(?:[\w-]+\s+)?failed\s+jobs?\s+(?:were|have\s+been)\s+re-?run)\b"
+                                r"(\s+(?:buttons?|options?|actions?|menus?|links?|dropdowns?|"
+                                r"controls?|items?)\b)?",
+                                lambda m_rr: (
+                                    "RERUN_MENU"
+                                    if (m_rr.group(2) or not m_rr.group(1))
+                                    else m_rr.group(0)
+                                ),
                                 wcl_eff,
                                 flags=re.I,
                             )
@@ -6690,7 +6747,7 @@ class _ActionEvidenceIndex:
                                     is_hist = True
                             if not is_hist and not is_no_evidence:
                                 m_wf_f = re.search(
-                                    r"(?:\|\s*(?!\d+\s*\|)[\w-]{1,40}\s*\|\s*fail(?:ed|ure)\s*\||"
+                                    r"(?:\|\s*[\w-]{1,40}\s*\|\s*fail(?:ed|ure)\s*\||"
                                     r"\b(?:(?:workflow(?:\s+run)?|run)\s+"
                                     r"(?:(?:(?:titled|named)\s+)?QUOTED\s+|#?\d+\s+|"
                                     r"\(#?\d+\)\s+|was\s+triggered\s+(?:by|via|on|from)\s+"
@@ -6778,7 +6835,7 @@ class _ActionEvidenceIndex:
                         elif wf_has_no_fail:
                             wf_res = "none"
                         else:
-                            wf_res = _classify_ci_output(wf_sample, mode="generic")
+                            wf_res = _classify_ci_output(wf_clean_tbl, mode="generic")
                     if wf_res == "fail":
                         self._record_verified_state_fail("ci_checks", ev.event_index)
                     elif wf_res == "pending":

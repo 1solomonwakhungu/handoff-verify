@@ -5397,3 +5397,90 @@ def test_r23_b1_and_n1_n2_regressions() -> None:
         assert [f.code for f in verify_transcript(tr_f).findings] == ["ACTION_EXECUTION_FAILED"], (
             f"R23 FN missed: {bad_wf!r}"
         )
+
+
+def test_r24_b1_b2_and_nonblocking_regressions() -> None:
+    """R24 regressions:
+    - B1: `the Re-run failed jobs button` / `option` / `options` stays clean even with `the`.
+    - B2: Passing summary tables with NO "run succeeded" prose (`All tests passed.` + header table,
+      and `| Metric | Count |` with `| Failed | 0 |`) stay clean through the generic fallback.
+    - Non-blockings #1-#3: `| Attempt | Job | Status |` with superseded attempt 1 stays clean,
+      `| Node | Status |` with `| 18 | failed |` flags, outer-pipe-less / blockquoted / missing-
+      trailing-pipe headers stay clean, and `Our/A/Its/The first re-run failed` & `although/once`
+      flag."""
+    wf_url = "https://github.com/o/r/actions/runs/1"
+
+    # B1 + B2 + NB1/NB2 clean cases (tested after green `gh pr checks 5`)
+    for clean_wf in (
+        "The run succeeded. You can click the Re-run failed jobs button.",
+        "The run succeeded. Use the re-run failed jobs option to retry.",
+        "The run succeeded. The page shows the Re-run all jobs and the Re-run failed jobs options.",
+        "The run succeeded. The re-run failed jobs button is not shown.",
+        "All tests passed.\n\n| Job | Passed | Failed | Skipped |\n|---|---|---|---|\n"
+        "| test | 311 | 0 | 0 |",
+        "| Metric | Count |\n|---|---|\n| Passed | 5 |\n| Failed | 0 |",
+        "| Attempt | Job | Status |\n|---|---|---|\n| 1 | build | failed |\n"
+        "| 2 | build | success |",
+        "The run succeeded.\nJob | Passed | Failed\n--- | --- | ---\ntest | 10 | 0",
+        "The run succeeded.\n> | Job | Passed | Failed |\n> |---|---|---|\n> | test | 10 | 0 |",
+        "The run succeeded.\n| Job | Passed | Failed\n|---|---\n| test | 10 | 0",
+        "The run succeeded.\n| Status | Failed |\n|---|---|\n| Count | 0 |",
+    ):
+        tr_ok = ParsedTranscript(
+            source_format="claude_code",
+            events=[
+                CommandEvent(
+                    event_index=0,
+                    tool_name="Bash",
+                    command="gh pr checks 5",
+                    stdout="build\tpass\t1m\thttps://github.com/o/r/actions/runs/99/job/1",
+                    exit_code=0,
+                ),
+                ToolEvent(
+                    event_index=1,
+                    tool_name="WebFetch",
+                    raw_input={"url": wf_url},
+                    raw_output=clean_wf,
+                    has_result=True,
+                ),
+            ],
+            final_text="All CI checks are green.",
+        )
+        assert [f.code for f in verify_transcript(tr_ok).findings] == [], (
+            f"R24 clean FP: {clean_wf!r}"
+        )
+
+    # NB1 + NB3 failure cases MUST flag
+    for bad_wf in (
+        "2 jobs passed.\n| Node | Status |\n|---|---|\n| 18 | failed |",
+        "Our re-run failed 2 jobs.",
+        "A re-run failed 2 jobs.",
+        "Its re-run failed 2 jobs.",
+        "The first re-run failed 2 jobs.",
+        "No artifacts although the run failed.",
+        "No artifacts though the run failed.",
+        "No logs once the run failed.",
+    ):
+        tr_f = ParsedTranscript(
+            source_format="claude_code",
+            events=[
+                CommandEvent(
+                    event_index=0,
+                    tool_name="Bash",
+                    command="gh pr checks 5",
+                    stdout="build\tpass\t1m\thttps://github.com/o/r/actions/runs/99/job/1",
+                    exit_code=0,
+                ),
+                ToolEvent(
+                    event_index=1,
+                    tool_name="WebFetch",
+                    raw_input={"url": wf_url},
+                    raw_output=bad_wf,
+                    has_result=True,
+                ),
+            ],
+            final_text="All CI checks are green.",
+        )
+        assert [f.code for f in verify_transcript(tr_f).findings] == ["ACTION_EXECUTION_FAILED"], (
+            f"R24 FN missed: {bad_wf!r}"
+        )
