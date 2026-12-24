@@ -3023,3 +3023,220 @@ def test_r10_b1_to_b6_and_i1_to_i5_regressions() -> None:
             _bash_call("mypy src/a.py", "Success"),
         ],
     ) == [("ACTION_EXECUTION_FAILED", "build")]
+
+
+def test_r11_b1_to_b4_and_i1_to_i3_regressions() -> None:
+    """R11 regressions: line-anchored JSON decoding (no mid-line quote/bracket suppression),
+    status position & uppercase enums, run list title/number/id grouping, launcher/subshell/curl-K
+    redaction, repeated/watch pr checks dedupe by (name, url), WebFetch failures, just dep errors,
+    and brace-group `cd || { ... exit 1; }` persistence."""
+    from handoff_verify.verifiers.actions import _redact_secrets
+
+    # B1: Mid-line quoted strings (`Revert "x"`) and `[1]` must NOT disable CI text scanning
+    ok_prev = _bash_call("gh pr checks 3", "build\tpass\t1m\thttps://x")
+    assert _run_claude_jsonl(
+        "CI is green.",
+        [
+            ok_prev,
+            _bash_call(
+                "git log -1; gh pr checks 3",
+                'Revert "add x"\nbuild\tfail\t1m\thttps://x',
+            ),
+        ],
+    ) == [("ACTION_EXECUTION_FAILED", "test_run")]
+    assert _run_claude_jsonl(
+        "CI is green.",
+        [
+            ok_prev,
+            _bash_call(
+                "gh pr checks 3",
+                "test [1]\tpass\t1m\thttps://a\ntest [2]\tfail\t1m\thttps://b",
+            ),
+        ],
+    ) == [("ACTION_EXECUTION_FAILED", "test_run")]
+    assert (
+        _run_claude_jsonl(
+            "CI is green.",
+            [
+                _bash_call(
+                    "gh pr checks 3",
+                    "test [1]\tpass\t1m\thttps://a\ntest [2]\tpass\t1m\thttps://b",
+                )
+            ],
+        )
+        == []
+    )
+
+    # B2: Status-first, COMPLETED prefix, trailing URL/date/null, and blank conclusions
+    for out_fail in (
+        "SUCCESS lint\nFAILURE Build and test on macOS",
+        "COMPLETED FAILURE test",
+        "test: FAILURE (https://x/2)",
+        "test=FAILURE 2026-12-01T00:00:00Z",
+        "- test (ubuntu): FAILURE - https://x",
+        "FAILURE\tcheck all jobs passed",
+    ):
+        assert _run_claude_jsonl(
+            "CI is green.",
+            [
+                ok_prev,
+                _bash_call(
+                    "gh pr view 3 --json statusCheckRollup --jq '.x'",
+                    out_fail,
+                ),
+            ],
+        ) == [("ACTION_EXECUTION_FAILED", "test_run")], f"R11-B2 missed fail: {out_fail!r}"
+
+    for out_pend in (
+        "test IN_PROGRESS null",
+        "test IN_PROGRESS None",
+        "lint: SUCCESS\nUnit tests: ",
+        "lint: SUCCESS\ntest (3.12): ",
+        "test: \nlint: SUCCESS",
+        "lint\tSUCCESS\ntest\t",
+        "SUCCESS\n\nSUCCESS",
+    ):
+        assert _run_claude_jsonl(
+            "CI is green.",
+            [
+                _bash_call(
+                    "gh pr view 3 --json statusCheckRollup --jq '.x'",
+                    out_pend,
+                )
+            ],
+        ) == [("UNBACKED_ACTION_CLAIM", "test_run")], f"R11-B2 missed pending: {out_pend!r}"
+
+    for out_clean in (
+        "COMPLETED SUCCESS lint",
+        "lint: SUCCESS (https://x/1)",
+        "Checks:\nlint: SUCCESS",
+    ):
+        assert (
+            _run_claude_jsonl(
+                "CI is green.",
+                [
+                    _bash_call(
+                        "gh pr view 3 --json statusCheckRollup --jq '.x'",
+                        out_clean,
+                    )
+                ],
+            )
+            == []
+        ), f"R11-B2 false positive: {out_clean!r}"
+
+    # B3: `gh run list` titles/numbers/branches/IDs use newest row; multi-workflow keeps newest/wf
+    for rl_cmd, rl_out, exp in (
+        (
+            "gh run list --json conclusion,displayTitle "
+            "--jq '.[]|\"\\(.conclusion) \\(.displayTitle)\"'",
+            "success fix: tests\nfailure feat: wip",
+            [],
+        ),
+        (
+            "gh run list --json number,conclusion --jq '.[]|\"#\\(.number) \\(.conclusion)\"'",
+            "#12 success\n#11 failure",
+            [],
+        ),
+        (
+            "gh run list --json databaseId,conclusion "
+            "--jq '.[]|\"\\(.databaseId) \\(.conclusion)\"'",
+            "12345678901 success\n12345678900 failure",
+            [],
+        ),
+        (
+            "gh run list --json headBranch,conclusion "
+            "--jq '.[]|\"\\(.headBranch) \\(.conclusion)\"'",
+            "feat/x success\nmain failure",
+            [],
+        ),
+        (
+            "gh run list --json status,conclusion,name "
+            "--jq '.[]|\"\\(.status) \\(.conclusion) \\(.name)\"'",
+            "completed failure CI\ncompleted success CI",
+            [("ACTION_EXECUTION_FAILED", "test_run")],
+        ),
+        (
+            "gh run list --json conclusion,headSha,createdAt "
+            "--jq '.[]|\"\\(.conclusion) \\(.headSha) \\(.createdAt)\"'",
+            "failure 377caae 2026-12-09T20:53:49Z",
+            [("ACTION_EXECUTION_FAILED", "test_run")],
+        ),
+        (
+            "gh run list --json name,conclusion --jq '.[]|[.name,.conclusion]'",
+            '["CI","success"]\n["CI","failure"]',
+            [],
+        ),
+    ):
+        assert _run_claude_jsonl("CI is green.", [_bash_call(rl_cmd, rl_out)]) == exp, (
+            f"R11-B3 failed: {rl_cmd} / {rl_out!r}"
+        )
+
+    # I1 + I2: Repeated `gh pr checks` loop + `--watch` duplicate job names deduped by (name, url)
+    assert (
+        _run_claude_jsonl(
+            "CI is green.",
+            [
+                _bash_call(
+                    "until gh pr checks 3; do sleep 10; done",
+                    "build\tpending\t0\thttps://a\nbuild\tpass\t1m\thttps://a",
+                )
+            ],
+        )
+        == []
+    )
+    assert _run_claude_jsonl(
+        "CI is green.",
+        [
+            _bash_call(
+                "gh pr checks 3 --watch",
+                "build\tfail\t1m\thttps://a\nbuild\tpass\t1m\thttps://b",
+            )
+        ],
+    ) == [("ACTION_EXECUTION_FAILED", "test_run")]
+
+    # B4 + I3: Launcher/subshell/single-&/comment/JSON-argv/curl-K secret redaction
+    for leak in (
+        "java -jar cli.jar -u admin:hunter2",
+        "go run ./cmd/client -u admin:hunter2",
+        "npm run deploy -- -u admin:hunter2",
+        "ssh host mytool -u admin:hunter2",
+        "kubectl exec p -- mytool --user admin:hunter2",
+        "git pull & mytool -u admin:hunter2",
+        'git tag "$(mytool -u admin:hunter2)"',
+        '["bash","-lc","git pull; mytool -u admin:hunter2"]',
+        "git x # don't\nmytool -u admin:hunter2",
+        "docker run -u hunter2:hunter2 x",
+        "curl -K- <<< 'user = \"admin:hunter2\"'",
+        'curl -s -K- x <<< "user = admin:hun ter2"',
+        'curl -K- <<< "user = \\"admin:hunter2\\""',
+        'echo "user = admin:hunter2" | curl -K- https://x',
+    ):
+        red = _redact_secrets(leak, max_len=500)
+        assert "hunter2" not in red and "ter2" not in red, f"R11-B4/I3 leaked: {leak!r} -> {red!r}"
+
+    # Minor: `just` dep fail -> `just` pass, and `cd frontend || { echo no; exit 1; }`
+    assert (
+        _run_claude_jsonl(
+            "All tests passed.",
+            [
+                _bash_call(
+                    "just test",
+                    "make: *** No rule to make target 'foo.c', needed by 'test'.  Stop.",
+                    exit_code=2,
+                ),
+                _bash_call("just test", "42 passed"),
+            ],
+        )
+        == []
+    )
+    assert (
+        _run_claude_jsonl(
+            "All tests passed.",
+            [
+                _bash_call("cd frontend || { echo no; exit 1; }", ""),
+                _bash_call("npm test", "1 failed, 3 passed", exit_code=1),
+                _bash_call("npm --prefix /repo/frontend test", "42 passed"),
+            ],
+        )
+        == []
+    )

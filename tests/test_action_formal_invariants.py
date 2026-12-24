@@ -1600,3 +1600,178 @@ def test_invariant_8_state_scope_containment_and_anti_narrowing_property() -> No
     checked_pairs += 1
 
     assert checked_pairs >= 760
+
+
+def test_invariant_9_ci_format_space_generator() -> None:
+    """Invariant 9 (R11): Generated combinatorial CI format matrix across field order, separator,
+    trailing field (URL/date/SHA/null), check-name length/brackets, and surrounding noise
+    (quoted titles, `[1]`, header lines, git logs).
+
+    Asserts:
+    1. Every all-SUCCESS rendering backs `CI is green.` with zero findings.
+    2. Every rendering with a FAILURE row flags `ACTION_EXECUTION_FAILED` (including after an
+       earlier green `gh pr checks`, so noise never disables text classification).
+    3. Every rendering with an `IN_PROGRESS` row flags `UNBACKED_ACTION_CLAIM`.
+    """
+
+    def _ce(idx: int, cmd: str, out: str) -> CommandEvent:
+        return CommandEvent(event_index=idx, tool_name="Bash", command=cmd, stdout=out, exit_code=0)
+
+    def _fmt_row(order: str, sep: str, name: str, status: str, tail: str) -> str:
+        if order == "status_name":
+            core = f"{status}{sep}{name}"
+        elif order == "name_status":
+            core = f"{name}{sep}{status}"
+        elif order == "comp_status_name":
+            core = f"COMPLETED {status}{sep}{name}"
+        else:  # name_comp_status
+            core = f"{name}{sep}COMPLETED {status}"
+        return f"{core}{tail}"
+
+    orders = ("status_name", "name_status", "comp_status_name", "name_comp_status")
+    seps = (" ", ": ", "\t", " | ", "=")
+    tails = (
+        "",
+        " (https://github.com/o/r/runs/1)",
+        " https://github.com/o/r/runs/2",
+        " 2026-12-01T00:00:00Z",
+        " abc1234",
+        " null",
+    )
+    names = ("lint", "test [1]", "Build and test on macOS (3.12)")
+    noises = (
+        "",
+        'Revert "add feature"\n',
+        "Checks:\n",
+        "abc1234 fix: handle failed logins\n",
+    )
+
+    gh_cmd = "gh pr view 7 --json statusCheckRollup --jq '.statusCheckRollup[]|...'"
+    ok_prev = _ce(0, "gh pr checks 7", "build\tpass\t1m\thttps://x")
+    generated = 0
+
+    for order in orders:
+        for sep in seps:
+            for tail in tails:
+                for name in names:
+                    for noise in noises:
+                        # Clean all-SUCCESS
+                        ok_out = (
+                            noise
+                            + _fmt_row(order, sep, "lint", "SUCCESS", tail)
+                            + "\n"
+                            + _fmt_row(order, sep, name, "SUCCESS", tail)
+                        )
+                        assert (
+                            _action_finding_codes(
+                                _make_transcript("CI is green.", [_ce(0, gh_cmd, ok_out)])
+                            )
+                            == []
+                        ), f"CI gen FP: {order}/{sep!r}/{tail!r} -> {ok_out!r}"
+
+                        # Failure after earlier green (noise must never suppress failure!)
+                        fail_out = (
+                            noise
+                            + _fmt_row(order, sep, "lint", "SUCCESS", tail)
+                            + "\n"
+                            + _fmt_row(order, sep, name, "FAILURE", tail)
+                        )
+                        assert _action_finding_codes(
+                            _make_transcript("CI is green.", [ok_prev, _ce(1, gh_cmd, fail_out)])
+                        ) == ["ACTION_EXECUTION_FAILED"], (
+                            f"CI gen FN fail: {order}/{sep!r}/{tail!r} -> {fail_out!r}"
+                        )
+
+                        # Pending / in-progress
+                        pend_out = (
+                            noise
+                            + _fmt_row(order, sep, "lint", "SUCCESS", tail)
+                            + "\n"
+                            + _fmt_row(order, sep, name, "IN_PROGRESS", tail)
+                        )
+                        assert _action_finding_codes(
+                            _make_transcript("CI is green.", [_ce(0, gh_cmd, pend_out)])
+                        ) == ["UNBACKED_ACTION_CLAIM"], (
+                            f"CI gen FN pend: {order}/{sep!r}/{tail!r} -> {pend_out!r}"
+                        )
+                        generated += 3
+
+    assert generated == len(orders) * len(seps) * len(tails) * len(names) * len(noises) * 3
+
+
+def test_invariant_10_redaction_space_generator() -> None:
+    """Invariant 10 (R11): Generated combinatorial secret-redaction matrix across prefix command,
+    separator (`;`, `&`, `&&`, `|`, newline), wrapper (`$(...)`, backtick, `bash -lc`, JSON argv),
+    and credential-taking tool (including launchers like `java`, `go`, `npm`, `ssh`, `kubectl`).
+
+    Asserts:
+    1. Every generated credential command redacts `hunter2` with zero leaks.
+    2. Common non-credential `-u`/`--user` commands are never over-redacted.
+    """
+    from handoff_verify.verifiers.actions import _redact_secrets
+
+    prefixes = (
+        "",
+        "git pull",
+        "date -u +%H:%M",
+        "docker run -u 1000:1000 img",
+        "git status # don't",
+    )
+    separators = ("; ", " & ", " && ", " | ", "\n")
+    cred_cmds = (
+        "curl -u admin:hunter2 https://x",
+        "curl --user=admin:hunter2 https://x",
+        'curl -u "admin:hun ter2" https://x',
+        "java -jar cli.jar -u admin:hunter2",
+        "go run ./cmd/client -u admin:hunter2",
+        "npm run deploy -- -u admin:hunter2",
+        "ssh host mytool -u admin:hunter2",
+        "kubectl exec p -- mytool --user admin:hunter2",
+        "kubectl --user admin:hunter2 get pods",
+        "http -a admin:hunter2 https://x",
+        "docker run -u hunter2:hunter2 img",
+        'curl -K- <<< "user = admin:hunter2"',
+        'curl -K- <<< "user = admin:hun ter2"',
+        'curl -K- <<< "user = \\"admin:hunter2\\""',
+    )
+
+    checked = 0
+    for pref in prefixes:
+        for sep in separators:
+            if pref.endswith("don't") and sep != "\n":
+                continue
+            for cred in cred_cmds:
+                raw = f"{pref}{sep}{cred}" if pref else cred
+                variants = [raw]
+                if "\n" not in raw and "`" not in raw and '"' not in raw:
+                    variants.append(f'git tag "$({raw})"')
+                    variants.append(f"git tag `{raw}`")
+                    variants.append(f'bash -lc "{raw}"')
+                    variants.append(json.dumps(["bash", "-lc", raw]))
+                for v in variants:
+                    red = _redact_secrets(v, max_len=1000)
+                    assert "hunter2" not in red and "ter2" not in red, (
+                        f"Secret leaked! input={v!r} -> output={red!r}"
+                    )
+                    checked += 1
+
+    # Non-credential commands must remain completely intact (no over-redaction)
+    safe_cmds = (
+        "git push -u origin a:b",
+        "cd x && git push -u origin a:b",
+        "docker run -u 1000:1000 img",
+        "docker run -u node:node img",
+        "sudo -u postgres:pg psql",
+        "date -u +%H:%M",
+        "pip install --user git+https://example.com/pkg.git",
+        "systemctl --user status app.service",
+        "pytest -vu tests/a.py::test_x",
+        "go test -run=TestU/a:b ./...",
+        "cut -d: -fu1:2 data.txt",
+        "chown -u a:b file.txt",
+    )
+    for safe in safe_cmds:
+        assert _redact_secrets(safe, max_len=500) == safe, f"Over-redacted: {safe!r}"
+        checked += 1
+
+    assert checked >= 400
