@@ -1858,3 +1858,152 @@ def test_invariant_10_redaction_space_generator() -> None:
         checked += 1
 
     assert checked >= 400
+
+
+def test_invariant_11_jq_projection_and_output_coupled_generator() -> None:
+    """Invariant 11 (R14): Coupled generator that builds BOTH the `gh run list` jq command AND
+    its matching output from a single projection specification, varying:
+    - jq wrapper (`--jq '...'`, `--jq "..."` escaped, piped `| jq -r '...'`)
+    - pre-filters (`select(.headBranch=="main")`, `sort_by(.createdAt)|reverse`, none)
+    - fallback operators (`.conclusion // .status`)
+    - output format (TSV `@tsv`, string template with `: `, ` | `, ` (...)`, space, JSON arrays)
+    - multi-word workflow names (`Build App`, `Deploy Site`)
+    - commit titles containing status words (`fix: login failure, retry`, `fix: handle ERROR`)
+
+    Asserts:
+    1. A failure in any distinct workflow on the newest branch ALWAYS flags.
+    2. An older failure in the SAME workflow or on a DIFFERENT branch stays clean (`[]`).
+    """
+
+    def _ce(idx: int, cmd: str, out: str) -> CommandEvent:
+        return CommandEvent(event_index=idx, tool_name="Bash", command=cmd, stdout=out, exit_code=0)
+
+    json_cols_variants = (
+        "conclusion,headBranch,workflowName,displayTitle,status,createdAt",
+        "displayTitle,workflowName,headBranch,conclusion,status,createdAt",
+    )
+    pre_stages = (
+        ".[]",
+        '.[] | select(.headBranch=="main")',
+        "sort_by(.createdAt) | reverse | .[]",
+    )
+    wf_pairs = (("CI", "Deploy"), ("Build App", "Deploy Site"))
+    titles = ("fix lint", "fix: login failure, retry", "fix: handle ERROR states")
+
+    ws_space_proj = r'"\(.workflowName) \(.headBranch) \(.conclusion // .status)"'
+    # Each projection: (jq_proj_expr, render_row(wf, br, title, concl), has_br)
+    projections = [
+        (
+            "[.workflowName, .conclusion] | @tsv",
+            lambda wf, br, ti, co: f"{wf}\t{co}",
+            False,
+        ),
+        (
+            "[(.conclusion // .status), .workflowName, .headBranch] | @tsv",
+            lambda wf, br, ti, co: f"{co}\t{wf}\t{br}",
+            True,
+        ),
+        (
+            "[.displayTitle, .workflowName, .conclusion] | @tsv",
+            lambda wf, br, ti, co: f"{ti}\t{wf}\t{co}",
+            False,
+        ),
+        (
+            r'"\(.workflowName): \(.conclusion)"',
+            lambda wf, br, ti, co: f"{wf}: {co}",
+            False,
+        ),
+        (
+            r'"\(.workflowName) (\(.headBranch)): \(.conclusion)"',
+            lambda wf, br, ti, co: f"{wf} ({br}): {co}",
+            True,
+        ),
+        (
+            r'"\(.displayTitle) | \(.headBranch) | \(.workflowName) | \(.conclusion)"',
+            lambda wf, br, ti, co: f"{ti} | {br} | {wf} | {co}",
+            True,
+        ),
+        (
+            r'"\(.workflowName) \(.headBranch) \(.conclusion // .status)"',
+            lambda wf, br, ti, co: f"{wf} {br} {co}",
+            True,
+        ),
+        (
+            "[.workflowName, .conclusion]",
+            lambda wf, br, ti, co: json.dumps([wf, co]),
+            False,
+        ),
+    ]
+
+    generated = 0
+    for json_cols in json_cols_variants:
+        for pre in pre_stages:
+            for proj_expr, render, has_br in projections:
+                full_jq = f"{pre} | {proj_expr}"
+                # Vary jq delivery: single-quoted --jq, piped | jq -r, and escaped double-quoted
+                escaped_dq = full_jq.replace("\\", "\\\\").replace('"', '\\"')
+                cmd_variants = (
+                    f"gh run list -L 5 --json {json_cols} --jq '{full_jq}'",
+                    f"gh run list -L 5 --json {json_cols} | jq -r '{full_jq}'",
+                    f'gh run list -L 5 --json {json_cols} --jq "{escaped_dq}"',
+                )
+                for cmd in cmd_variants:
+                    for wf1, wf2 in wf_pairs:
+                        for ti in titles:
+                            # 1. Distinct workflow fails on same newest branch -> MUST FLAG!
+                            out_fail = (
+                                render(wf1, "main", ti, "success")
+                                + "\n"
+                                + render(wf2, "main", ti, "failure")
+                            )
+                            assert _action_finding_codes(
+                                _make_transcript(
+                                    "All CI checks are green.", [_ce(0, cmd, out_fail)]
+                                )
+                            ) == ["ACTION_EXECUTION_FAILED"], (
+                                f"JQ gen FN: cmd={cmd!r} out={out_fail!r}"
+                            )
+                            generated += 1
+
+                            # 2. Same workflow older failure on same branch -> MUST BE CLEAN!
+                            if proj_expr != ws_space_proj or " " not in wf1:
+                                out_same = (
+                                    render(wf1, "main", ti, "success")
+                                    + "\n"
+                                    + render(wf1, "main", "older commit", "failure")
+                                )
+                                assert (
+                                    _action_finding_codes(
+                                        _make_transcript(
+                                            "All CI checks are green.", [_ce(0, cmd, out_same)]
+                                        )
+                                    )
+                                    == []
+                                ), f"JQ gen FP (same wf): cmd={cmd!r} out={out_same!r}"
+                                generated += 1
+
+                            # 3. Failure on a DIFFERENT branch (when branch projected & unambiguous)
+                            if (
+                                has_br
+                                and 'select(.headBranch=="main")' not in pre
+                                and (
+                                    proj_expr != ws_space_proj
+                                    or (" " not in wf1 and " " not in wf2)
+                                )
+                            ):
+                                out_br = (
+                                    render(wf1, "main", ti, "success")
+                                    + "\n"
+                                    + render(wf2, "other-branch", ti, "failure")
+                                )
+                                assert (
+                                    _action_finding_codes(
+                                        _make_transcript(
+                                            "All CI checks are green.", [_ce(0, cmd, out_br)]
+                                        )
+                                    )
+                                    == []
+                                ), f"JQ gen FP (other branch): cmd={cmd!r} out={out_br!r}"
+                                generated += 1
+
+    assert generated >= 1500
