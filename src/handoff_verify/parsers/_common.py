@@ -835,7 +835,7 @@ def mark_followed_cursors(
 
 # --- Shell command analysis ---
 
-_HEREDOC_OP_RE = re.compile(r"<<(-?)\s*(['\"]?)([A-Za-z_][A-Za-z0-9_]*)\2")
+_HEREDOC_OP_RE = re.compile(r"<<(-?)\s*(['\"]?)([A-Za-z_][A-Za-z0-9_.-]*)\2")
 _EXIT_CODE_LINE_RE = re.compile(r"^\s*Exit code[:\s]+(-?\d+)\s*$", re.IGNORECASE)
 _NO_MATCH_OUTPUT_SENTINELS = frozenset(
     {
@@ -1055,13 +1055,14 @@ def _strip_heredocs(command: str) -> tuple[str, list[tuple[str, str]]]:
             if in_cmd_subst:
                 _ensure_subst_index()
                 ex_map = exact_tab_idx if strip_tabs else exact_idx
+                fb_map = fb_tab_idx if strip_tabs else fb_idx
                 exact_i = _find_next_pos(ex_map, delim, i)
-                if exact_i is not None:
+                fb_i = _find_next_pos(fb_map, delim, i)
+                # R18-B1: Use whichever terminator comes first (matches bash 3.2 & 5.3!)
+                if exact_i is not None and (fb_i is None or exact_i < fb_i):
                     heredocs.append((line, "\n".join(lines[i:exact_i])))
                     i = exact_i + 1
                     continue
-                fb_map = fb_tab_idx if strip_tabs else fb_idx
-                fb_i = _find_next_pos(fb_map, delim, i)
                 if fb_i is not None:
                     heredocs.append((line, "\n".join(lines[i:fb_i])))
                     fb_line = lines[fb_i].lstrip("\t") if strip_tabs else lines[fb_i]
@@ -1126,7 +1127,7 @@ def _find_unquoted_heredocs(line: str) -> list[tuple[bool, str, bool]]:
                     continue
             i += 1
             continue
-        if not in_bt and line.startswith("$((", i):
+        if line.startswith("$((", i):
             arith_depth = 1
             arith_paren = 0
             i += 3
@@ -1192,7 +1193,11 @@ def _find_unquoted_heredocs(line: str) -> list[tuple[bool, str, bool]]:
                 continue
             if ch == "#" and (i == 0 or line[i - 1] in " \t;&|("):
                 break
-        if line.startswith("<<", i) and not line.startswith("<<<", i):
+        # R18-B2: Advance past all 3 chars of here-string `<<<` so `<<word` never matches!
+        if line.startswith("<<<", i):
+            i += 3
+            continue
+        if line.startswith("<<", i):
             m = _HEREDOC_OP_RE.match(line, i)
             if m:
                 results.append((bool(m.group(1)), m.group(3), bool(sub_stack)))

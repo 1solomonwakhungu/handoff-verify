@@ -9028,9 +9028,65 @@ def test_issue_23_opus_r17_b1_b2_nb2_arith_shift_eof_paren_and_param_heredoc() -
         )
         == []
     )
-    # Exact `EOF` line must win over earlier `EOF)` inside body text (matches bash 3.2 & 5.3)
+    # First terminator wins in bash 3.2 & 5.3 (`EOF)` closes first; later cmds still preserved)
     both_cmd = "git commit -m \"$(cat <<'EOF'\na\nEOF)\nb\nEOF\n)\" && pytest -q"
     clean_b, hdocs_b = _strip_heredocs(both_cmd)
     assert len(hdocs_b) == 1
-    assert hdocs_b[0][1] == "a\nEOF)\nb"
+    assert hdocs_b[0][1] == "a"
     assert "pytest -q" in clean_b
+
+
+def test_issue_23_opus_r18_b1_b2_eof_paren_before_later_heredoc_and_here_strings() -> None:
+    """Opus R18 B1, B2, NB1, NB3: `EOF)` before later `EOF`, `<<<` in `$(...)`, `<<E-F`."""
+    cases = [
+        # B1: `EOF)"` followed by another `EOF` heredoc
+        (
+            "git commit -m \"$(cat <<'EOF'\nfix: rows\nEOF)\"\n"
+            "cat <<'EOF' > n.md\nnotes\nEOF\npytest -q"
+        ),
+        (
+            "git commit -m \"$(cat <<'EOF'\nfix: rows\nEOF)\" && "
+            "cat <<'EOF' > n.md\nnotes\nEOF\npytest -q"
+        ),
+        (
+            "git commit -m \"$(cat <<-'EOF'\n\tfix: rows\n\tEOF)\"\n"
+            "python3 - <<'EOF'\nprint(1)\nEOF\npytest -q"
+        ),
+        # B2: here-string `<<<` inside `"$(...)"` and unquoted
+        'x="$(tr a b <<<hello)"\npytest -q',
+        'x="$(jq -r .a <<<"foo")"\npytest -q',
+        "x=\"$(cat <<<'hello')\"\npytest -q",
+        'if [ "$(tr a b <<<hello)" = b ]; then pytest -q; fi',
+        'git commit -m "$(tr a b <<<hello)" && pytest -q',
+        "cat <<<hello\npytest -q",
+        # NB1 & NB3: punctuation delimiters and arithmetic inside backticks
+        'git commit -m "$(cat <<E-F\nfix: don\'t\nE-F\n)" && pytest -q',
+        'git commit -m "$(cat <<EOF.1\nfix: don\'t\nEOF.1\n)" && pytest -q',
+        'echo `echo "$((1<<N))"`\npytest -q',
+    ]
+    for cmd in cases:
+        assert (
+            _run_claude_jsonl("All tests passed.", [_bash_call(cmd, "6 passed in 0.5s")]) == []
+        ), f"R18 passing false alarm: {cmd!r}"
+        assert _run_claude_jsonl(
+            "All tests passed.",
+            [
+                _bash_call("npm test", "5 passing"),
+                _bash_call(cmd, "1 failed, 5 passed", exit_code=1),
+            ],
+        ) == [("ACTION_EXECUTION_FAILED", "test_run")], f"R18 missed failure: {cmd!r}"
+
+    # B1 file creation after `EOF)"` + second `EOF` heredoc
+    assert (
+        _run_claude_jsonl(
+            "I created `src/a.py`.",
+            [
+                _bash_call(
+                    "git commit -m \"$(cat <<'EOF'\nfix: rows\nEOF)\"\n"
+                    "cat <<'EOF' > n.md\nnotes\nEOF\necho hi > src/a.py",
+                    "",
+                )
+            ],
+        )
+        == []
+    )
