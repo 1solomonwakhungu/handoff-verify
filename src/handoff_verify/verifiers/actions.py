@@ -5161,8 +5161,9 @@ _TABLE_META_COLS: frozenset[str] = frozenset(
     }
 )
 _ROW_ID_COL_RE = re.compile(
-    r"\b(?:job|name|check|workflow|suite|step|platform|os|matrix|target|package|module|project|"
-    r"component|test|task|stage|env|environment|shard|arch|version|python|node)\b"
+    r"(?:(?:job|check|workflow|suite|step|package|module|project|component|test|task|stage|"
+    r"target|matrix)(?:\s*\(?name\)?)?|name|platform|os|env|environment|shard|arch|architecture|"
+    r"browser|service|region|python|node)"
 )
 _ROW_META_COL_RE = re.compile(
     r"\b(?:trigger(?:ed)?|actor|author|by|date|time|started?|ended?|finished|completed|"
@@ -5176,7 +5177,7 @@ def _is_row_key_col(col: str, att_hdr: str) -> bool:
         return False
     if att_hdr in ("#", "run"):
         return True
-    return bool(_ROW_ID_COL_RE.search(col)) and not re.search(r"\b(?:id|url|link)\b", col)
+    return _ROW_ID_COL_RE.fullmatch(col) is not None
 
 
 def _parse_attempt_cell(cell: str) -> int | None:

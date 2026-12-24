@@ -5774,3 +5774,81 @@ def test_r27_b1_and_n1_regressions() -> None:
         final_text="All CI checks are green.",
     )
     assert [f.code for f in verify_transcript(tr_n1).findings] == ["ACTION_EXECUTION_FAILED"]
+
+
+def test_r28_b1_regressions() -> None:
+    """R28-B1 regression: fullmatch identity columns in explicit `Attempt` tables so descriptive
+    headers (`Job Status`, `Workflow Conclusion`, `Failing job`, `Failing step`, `Test results`,
+    `Runner name`, `Job #`, `Job number`, `Job Notes`, `Check run`, `Artifact name`, `Runner
+    version`, `Version`) never split attempt 1 and attempt 2 into distinct keys."""
+    wf_url = "https://github.com/o/r/actions/runs/1"
+
+    for clean_tbl in (
+        "The run succeeded.\n| Attempt | Job Status |\n|---|---|\n| 1 | failed |\n| 2 | success |",
+        "The run succeeded.\n| Attempt | Workflow Conclusion |\n|---|---|\n"
+        "| 1 | failure |\n| 2 | success |",
+        "The run succeeded.\n| Attempt | Status | Failing job |\n|---|---|---|\n"
+        "| 1 | failed | build |\n| 2 | success | none |",
+        "The run succeeded.\n| Attempt | Status | Failing step |\n|---|---|---|\n"
+        "| 1 | failed | Run tests |\n| 2 | success | - |",
+        "The run succeeded.\n| Attempt | Status | Test results |\n|---|---|---|\n"
+        "| 1 | failed | 3 broken |\n| 2 | success | all passed |",
+        "The run succeeded.\n| Job | Attempt | Status | Runner name |\n|---|---|---|---|\n"
+        "| build | 1 | failed | GitHub Actions 12 |\n"
+        "| build | 2 | success | GitHub Actions 15 |",
+        "The run succeeded.\n| Attempt | Status | Job # |\n|---|---|---|\n"
+        "| 1 | failed | 101 |\n| 2 | success | 102 |",
+        "The run succeeded.\n| Attempt | Status | Artifact name |\n|---|---|---|\n"
+        "| 1 | failed | logs-1 |\n| 2 | success | logs-2 |",
+        "The run succeeded.\n| Attempt | Status | Runner version |\n|---|---|---|\n"
+        "| 1 | failed | 2.310 |\n| 2 | success | 2.311 |",
+    ):
+        tr_ok = ParsedTranscript(
+            source_format="claude_code",
+            events=[
+                CommandEvent(
+                    event_index=0,
+                    tool_name="Bash",
+                    command="gh pr checks 5",
+                    stdout="build\tpass\t1m\thttps://github.com/o/r/actions/runs/99/job/1",
+                    exit_code=0,
+                ),
+                ToolEvent(
+                    event_index=1,
+                    tool_name="WebFetch",
+                    raw_input={"url": wf_url},
+                    raw_output=clean_tbl,
+                    has_result=True,
+                ),
+            ],
+            final_text="All CI checks are green.",
+        )
+        assert [f.code for f in verify_transcript(tr_ok).findings] == [], (
+            f"R28-B1 FP: {clean_tbl!r}"
+        )
+
+    # Distinct entities (`Browser`, `Service`, `Region`) still keep their failures!
+    tr_browser = ParsedTranscript(
+        source_format="claude_code",
+        events=[
+            CommandEvent(
+                event_index=0,
+                tool_name="Bash",
+                command="gh pr checks 5",
+                stdout="build\tpass\t1m\thttps://github.com/o/r/actions/runs/99/job/1",
+                exit_code=0,
+            ),
+            ToolEvent(
+                event_index=1,
+                tool_name="WebFetch",
+                raw_input={"url": wf_url},
+                raw_output=(
+                    "| Browser | Attempt | Status |\n|---|---|---|\n"
+                    "| chromium | 1 | failed |\n| firefox | 2 | success |"
+                ),
+                has_result=True,
+            ),
+        ],
+        final_text="All CI checks are green.",
+    )
+    assert [f.code for f in verify_transcript(tr_browser).findings] == ["ACTION_EXECUTION_FAILED"]
