@@ -888,6 +888,16 @@ _LEADING_GROUP_PREFIX_RE = re.compile(
 )
 
 
+def _is_single_command_tail(tail: str) -> bool:
+    """Return True if `tail` has no top-level `;`, newline, background `&`, `&&`, `||`, or `|`."""
+    parts = _split_top_level_semicolons_with_bg(tail)
+    return (
+        len(parts) == 1
+        and not parts[0][1]
+        and len(_split_top_level_delims(tail, ("&&", "||", "|"))) == 1
+    )
+
+
 def _extract_subshell_and_substitution_bodies(text: str) -> list[str]:
     """Extract inner commands from `( ... ) [redirects]`, `$( ... )`, `<(...)`, and `{ ...; }`."""
     bodies: list[str] = []
@@ -896,37 +906,52 @@ def _extract_subshell_and_substitution_bodies(text: str) -> list[str]:
         open_ch = s[0]
         close_ch = ")" if open_ch == "(" else "}"
         depth = 0
+        param_brace_depth = 0
         in_sq = False
         in_dq = False
         escaped = False
-        for i, ch in enumerate(s):
+        i_s = 0
+        n_s = len(s)
+        while i_s < n_s:
+            ch = s[i_s]
             if escaped:
                 escaped = False
+                i_s += 1
                 continue
             if ch == "\\" and not in_sq:
                 escaped = True
+                i_s += 1
                 continue
             if ch == "'" and not in_dq:
                 in_sq = not in_sq
             elif ch == '"' and not in_sq:
                 in_dq = not in_dq
             elif not in_sq and not in_dq:
+                if ch == "$" and i_s + 1 < n_s and s[i_s + 1] == "{":
+                    param_brace_depth += 1
+                    i_s += 2
+                    continue
+                if param_brace_depth > 0:
+                    if ch == "}":
+                        param_brace_depth -= 1
+                    i_s += 1
+                    continue
                 if ch == open_ch:
                     depth += 1
                 elif ch == close_ch:
                     depth -= 1
                     if depth == 0:
-                        tail = s[i + 1 :].strip()
+                        tail = s[i_s + 1 :].strip()
                         # Unwrap `(a; b)` [redirects] ONLY when tail is purely redirects
                         if not tail or (
-                            re.match(r"(?:\d*[<>]|&>)", tail)
-                            and len(_split_top_level_delims(tail, ("&&", "||", "|"))) == 1
+                            re.match(r"(?:\d*[<>]|&>)", tail) and _is_single_command_tail(tail)
                         ):
-                            inner = s[1:i].strip()
+                            inner = s[1:i_s].strip()
                             if inner:
                                 bodies.append(inner)
                                 return bodies
                         break
+            i_s += 1
 
     # Scan `$(...)` and backticks `` `...` `` with a linear pointer (O(N))
     in_sq = False
@@ -1657,7 +1682,7 @@ def _split_top_level_semicolons_with_bg(command: str) -> list[tuple[str, bool]]:
     escaped = False
     paren_depth = 0
     param_brace_depth = 0
-    sub_stack: list[tuple[bool, int]] = []
+    sub_stack: list[tuple[bool, int, int]] = []
     i = 0
     n = len(command)
     while i < n:
@@ -1703,9 +1728,10 @@ def _split_top_level_semicolons_with_bg(command: str) -> list[tuple[str, bool]]:
             i += 2
             continue
         if not in_sq and not in_bt and ch == "$" and i + 1 < n and command[i + 1] == "(":
-            sub_stack.append((in_dq, paren_depth))
+            sub_stack.append((in_dq, paren_depth, param_brace_depth))
             in_dq = False
             paren_depth = 1
+            param_brace_depth = 0
             buf.append("$(")
             i += 2
             continue
@@ -1729,9 +1755,7 @@ def _split_top_level_semicolons_with_bg(command: str) -> list[tuple[str, bool]]:
                 continue
         if not in_sq and not in_dq and not in_bt:
             if param_brace_depth > 0:
-                if ch == "{":
-                    param_brace_depth += 1
-                elif ch == "}":
+                if ch == "}":
                     param_brace_depth -= 1
                 buf.append(ch)
                 i += 1
@@ -1740,7 +1764,7 @@ def _split_top_level_semicolons_with_bg(command: str) -> list[tuple[str, bool]]:
                 paren_depth += 1
             elif ch == ")":
                 if sub_stack and paren_depth == 1:
-                    in_dq, paren_depth = sub_stack.pop()
+                    in_dq, paren_depth, param_brace_depth = sub_stack.pop()
                 elif paren_depth > 0:
                     paren_depth -= 1
             elif paren_depth == 0 and not sub_stack and ch in (";", "\n"):
@@ -2358,12 +2382,13 @@ def _peel_outer_enclosures(text: str) -> tuple[str, bool, bool]:
         return text, False, False
     match_close: dict[int, int] = {}
     stack: list[tuple[str, int]] = []
-    sub_stack: list[tuple[bool, int]] = []
+    sub_stack: list[tuple[bool, int, int]] = []
     in_sq = False
     ansi_c_sq = False
     in_dq = False
     in_bt = False
     escaped = False
+    param_brace_depth = 0
     i = 0
     while i < n:
         ch = text[i]
@@ -2375,14 +2400,22 @@ def _peel_outer_enclosures(text: str) -> tuple[str, bool, bool]:
             escaped = True
             i += 1
             continue
+        if not in_sq and not in_bt and ch == "$" and i + 1 < n and text[i + 1] == "$":
+            i += 2
+            continue
         if not in_sq and not in_dq and not in_bt and ch == "$" and i + 1 < n and text[i + 1] == "'":
             in_sq = True
             ansi_c_sq = True
             i += 2
             continue
+        if not in_sq and not in_dq and not in_bt and ch == "$" and i + 1 < n and text[i + 1] == "{":
+            param_brace_depth += 1
+            i += 2
+            continue
         if not in_sq and not in_bt and ch == "$" and i + 1 < n and text[i + 1] == "(":
-            sub_stack.append((in_dq, len(stack)))
+            sub_stack.append((in_dq, len(stack), param_brace_depth))
             in_dq = False
+            param_brace_depth = 0
             stack.append(("$(", i + 1))
             i += 2
             continue
@@ -2402,13 +2435,18 @@ def _peel_outer_enclosures(text: str) -> tuple[str, bool, bool]:
                 i += 1
                 continue
         if not in_sq and not in_dq and not in_bt:
+            if param_brace_depth > 0:
+                if ch == "}":
+                    param_brace_depth -= 1
+                i += 1
+                continue
             if ch in ("(", "{"):
                 stack.append((ch, i))
             elif ch in (")", "}"):
                 if ch == ")" and stack and stack[-1][0] == "$(":
                     stack.pop()
                     if sub_stack:
-                        in_dq, _ = sub_stack.pop()
+                        in_dq, _, param_brace_depth = sub_stack.pop()
                 else:
                     want = "(" if ch == ")" else "{"
                     if stack and stack[-1][0] == want:
@@ -2431,10 +2469,10 @@ def _peel_outer_enclosures(text: str) -> tuple[str, bool, bool]:
         if c_idx is None or c_idx >= hi:
             break
         tail = text[c_idx + 1 : hi].strip()
-        # R14-B2: Only peel when tail is purely redirects (never drop `| tail` or `&& pytest`)!
+        # R14-B2 / R15-B2: Only peel when tail is purely redirects (no `|`, `&&`, `;`, `\n`, `&`)!
         if tail and not re.match(r"(?:\d*[<>]|&>)", tail):
             break
-        if tail and len(_split_top_level_delims(tail, ("&&", "||", "|"))) > 1:
+        if tail and not _is_single_command_tail(tail):
             break
         if tail and _has_unquoted_gt(tail):
             has_outer_redir = True
@@ -2459,7 +2497,7 @@ def _split_top_level_delims(command: str, delimiters: tuple[str, ...]) -> list[s
     escaped = False
     paren_depth = 0
     param_brace_depth = 0
-    sub_stack: list[tuple[bool, int]] = []
+    sub_stack: list[tuple[bool, int, int]] = []
     i = 0
     n = len(command)
     while i < n:
@@ -2506,11 +2544,12 @@ def _split_top_level_delims(command: str, delimiters: tuple[str, ...]) -> list[s
             buf.append("${")
             i += 2
             continue
-        # R12-B1: `$(...)` inside double quotes starts a fresh quote context (`echo "$(grep "(")"`)
+        # R12-B1 / R15-B1: `$(...)` starts a fresh quote & param-brace context
         if not in_sq and not in_bt and ch == "$" and i + 1 < n and command[i + 1] == "(":
-            sub_stack.append((in_dq, paren_depth))
+            sub_stack.append((in_dq, paren_depth, param_brace_depth))
             in_dq = False
             paren_depth = 1
+            param_brace_depth = 0
             buf.append("$(")
             i += 2
             continue
@@ -2534,9 +2573,7 @@ def _split_top_level_delims(command: str, delimiters: tuple[str, ...]) -> list[s
                 continue
         if not in_sq and not in_dq and not in_bt:
             if param_brace_depth > 0:
-                if ch == "{":
-                    param_brace_depth += 1
-                elif ch == "}":
+                if ch == "}":
                     param_brace_depth -= 1
                 buf.append(ch)
                 i += 1
@@ -2548,7 +2585,7 @@ def _split_top_level_delims(command: str, delimiters: tuple[str, ...]) -> list[s
                 continue
             if ch == ")":
                 if sub_stack and paren_depth == 1:
-                    in_dq, paren_depth = sub_stack.pop()
+                    in_dq, paren_depth, param_brace_depth = sub_stack.pop()
                 elif paren_depth > 0:
                     paren_depth -= 1
                 buf.append(ch)

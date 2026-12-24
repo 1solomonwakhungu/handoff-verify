@@ -8849,3 +8849,37 @@ def test_issue_23_opus_r14_b2_and_nb1_nb4_subshell_redirect_tail_param_exp_and_p
         assert (
             _run_claude_jsonl("All tests passed.", [_bash_call(ok_cmd, "6 passed in 0.5s")]) == []
         ), f"R14-B2/NB1/NB4 false alarm: {ok_cmd!r}"
+
+
+def test_issue_23_opus_r15_b1_b2_nb1_param_exp_cmd_subst_and_semi_redir_tails() -> None:
+    """Opus R15 B1, B2, NB1: `${...$(...)}`, `${x//{/a}`, and `( (...) >r; pytest)` pass & fail."""
+    cases = [
+        # B1: `$(...)` and bare `{` inside unquoted `${...}`
+        "cd ${ROOT:-$(pwd)} && pytest -q",
+        "export V=${V:-$(cat VERSION)}; pytest -q",
+        "export V=${V:-$(cat VERSION)}\npytest -q",
+        "ruff check ${D:-$(pwd)} && pytest -q",
+        "export PATH=${PATH:+$PATH:$(pwd)/bin} && pytest -q",
+        "echo ${arr[$((i+1))]} && pytest -q",
+        "bash -c 'cd ${ROOT:-$(pwd)} && pytest -q'",
+        "echo ${x//{/a} && pytest -q",
+        "echo ${x%%{*} && pytest -q",
+        # B2: `;` and newline after redirected inner subshell/brace group
+        "( (cd a && ls) >/dev/null; pytest -q)",
+        "((cd a && ls) >/dev/null; pytest -q)",
+        "({ ls; } >/dev/null 2>&1; pytest -q)",
+        "({ ls; } >/dev/null 2>&1\npytest -q)",
+        # NB1: `${sig%%(*}` inside a subshell
+        "(fn=${sig%%(*} && pytest -q)",
+    ]
+    for cmd in cases:
+        assert (
+            _run_claude_jsonl("All tests passed.", [_bash_call(cmd, "6 passed in 0.5s")]) == []
+        ), f"R15 passing false alarm: {cmd!r}"
+        assert _run_claude_jsonl(
+            "All tests passed.",
+            [
+                _bash_call("npm test", "5 passing"),
+                _bash_call(cmd, "1 failed, 5 passed", exit_code=1),
+            ],
+        ) == [("ACTION_EXECUTION_FAILED", "test_run")], f"R15 missed failure: {cmd!r}"
