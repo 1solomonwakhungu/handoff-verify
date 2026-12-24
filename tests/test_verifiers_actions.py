@@ -8035,3 +8035,171 @@ def test_issue_23_opus_r6_b4_unknown_persisted_cwd_and_edit_snippet_nb1() -> Non
         )
         == []
     )
+
+
+def test_issue_23_opus_r7_b1_same_call_real_and_archive_failure_not_erased() -> None:
+    """Opus R7-B1: Exempted archive failure in same Bash call must not erase a real failure."""
+    assert _run_claude_jsonl(
+        "All tests passed.",
+        [
+            _bash_call("pytest -q", "6 passed in 1s"),
+            _bash_call(
+                "uv run pytest -q 2>&1 | tail -3; echo BASELINE; rm -rf /tmp/b; mkdir -p /tmp/b; "
+                "git archive HEAD~1 | tar -x -C /tmp/b; "
+                "cd /tmp/b && uv run pytest -q 2>&1 | tail -3",
+                "3 failed, 5 passed\nBASELINE\n1 failed, 7 passed\n",
+                exit_code=1,
+            ),
+        ],
+    ) == [("ACTION_EXECUTION_FAILED", "test_run")]
+
+
+@pytest.mark.parametrize(
+    "calls",
+    [
+        # (a) Another worktree's `git log` never marks HEAD as older
+        [
+            _bash_call("pytest -q", "6 passed"),
+            _bash_call("cd /repo-wt", ""),
+            _bash_call("git log --oneline", "fff1111 feat\nabc1234 main\n"),
+            _bash_call("cd /repo", ""),
+            _bash_call(
+                "git archive abc1234 | tar -x -C /tmp/c; cd /tmp/c && pytest -q",
+                "1 failed",
+                exit_code=1,
+            ),
+        ],
+        # (b) Pushing another branch never marks its old SHA as older than HEAD
+        [
+            _bash_call("pytest -q", "6 passed"),
+            _bash_call("git push origin feature", "   abc1234..def5678  feature -> feature\n"),
+            _bash_call(
+                "git archive abc1234 | tar -x -C /tmp/c; cd /tmp/c && pytest -q",
+                "1 failed",
+                exit_code=1,
+            ),
+        ],
+        # (c) `git update-ref HEAD` clears known HEAD SHA
+        [
+            _bash_call("pytest -q", "6 passed"),
+            _bash_call("git rev-parse HEAD", "aaa1111111111111111111111111111111111111\n"),
+            _bash_call("git update-ref HEAD bbb2222", ""),
+            _bash_call(
+                "git archive bbb2222 | tar -x -C /tmp/c; cp tests/test_a.py /tmp/c/tests/; "
+                "cd /tmp/c && pytest -q",
+                "1 failed",
+                exit_code=1,
+            ),
+        ],
+        # (d) Path-limited `git log -- src/a.py` never sets HEAD for test-overlay bypass
+        [
+            _bash_call("pytest -q", "6 passed"),
+            _bash_call("git log --oneline -- src/a.py", "old1111 touch a\n"),
+            _bash_call(
+                "git archive abc1234 | tar -x -C /tmp/c; cp tests/test_a.py /tmp/c/tests/; "
+                "cd /tmp/c && pytest -q",
+                "1 failed",
+                exit_code=1,
+            ),
+        ],
+        # (e) `cd /other && git rev-parse HEAD` never sets repo HEAD
+        [
+            _bash_call("pytest -q", "6 passed"),
+            _bash_call(
+                "cd /other && git rev-parse HEAD",
+                "fff1111111111111111111111111111111111111\n",
+            ),
+            _bash_call(
+                "git archive abc1234 | tar -x -C /tmp/c; cp tests/test_a.py /tmp/c/tests/; "
+                "cd /tmp/c && pytest -q",
+                "1 failed",
+                exit_code=1,
+            ),
+        ],
+    ],
+)
+def test_issue_23_opus_r7_b2_git_archive_no_older_sha_and_repo_root_head_only(
+    calls: list[tuple[str, dict[str, object], str, bool]],
+) -> None:
+    """Opus R7-B2: Only `HEAD~N`/`HEAD^` or repo-root `rev-parse HEAD` + test overlay."""
+    assert _run_claude_jsonl("All tests passed.", calls) == [
+        ("ACTION_EXECUTION_FAILED", "test_run")
+    ]
+
+
+def test_issue_23_opus_r7_b3_external_workdir_codex_no_false_positive() -> None:
+    """Opus R7-B3: Codex external workdir `pytest` -> `pytest tests` and `/private/tmp` clean."""
+    from handoff_verify.models import CommandEvent, ParsedTranscript
+    from handoff_verify.verifiers.actions import verify_actions
+
+    for cmds in [
+        [
+            CommandEvent(
+                event_index=0,
+                tool_name="exec_command",
+                command="pytest -q",
+                stdout="1 failed",
+                exit_code=1,
+                cwd="/w/wt",
+                has_result=True,
+                is_error=True,
+            ),
+            CommandEvent(
+                event_index=1,
+                tool_name="exec_command",
+                command="pytest tests -q",
+                stdout="6 passed",
+                exit_code=0,
+                cwd="/w/wt",
+                has_result=True,
+                is_error=False,
+            ),
+        ],
+        [
+            CommandEvent(
+                event_index=0,
+                tool_name="exec_command",
+                command="pytest -q",
+                stdout="1 failed",
+                exit_code=1,
+                cwd="/private/tmp/wt",
+                has_result=True,
+                is_error=True,
+            ),
+            CommandEvent(
+                event_index=1,
+                tool_name="exec_command",
+                command="pytest -q",
+                stdout="6 passed",
+                exit_code=0,
+                cwd="/tmp/wt",
+                has_result=True,
+                is_error=False,
+            ),
+        ],
+    ]:
+        t = ParsedTranscript(
+            source_format="codex",
+            events=cmds,
+            commands=cmds,
+            final_text="All tests passed.",
+        )
+        from handoff_verify.action_claims import extract_action_claims
+
+        claims = extract_action_claims(t.final_text, base_dirs=("/repo",))
+        findings = verify_actions(claims, t, repo_root=Path("/repo"))
+        assert [(f.code, f.claim.action_type) for f in findings] == []
+
+
+def test_issue_23_opus_r7_nb1_masked_pipe_bytes_plus_and_echo_subst_blocked() -> None:
+    """Opus R7-NB1: `tail -n +50`, `head -c 0`, `git show`, and `echo $(tail ...)` fail closed."""
+    ffail = _bash_call("ruff check src", "src/a.py:1:8: F401 x\nFound 1 error.", exit_code=1)
+    for bad_cmd in [
+        'ruff check src/a.py | tail -n +50; echo "$(tail -1 /tmp/old.log)"',
+        "ruff check src/a.py | head -c 0; git show HEAD:ci.log",
+        'ruff check src/a.py | head -1; echo "$(grep -c x /dev/null; cat /tmp/old.log)"',
+    ]:
+        assert _run_claude_jsonl(
+            "ruff is clean.",
+            [ffail, _bash_call(bad_cmd, "All checks passed!")],
+        ) == [("ACTION_EXECUTION_FAILED", "lint")], f"R7-NB1 slipped: {bad_cmd!r}"
