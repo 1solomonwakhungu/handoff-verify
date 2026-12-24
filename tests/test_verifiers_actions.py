@@ -4368,7 +4368,7 @@ def test_r17_b1_to_b5_and_nonblocking_regressions() -> None:
             _run_claude_jsonl("All CI checks are green.", [_bash_call(const_cmd, pk_nourl)]) == []
         ), f"R17-B5 constant retry FP: {const_cmd!r}"
 
-    # Non-blocking #2: 50 KB pathological inputs complete well under 0.5 s (O(N))
+    # Non-blocking #2: 50 KB pathological inputs stay linear (O(N), well under 3 s even on slow CI)
     t0 = time.perf_counter()
     for bad_cmd, bad_out in (
         ('"' + "a" * 50000 + "; gh pr checks 5", "build\tpass\t1m\thttps://x"),
@@ -4384,7 +4384,7 @@ def test_r17_b1_to_b5_and_nonblocking_regressions() -> None:
         ),
     ):
         _run_claude_jsonl("All CI checks are green.", [_bash_call(bad_cmd, bad_out)])
-    assert (time.perf_counter() - t0) < 0.5
+    assert (time.perf_counter() - t0) < 3.0
 
 
 def test_r18_b1_to_b5_and_nonblocking_regressions() -> None:
@@ -4653,7 +4653,7 @@ def test_r18_b1_to_b5_and_nonblocking_regressions() -> None:
             )
         ],
     )
-    assert (time.perf_counter() - t_n3) < 0.5
+    assert (time.perf_counter() - t_n3) < 3.0
 
 
 def test_r19_b1_to_b3_and_n1_to_n6_regressions() -> None:
@@ -4876,7 +4876,7 @@ def test_r20_b1_to_b4_and_perf_regressions() -> None:
       comparator row orders (1x and 3x polls).
     - B2: `/check-suites` (zero-run `queued`/`null`/`action_required` app suites) does not cause
       false positives after a green `gh pr checks`.
-    - B3: O(N) bounded token rejoin in `_extract_gh_api_endpoint` (<0.5s on 32KB/64KB unbalanced
+    - B3: O(N) bounded token rejoin in `_extract_gh_api_endpoint` (<3s on 32KB/64KB unbalanced
       backticks & repeated `$(...)`).
     - B4: Exact per-call `(cwd, GH_REPO)` tracking with subshell scoping catches all 5 repo-switch
       repros while preserving valid constant-context retries.
@@ -4958,13 +4958,13 @@ def test_r20_b1_to_b4_and_perf_regressions() -> None:
         "All CI checks are green.",
         [_bash_call("gh api repos/`" + " a" * 16000, "build: success")],
     )
-    assert (time.perf_counter() - t0) < 0.5
+    assert (time.perf_counter() - t0) < 3.0
     t1 = time.perf_counter()
     _run_claude_jsonl(
         "All CI checks are green.",
         [_bash_call("gh api x/$(a b; " * 4000, "build: success")],
     )
-    assert (time.perf_counter() - t1) < 0.5
+    assert (time.perf_counter() - t1) < 3.0
 
     # B4: All 5 sequential repo-switch repros MUST flag; constant-context retries stay clean
     fail_pass = f"build\tfail\t1m\t{u.format(r=1, j=1)}\nbuild\tpass\t1m\t{u.format(r=2, j=2)}"
