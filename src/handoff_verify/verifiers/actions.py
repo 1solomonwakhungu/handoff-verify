@@ -1133,7 +1133,7 @@ class _ActionExecution:
     clause_index: int = -1  # Clause index within CommandEvent (-1 for non-command tools)
     seg_index: int = -1  # Segment index within clause (-1 for non-command tools)
     lint_rule_flags: frozenset[str] = frozenset()  # Exact rule/exclude/per-file lint flags
-    lint_config_flag: str | None = None  # Explicit `--config` / `-c` path if passed to linter
+    lint_config_flags: tuple[str, ...] = ()  # All `--config` / `-c` values in order (R3-3)
     lint_disqualifying: bool = False  # True if `--exit-zero`, `--diff`, `--show-files`, etc.
     lint_proven_clean: bool = False  # True if unmasked exit 0 or explicit resolved summary in out
 
@@ -2401,6 +2401,7 @@ _RUFF_REMAINING_COUNT_RE = re.compile(
     r"\bFound\s+\d+\s+errors?\s*\(\d+\s+fixed,\s*(\d+)\s+remaining\)"
 )
 _RUFF_FOUND_COUNT_RE = re.compile(r"\bFound\s+(\d+)\s+errors?\b")
+_LINT_NO_FILES_RE = re.compile(r"\bno\s+(?:python\s+)?files\s+found\b", re.I)
 _MAX_RUFF_DIAG_MATCHES = 5000
 
 _LINTER_CONFIG_BASENAMES: frozenset[str] = frozenset(
@@ -2424,6 +2425,8 @@ _LINTER_CONFIG_BASENAMES: frozenset[str] = frozenset(
         ".golangci.yaml",
         ".editorconfig",
         ".pre-commit-config.yaml",
+        ".gitignore",
+        ".ignore",
     }
 )
 _LINTER_CONFIG_PREFIXES: tuple[str, ...] = (
@@ -2568,15 +2571,46 @@ _LINT_STRICT_VALUE_FLAGS: frozenset[str] = frozenset(
         "--extend-per-file-ignores",
         "--line-length",
         "--target-version",
+        "--max-warnings",
+        "--rule",
+        "--max-complexity",
+        "--fail-under",
+        "--max-line-length",
+        "--disable",
+        "--enable",
+        "--ext",
+        "--plugin",
+        "--env",
+        "--parser",
+        "--rcfile",
+        "--ignore-path",
+        "--ignore-pattern",
     }
 )
 _LINT_STRICT_BOOL_FLAGS: frozenset[str] = frozenset(
     {"--isolated", "--no-respect-gitignore", "--preview", "--no-preview", "--force-exclude"}
 )
+_LINT_DISQUALIFYING_FLAGS: frozenset[str] = frozenset(
+    {
+        "--exit-zero",
+        "-e",
+        "--diff",
+        "--show-files",
+        "--statistics",
+        "--add-noqa",
+        "--fix-only",
+        "--watch",
+        "-w",
+        "--help",
+        "-h",
+        "--version",
+        "-V",
+        "--show-settings",
+        "--explain",
+    }
+)
 _LINT_HARMLESS_BOOL_FLAGS: frozenset[str] = frozenset(
     {
-        "-q",
-        "--quiet",
         "-v",
         "--verbose",
         "-s",
@@ -2592,13 +2626,19 @@ _LINT_HARMLESS_BOOL_FLAGS: frozenset[str] = frozenset(
         "--check",
     }
 )
+_RUFF_ONLY_HARMLESS_BOOL_FLAGS: frozenset[str] = frozenset({"-q", "--quiet"})
 _LINT_HARMLESS_VALUE_FLAGS: frozenset[str] = frozenset(
     {"--output-format", "--cache-dir", "--color"}
+)
+_LINT_ENV_CONFIG_RE = re.compile(
+    r"(?:^|[\s;&|])(?:RUFF_CONFIG|ESLINT_USE_FLAT_CONFIG|FLAKE8_CONFIG)\s*="
 )
 _PY_OPAQUE_MOD_ATTRS: frozenset[str] = frozenset(
     {
         "os",
+        "_os",
         "sys",
+        "_sys",
         "io",
         "codecs",
         "builtins",
@@ -2629,23 +2669,37 @@ def _canonical_scope_path(path: str, base_dirs: tuple[str, ...]) -> str:
 
 def _extract_lint_option_signature(
     seg: ParsedShellSegment,
-) -> tuple[frozenset[str], str | None, bool]:
-    """Extract `(strict_flags, config_flag, is_disqualifying)` for lint equivalence (N2/B7)."""
+    *,
+    raw_cmd: str = "",
+) -> tuple[frozenset[str], tuple[str, ...], bool]:
+    """Extract `(strict_flags, config_flags, is_disqualifying)` for lint equivalence (N2/R3-3)."""
     clean = _strip_shell_redirects(seg.args)
     strict_flags: set[str] = set()
-    config_flag: str | None = None
-    disqualifying = False
+    config_flags: list[str] = []
+    disqualifying = bool(
+        _LINT_ENV_CONFIG_RE.search(seg.raw_segment)
+        or (raw_cmd and _LINT_ENV_CONFIG_RE.search(raw_cmd))
+    )
     idx = 0
     n = len(clean)
     while idx < n:
         a = clean[idx]
         low = a.lower()
+        if low == "--":
+            break
         if low in ("--config", "-c") and idx + 1 < n:
-            config_flag = clean[idx + 1].strip("'\"")
+            config_flags.append(clean[idx + 1].strip("'\""))
             idx += 2
             continue
         if low.startswith("--config="):
-            config_flag = a.split("=", 1)[1].strip("'\"")
+            config_flags.append(a.split("=", 1)[1].strip("'\""))
+            idx += 1
+            continue
+        if low in _LINT_DISQUALIFYING_FLAGS or any(
+            low.startswith(df + "=") for df in _LINT_DISQUALIFYING_FLAGS if df.startswith("--")
+        ):
+            disqualifying = True
+            strict_flags.add(low)
             idx += 1
             continue
         if low in _LINT_STRICT_VALUE_FLAGS and idx + 1 < n:
@@ -2665,7 +2719,9 @@ def _extract_lint_option_signature(
             strict_flags.add(low)
             idx += 1
             continue
-        if low in _LINT_HARMLESS_BOOL_FLAGS:
+        if low in _LINT_HARMLESS_BOOL_FLAGS or (
+            seg.prog == "ruff" and low in _RUFF_ONLY_HARMLESS_BOOL_FLAGS
+        ):
             idx += 1
             continue
         if low in _LINT_HARMLESS_VALUE_FLAGS and idx + 1 < n:
@@ -2675,11 +2731,18 @@ def _extract_lint_option_signature(
             idx += 1
             continue
         if low.startswith("-"):
-            # Any unknown or disqualifying flag (`--exit-zero`, `--diff`, `--show-files`,
-            # `--add-noqa`, `--statistics`, `-e`, etc.) disqualifies strict narrow proofs!
-            disqualifying = True
+            # Record ALL unknown flags on BOTH sides so stricter flags on `fail_ex`
+            # (e.g. eslint `--max-warnings 0`, flake8 `--max-complexity 5`, pylint `--enable=all`)
+            # are never silently dropped on a narrower pass (R3-3).
+            if "=" in a:
+                k, v = a.split("=", 1)
+                strict_flags.add(f"{k.lower()}={v.strip(chr(39) + chr(34))}")
+            else:
+                strict_flags.add(low)
+                if idx + 1 < n and not clean[idx + 1].startswith("-") and idx + 2 < n:
+                    strict_flags.add(f"{low}:{clean[idx + 1].strip(chr(39) + chr(34))}")
         idx += 1
-    return frozenset(strict_flags), config_flag, disqualifying
+    return frozenset(strict_flags), tuple(config_flags), disqualifying
 
 
 def _lint_options_compatible(
@@ -2688,26 +2751,30 @@ def _lint_options_compatible(
     *,
     is_baseline: bool,
 ) -> bool:
-    """Require strict rule/config equivalence for baselines and narrow passes (N2/B7)."""
+    """Require strict rule/config equivalence for baselines and narrow passes (N2/R3-3)."""
     if cand_ex.lint_disqualifying:
         return False
-    # Exact match required on ALL rule-selecting, ignoring, excluding, per-file, and isolated flags!
+    # Exact match required on ALL rule-selecting, ignoring, excluding, per-file, and unknown flags!
     if cand_ex.lint_rule_flags != fail_ex.lint_rule_flags:
         return False
-    if cand_ex.lint_config_flag == fail_ex.lint_config_flag:
+    if cand_ex.lint_config_flags == fail_ex.lint_config_flags:
         return True
     if is_baseline:
         return False
-    # Never allow dropping a `--config` flag that was present on `fail_ex`!
-    if fail_ex.lint_config_flag is not None:
+    # Never allow dropping or altering explicit `--config` flags present on `fail_ex`!
+    if fail_ex.lint_config_flags:
         return False
-    # When `fail_ex` had no `--config`, accept ONLY a repo-local standard config filename
-    # (`pyproject.toml`, `ruff.toml`, `.ruff.toml`), never `/tmp/empty.toml` or `/dev/null`.
-    assert cand_ex.lint_config_flag is not None
-    cfg = cand_ex.lint_config_flag
-    if cfg.startswith("/") or ".." in cfg.split("/"):
+    # When `fail_ex` had no `--config` and targeted an external path (`/tmp/...`), accept ONLY a
+    # single bare standard config filename (`pyproject.toml`, `ruff.toml`, `.ruff.toml`) — never
+    # nested paths, inline overrides, or adding a different config on repo-local paths!
+    if not any(ft.startswith("/") for ft in fail_ex.targets):
         return False
-    return posixpath.basename(cfg).lower() in _STANDARD_RUFF_CONFIG_BASENAMES
+    if len(cand_ex.lint_config_flags) != 1:
+        return False
+    cfg = cand_ex.lint_config_flags[0]
+    if "/" in cfg or "\\" in cfg or "=" in cfg:
+        return False
+    return cfg.lower() in _STANDARD_RUFF_CONFIG_BASENAMES
 
 
 def _is_linter_config_path(path: str) -> bool:
@@ -2797,7 +2864,11 @@ def _analyze_python_static_writes(
             if mod == "pathlib":
                 has_pathlib = True
             for alias in node.names:
-                if alias.name == "*":
+                if (
+                    alias.name == "*"
+                    or alias.name in _PY_OPAQUE_MOD_ATTRS
+                    or alias.name.startswith("__")
+                ):
                     return set(), False
                 if mod == "pathlib" and alias.asname and alias.name == "Path":
                     return set(), False
@@ -2813,8 +2884,10 @@ def _analyze_python_static_writes(
             assign_counts[node.name] = assign_counts.get(node.name, 0) + 1
         elif isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del)):
             assign_counts[node.id] = assign_counts.get(node.id, 0) + 1
-        elif isinstance(node, ast.ExceptHandler) and node.name:
+        elif isinstance(node, (ast.ExceptHandler, ast.MatchAs, ast.MatchStar)) and node.name:
             shadowed_names.add(node.name)
+        elif isinstance(node, ast.MatchMapping) and node.rest:
+            shadowed_names.add(node.rest)
 
     const_str: dict[str, str] = {}
     const_path: dict[str, str] = {}
@@ -3274,6 +3347,28 @@ def _segment_delta_writes(
     low_args = [a.lower() for a in clean_args]
 
     if prog in _DELTA_PURE_READONLY_PROGS:
+        raw_cmd_word = seg.tokens[0] if seg.tokens else ""
+        if "/" in raw_cmd_word:
+            if prog in (
+                "cd",
+                "pwd",
+                "echo",
+                "true",
+                "false",
+                "test",
+                "[",
+                "[[",
+                "export",
+                "unset",
+                "local",
+                "wait",
+                "type",
+            ):
+                return set(), set(), False
+            if not raw_cmd_word.startswith(
+                ("/bin/", "/usr/bin/", "/usr/local/bin/", "/opt/homebrew/bin/")
+            ):
+                return set(), set(), False
         return redir_files, set(), True
 
     if prog == "rg":
@@ -3338,6 +3433,21 @@ def _segment_delta_writes(
         if "check" in low_args and not any(
             a in ("--fix", "--fix-only", "--unsafe-fixes", "--add-noqa") for a in low_args
         ):
+            # Reject `--config 'fix=true'` or custom configs that may enable auto-fixing!
+            for ri, ra in enumerate(clean_args):
+                rlow = ra.lower()
+                cfg_val: str | None = None
+                if rlow in ("--config", "-c") and ri + 1 < len(clean_args):
+                    cfg_val = clean_args[ri + 1].strip("'\"")
+                elif rlow.startswith("--config="):
+                    cfg_val = ra.split("=", 1)[1].strip("'\"")
+                if cfg_val is not None and (
+                    "=" in cfg_val
+                    or "/" in cfg_val
+                    or "\\" in cfg_val
+                    or cfg_val.lower() not in _STANDARD_RUFF_CONFIG_BASENAMES
+                ):
+                    return set(), set(), False
             return redir_files, set(), True
         if "format" in low_args:
             if "--check" in low_args or "--diff" in low_args:
@@ -3458,6 +3568,31 @@ def _segment_delta_writes(
             return exact, dirs, True
         return set(), set(), False
 
+    if prog in ("pytest", "py.test"):
+        if not any(
+            any(
+                bad in a
+                for bad in (
+                    "snapshot",
+                    "update",
+                    "fix",
+                    "write",
+                    "record",
+                    "golden",
+                    "junit",
+                    "html",
+                    "output",
+                    "cov-report",
+                    "basetemp",
+                    "log-file",
+                    "resultlog",
+                )
+            )
+            for a in low_args
+        ):
+            return redir_files, set(), True
+        return set(), set(), False
+
     if prog in ("python", "python3", "py"):
         if "-m" in clean_args:
             m_i = clean_args.index("-m")
@@ -3563,24 +3698,32 @@ def _make_scope_matchers(
 ) -> tuple[Any, Any, frozenset[str]]:
     """Build shared `(_in_fail_scope, _dir_overlaps_fail_scope, canon_targets)` matchers."""
     canon_targets = frozenset(_canonical_scope_path(ft, base_dirs) for ft in fail_ex.targets)
+    canon_targets_low = frozenset(ft.lower() for ft in canon_targets)
     canon_cwd = _canonical_scope_path(fail_ex.cwd_sub, base_dirs) if fail_ex.cwd_sub else None
+    canon_cwd_low = canon_cwd.lower() if canon_cwd else None
 
     def _in_fail_scope(path: str) -> bool:
-        cp = _canonical_scope_path(path, base_dirs)
-        if canon_targets:
-            return any(_target_covers(ft, cp) for ft in canon_targets)
+        cp = _canonical_scope_path(path, base_dirs).lower()
+        if canon_targets_low:
+            return any(_target_covers(ft, cp) for ft in canon_targets_low)
         if cp.startswith("/"):
             return False
-        if canon_cwd:
-            return _target_covers(canon_cwd, cp)
+        if canon_cwd_low:
+            return _target_covers(canon_cwd_low, cp)
         return True
 
     def _dir_overlaps_fail_scope(dir_path: str) -> bool:
-        cp = _canonical_scope_path(dir_path, base_dirs)
+        cp = _canonical_scope_path(dir_path, base_dirs).lower()
+        if not cp or cp == ".":
+            return (not canon_targets_low) or any(
+                not ft.startswith("/") for ft in canon_targets_low
+            )
+        if cp == "/":
+            return any(ft.startswith("/") for ft in canon_targets_low)
         if _in_fail_scope(cp):
             return True
-        if canon_targets:
-            return any(_target_covers(cp, ft) for ft in canon_targets)
+        if canon_targets_low:
+            return any(_target_covers(cp, ft) for ft in canon_targets_low)
         return not cp.startswith("/")
 
     return _in_fail_scope, _dir_overlaps_fail_scope, canon_targets
@@ -3599,6 +3742,9 @@ def _post_fail_trailing_probe_exempt(
     `fail_ex`'s own Bash call (e.g. `Bash#12` running `PYTHONPATH=... python3 p1.py > f.p1`,
     `python3 -m handoff_verify hook > hk.$r`, `for r in ...`, `echo "$(head ...)"`).
 
+    Note: Because this applies strictly to commands executed *after* the observed failure
+    within the same Bash call, an external `PYTHONPATH=... python3 script.py > /out_of_scope`
+    probe is tolerated even though static AST analysis does not inspect external `.py` files.
     Always fails closed on outer redirects, known writers (`git pull`, `ruff --fix`, `perl -pi`,
     inline `python3 -c`/heredoc writes), or unresolved redirects whose fixed prefix could fall
     in `fail_ex`'s scope (`>> $f`, `> src/$f`) (N7).
@@ -7571,6 +7717,7 @@ class _ActionEvidenceIndex:
         )
         self._persisted_cwd: str | None = None
         self._persisted_cwd_unknown: bool = False
+        self._known_head_shas: set[str] = set()
         self._build(transcript)
 
     def _record_verified_state(self, key: str, event_index: int) -> None:
@@ -8155,17 +8302,27 @@ class _ActionEvidenceIndex:
             and bool(_INVOCATION_ERROR_OUTPUT_RE.search(combined_out))
         )
 
-        # B1 / N5: Track `git archive <prior-rev>` extracted via `tar -x -C <dir>` BEFORE tests!
-        # Accept ONLY literal hex SHA (7-40 hex chars) or `HEAD~N`/`HEAD^...` (N >= 1).
+        # B1 / N5 / R3-4: Track `git archive <prior-rev>` extracted via `tar -x -C <dir>`
+        # BEFORE tests, using a strict allowlist and rejecting any SHA observed as HEAD!
         archive_prior_rev_re = re.compile(
             r"^(?:[0-9a-fA-F]{7,40}|(?:HEAD|@)(?:~[1-9]\d*|\^+[1-9]?\d*))$"
         )
-        archive_extracts: list[tuple[int, str]] = []  # (extract_clause_idx, extract_dir)
+
+        def _is_known_head_sha(rev: str) -> bool:
+            rlow = rev.lower()
+            if not re.fullmatch(r"[0-9a-f]{7,40}", rlow):
+                return False
+            return any(h.startswith(rlow) or rlow.startswith(h) for h in self._known_head_shas)
+
+        def _norm_archive_var(s: str) -> str:
+            return re.sub(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}", r"$\1", s).rstrip("/")
+
+        archive_extracts: list[tuple[int, int, str]] = []  # (ex_ci, ex_si, extract_dir)
         archive_files: dict[str, str] = {}  # output_tar_path -> validated prior rev
         for ai, a_cl in enumerate(clauses):
             clause_archive_rev: str | None = None
             clause_archive_out: str | None = None
-            for a_seg in a_cl.segments:
+            for a_si, a_seg in enumerate(a_cl.segments):
                 if a_seg.prog == "git" and a_seg.core_sig == ("git", "archive"):
                     clean_ga = _strip_shell_redirects(a_seg.args)
                     ga_pos: list[str] = []
@@ -8190,7 +8347,7 @@ class _ActionEvidenceIndex:
                         gi += 1
                     if ga_pos:
                         rev = ga_pos[0].strip("'\"")
-                        if archive_prior_rev_re.fullmatch(rev):
+                        if archive_prior_rev_re.fullmatch(rev) and not _is_known_head_sha(rev):
                             clause_archive_rev = rev
                             if clause_archive_out:
                                 archive_files[clause_archive_out] = rev
@@ -8241,46 +8398,149 @@ class _ActionEvidenceIndex:
                             or (tar_f_file is not None and tar_f_file in archive_files)
                         )
                     ):
-                        archive_extracts.append((ai, tar_c_dir.rstrip("/")))
+                        archive_extracts.append((ai, a_si, _norm_archive_var(tar_c_dir)))
 
-        def _archive_extract_intact(ex_ci: int, ex_dir: str, test_ci: int) -> bool:
-            """Verify `ex_dir` wasn't reassigned or overlaid with non-test source files (N5)."""
+        _ARCHIVE_ALLOW_RO_PROGS = frozenset(
+            {
+                "cd",
+                "pwd",
+                "echo",
+                "true",
+                "ls",
+                "cat",
+                "head",
+                "tail",
+                "wc",
+                "grep",
+                "egrep",
+                "fgrep",
+                "stat",
+                "test",
+                "[",
+                "[[",
+                "which",
+                "type",
+                "dirname",
+                "basename",
+                "realpath",
+                "readlink",
+            }
+        )
+
+        def _path_inside_extract(val: str, ex_dir: str) -> bool:
+            nv = _norm_archive_var(val.strip("'\""))
+            if not nv or nv == ".":
+                return True
+            if nv == ex_dir or nv.startswith(ex_dir + "/"):
+                return True
+            if nv.startswith("/") or nv.startswith("..") or "/../" in nv or nv.endswith("/.."):
+                return False
+            return not ("$" in nv or "`" in nv)
+
+        def _pythonpath_ok(text: str, ex_dir: str) -> bool:
+            for m_pp in re.finditer(r"(?:^|[\s;&|])PYTHONPATH=([^\s;&|]+)", text):
+                raw_pp = m_pp.group(1).strip("'\"")
+                for part in raw_pp.split(":"):
+                    if part and not _path_inside_extract(part, ex_dir):
+                        return False
+            return True
+
+        def _archive_extract_intact(
+            ex_ci: int,
+            ex_si: int,
+            ex_dir: str,
+            test_ci: int,
+            test_si: int,
+            test_seg: ParsedShellSegment,
+        ) -> bool:
+            """Strict allowlist verifying `ex_dir` wasn't overlaid or redirected (N5/R3-4)."""
             var_name: str | None = None
             if ex_dir.startswith("$"):
-                m_vn = re.match(r"^\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?(?:/|$)", ex_dir)
+                m_vn = re.match(r"^\$([A-Za-z_][A-Za-z0-9_]*)(?:/|$)", ex_dir)
                 if m_vn:
                     var_name = m_vn.group(1)
-            # Check raw command for var reassignment after the `git archive` clause
             if var_name:
-                assign_re = re.compile(rf"(?:^|[;\n&|])\s*{re.escape(var_name)}\+?=")
-                # Find any reassignment of `var_name` after the first `git archive` occurrence
+                assign_re = re.compile(rf"(?:^|[;\n&|])\s*(?:export\s+)?{re.escape(var_name)}\+?=")
                 ga_idx = raw_cmd.find("git archive")
                 if ga_idx >= 0 and assign_re.search(raw_cmd[ga_idx:]):
                     return False
-            for mid_ci in range(ex_ci + 1, test_ci):
-                for mid_seg in clauses[mid_ci].segments:
-                    if mid_seg.prog in ("cp", "rsync", "mv", "tar"):
-                        mid_args = [
-                            a for a in _strip_shell_redirects(mid_seg.args) if not a.startswith("-")
-                        ]
-                        if mid_seg.prog == "cp" and len(mid_args) >= 2:
-                            dst_m = mid_args[-1].rstrip("/")
-                            srcs_m = mid_args[:-1]
-                            if dst_m == ex_dir or dst_m.startswith(ex_dir + "/"):
-                                # Allow ONLY test-file copies (`tests/...`, `test/...`, `*test*`)
-                                for src_m in srcs_m:
-                                    s_low = src_m.strip("'\"").lower()
-                                    base_m = posixpath.basename(s_low.rstrip("/"))
-                                    if not (
-                                        s_low.startswith(("tests/", "test/"))
-                                        or base_m.startswith("test_")
-                                        or base_m.endswith(("_test.py", ".test.ts", ".test.js"))
-                                    ):
-                                        return False
-                        elif any(
-                            a.rstrip("/") == ex_dir or a.startswith(ex_dir + "/") for a in mid_args
-                        ):
+
+            # Check `PYTHONPATH` anywhere in the command (e.g. `export PYTHONPATH=/repo/src`)
+            # and on the test segment itself!
+            if not _pythonpath_ok(raw_cmd, ex_dir) or not _pythonpath_ok(
+                test_seg.raw_segment, ex_dir
+            ):
+                return False
+
+            # Check test segment positional path args stay inside `ex_dir`!
+            t_clean = _strip_shell_redirects(test_seg.args)
+            t_pos, _, _, _ = _extract_runner_positional_and_filter(test_seg.prog, tuple(t_clean))
+            for tp in t_pos:
+                if tp in ("-m", "pytest", "py.test", "unittest"):
+                    continue
+                if not _path_inside_extract(tp, ex_dir):
+                    return False
+
+            ex_pos = (ex_ci, ex_si)
+            test_pos = (test_ci, test_si)
+            for mid_ci in range(ex_ci, test_ci + 1):
+                mid_cl = clauses[mid_ci]
+                if mid_cl.has_outer_redirect:
+                    return False
+                for mid_si, mid_seg in enumerate(mid_cl.segments):
+                    cur = (mid_ci, mid_si)
+                    if cur <= ex_pos or cur >= test_pos:
+                        continue
+                    if mid_seg.has_outer_redirect:
+                        return False
+                    if _extract_raw_redirect_words(mid_seg.raw_segment):
+                        return False
+                    if mid_seg.prog in _ARCHIVE_ALLOW_RO_PROGS:
+                        continue
+                    if mid_seg.prog == "export":
+                        if not _pythonpath_ok(mid_seg.raw_segment, ex_dir):
                             return False
+                        continue
+                    if mid_seg.prog == "git" and mid_seg.core_sig[1] in _DELTA_GIT_READONLY_SUBS:
+                        continue
+                    if mid_seg.prog == "cp":
+                        clean_cp = _strip_shell_redirects(mid_seg.args)
+                        cp_pos: list[str] = []
+                        cp_target_dir: str | None = None
+                        ci_cp = 0
+                        while ci_cp < len(clean_cp):
+                            ca = clean_cp[ci_cp]
+                            if ca in ("-t", "--target-directory") and ci_cp + 1 < len(clean_cp):
+                                cp_target_dir = clean_cp[ci_cp + 1]
+                                ci_cp += 2
+                                continue
+                            if ca.startswith("--target-directory="):
+                                cp_target_dir = ca.split("=", 1)[1]
+                                ci_cp += 1
+                                continue
+                            if not ca.startswith("-"):
+                                cp_pos.append(ca)
+                            ci_cp += 1
+                        srcs_m = cp_pos if cp_target_dir is not None else cp_pos[:-1]
+                        if not srcs_m:
+                            return False
+                        # Allow ONLY literal test-file copies (`tests/...`, `test/...`, `*test*`)
+                        for src_m in srcs_m:
+                            s_raw = src_m.strip("'\"")
+                            if any(ch in s_raw for ch in ("$", "*", "?", "[", "`")):
+                                return False
+                            s_low = s_raw.lower()
+                            base_m = posixpath.basename(s_low.rstrip("/"))
+                            if not (
+                                s_low.startswith(("tests/", "test/"))
+                                or base_m.startswith("test_")
+                                or base_m.endswith(("_test.py", ".test.ts", ".test.js"))
+                            ):
+                                return False
+                        continue
+                    # Fail closed on ALL other intervening commands (`git apply`, `patch`, `ln`,
+                    # `ditto`, `rsync`, `mv`, `tar`, `sed`, `python3`, etc.)!
+                    return False
             return True
 
         ruff_check_seg_count = sum(
@@ -8389,35 +8649,47 @@ class _ActionEvidenceIndex:
                                 combined_out, cwd_sub, self.base_dirs, seg_args=seg.args
                             )
                     lint_rule_flags: frozenset[str] = frozenset()
-                    lint_config_flag: str | None = None
+                    lint_config_flags: tuple[str, ...] = ()
                     lint_disqualifying = False
                     lint_proven_clean = False
                     if cat == "lint":
-                        lint_rule_flags, lint_config_flag, lint_disqualifying = (
-                            _extract_lint_option_signature(seg)
+                        lint_rule_flags, lint_config_flags, lint_disqualifying = (
+                            _extract_lint_option_signature(seg, raw_cmd=raw_cmd)
                         )
-                        if seg_st == "succeeded":
-                            if not exit_code_could_be_masked:
-                                lint_proven_clean = True
-                            else:
-                                if clean_lint_out_cached is None:
-                                    clean_lint_out_cached = _strip_unified_diff_hunks(combined_out)
-                                # N2: Never credit masked pass if multiple ruff segments ran or
-                                # any lint failure line appeared in combined output!
-                                if (
+                        is_clean_eligible = not (
+                            clause.is_background
+                            or seg.from_background
+                            or seg.is_negated
+                            or seg.from_substitution
+                            or seg.from_remote_shell
+                        )
+                        if seg_st == "succeeded" and is_clean_eligible:
+                            if clean_lint_out_cached is None:
+                                clean_lint_out_cached = _strip_unified_diff_hunks(combined_out)
+                            has_lint_bad_out = bool(
+                                _LINT_FAILURE_OUTPUT_RE.search(clean_lint_out_cached)
+                                or _RUFF_CONCISE_ERR_RE.search(clean_lint_out_cached)
+                                or _RUFF_FULL_ERR_RE.search(clean_lint_out_cached)
+                                or _LINT_NO_FILES_RE.search(clean_lint_out_cached)
+                            )
+                            if not has_lint_bad_out and (
+                                not exit_code_could_be_masked
+                                or (
                                     (tkey != "ruff:check" or ruff_check_seg_count == 1)
                                     and _LINT_RESOLVED_SUMMARY_RE.search(clean_lint_out_cached)
-                                    and not _LINT_FAILURE_OUTPUT_RE.search(clean_lint_out_cached)
-                                ):
-                                    lint_proven_clean = True
-                    seg_sub = (seg.active_subdir or "").rstrip("/")
+                                )
+                            ):
+                                lint_proven_clean = True
+                    seg_sub = _norm_archive_var(seg.active_subdir or "")
                     is_archive_mut = bool(
                         seg_sub
                         and any(
-                            ex_ci < clause_idx
+                            (ex_ci, ex_si) < (clause_idx, seg_idx)
                             and (seg_sub == ex_dir or seg_sub.startswith(ex_dir + "/"))
-                            and _archive_extract_intact(ex_ci, ex_dir, clause_idx)
-                            for ex_ci, ex_dir in archive_extracts
+                            and _archive_extract_intact(
+                                ex_ci, ex_si, ex_dir, clause_idx, seg_idx, seg
+                            )
+                            for ex_ci, ex_si, ex_dir in archive_extracts
                         )
                     )
                     ex = _ActionExecution(
@@ -8443,7 +8715,7 @@ class _ActionEvidenceIndex:
                         clause_index=clause_idx,
                         seg_index=seg_idx,
                         lint_rule_flags=lint_rule_flags,
-                        lint_config_flag=lint_config_flag,
+                        lint_config_flags=lint_config_flags,
                         lint_disqualifying=lint_disqualifying,
                         lint_proven_clean=lint_proven_clean,
                     )
@@ -8454,6 +8726,37 @@ class _ActionEvidenceIndex:
 
         for (cat, _, _, _), ex in cat_best.items():
             self._record(cat, ex)
+
+        # R3-4: Track observed HEAD SHAs so `git archive <HEAD-sha>` is never exempted!
+        if status == "succeeded" and combined_out:
+            for gseg in all_segs:
+                if gseg.prog != "git":
+                    continue
+                sub = gseg.core_sig[1] if gseg.core_sig else ""
+                if sub == "commit":
+                    m_c = re.search(r"\[[^\]]+\s+([0-9a-fA-F]{7,40})\]", combined_out)
+                    if m_c:
+                        self._known_head_shas = {m_c.group(1).lower()}
+                elif sub == "rev-parse" and any(a in ("HEAD", "@") for a in gseg.args):
+                    for line in combined_out.splitlines():
+                        ls = line.strip()
+                        if re.fullmatch(r"[0-9a-fA-F]{7,40}", ls):
+                            self._known_head_shas.add(ls.lower())
+                            break
+                elif sub in ("log", "show"):
+                    gpos = [
+                        a
+                        for a in _strip_shell_redirects(gseg.args)
+                        if not a.startswith("-") and a != sub
+                    ]
+                    if not gpos or gpos[0] in ("HEAD", "@"):
+                        for line in combined_out.splitlines():
+                            m_l = re.match(
+                                r"^(?:commit\s+)?([0-9a-fA-F]{7,40})(?:\s|$)", line.strip()
+                            )
+                            if m_l:
+                                self._known_head_shas.add(m_l.group(1).lower())
+                                break
 
         # Update persisted cwd AFTER indexing this command (handles compound `cd X && ...`, R7-B2)
         self._update_persisted_cwd(

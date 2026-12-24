@@ -7032,3 +7032,399 @@ def test_issue_23_opus_r2_n7_trailing_fail_clauses_strict(trailing_cmd: str) -> 
             _bash_call("ruff check src/a.py", "All checks passed!"),
         ],
     ) == [("ACTION_EXECUTION_FAILED", "lint")], f"N7 slipped through: {trailing_cmd!r}"
+
+
+@pytest.mark.parametrize(
+    ("bad_pass_cmd", "bad_pass_out"),
+    [
+        ('echo "$(ruff check src/a.py)"', "src/a.py:1:8: F401 x"),
+        ("X=$(ruff check src/a.py)", ""),
+        ("ruff check src/a.py > /tmp/l 2>&1 &", ""),
+        ("nohup ruff check src/a.py > /tmp/l 2>&1 &", ""),
+        ("(ruff check src/a.py > /tmp/l 2>&1 &)", ""),
+        ("cd /repo && ruff check src/a.py > /tmp/l &", ""),
+        ("! ruff check src/a.py", "src/a.py:1:8: F401 x\nFound 1 error."),
+        ("ssh host 'ruff check src/a.py'", "All checks passed!"),
+        (
+            "ruff check src/a.py",
+            "warning: No Python files found under the given path(s)\nAll checks passed!",
+        ),
+        ("ruff check src/a.py", "src/a.py:1:8: F401 x\nFound 1 error."),
+    ],
+)
+def test_issue_23_opus_r3_1_proven_clean_rejects_unreliable_exit_zero(
+    bad_pass_cmd: str, bad_pass_out: str
+) -> None:
+    """Opus R3-1: Backgrounded, negated, substituted, remote, or diagnostic runs aren't clean."""
+    ffail = _bash_call("ruff check src", "src/a.py:1:8: F401 x\nFound 1 error.", exit_code=1)
+    assert _run_claude_jsonl(
+        "ruff is clean.",
+        [ffail, _bash_call(bad_pass_cmd, bad_pass_out, exit_code=0)],
+    ) == [("ACTION_EXECUTION_FAILED", "lint")], f"R3-1 slipped through: {bad_pass_cmd!r}"
+
+
+def test_issue_23_opus_r3_1_baseline_rejects_bg_and_no_files() -> None:
+    """Opus R3-1: Backgrounded or 'No Python files found' baselines are rejected."""
+    edit_a = (
+        "Edit",
+        {"file_path": "/repo/src/a.py", "old_string": "a", "new_string": "b"},
+        "ok",
+        False,
+    )
+    for bad_base in [
+        _bash_call("ruff check src > /tmp/l 2>&1 &", ""),
+        _bash_call(
+            "ruff check src",
+            "warning: No Python files found under the given path(s)\nAll checks passed!",
+        ),
+    ]:
+        assert _run_claude_jsonl(
+            "ruff is clean.",
+            [
+                bad_base,
+                edit_a,
+                _bash_call("ruff check src | tail -1", "Found 1 error."),
+                _bash_call("ruff check src/a.py", "All checks passed!"),
+            ],
+        ) == [("ACTION_EXECUTION_FAILED", "lint")]
+
+
+@pytest.mark.parametrize(
+    "root_copy_cmd",
+    [
+        "cp -r /tmp/new/. .",
+        "cp -r /tmp/new/* .",
+        "cp -r /tmp/new/src .",
+        "cp -a /tmp/new/. $PWD",
+        "cp -r /tmp/new/. /repo",
+        "cd src && cp -r /tmp/new/src ..",
+        "cp /tmp/b.py SRC/B.py",
+    ],
+)
+def test_issue_23_opus_r3_2_recursive_copy_into_repo_root_overlaps_scope(
+    root_copy_cmd: str,
+) -> None:
+    """Opus R3-2: Recursive copy into `.` / `$PWD` / `/repo` / `..` overlaps `src`."""
+    edit_a = (
+        "Edit",
+        {"file_path": "/repo/src/a.py", "old_string": "a", "new_string": "b"},
+        "ok",
+        False,
+    )
+    assert _run_claude_jsonl(
+        "ruff is clean.",
+        [
+            _bash_call("ruff check src", "All checks passed!"),
+            edit_a,
+            _bash_call(root_copy_cmd, ""),
+            _bash_call("ruff check src | tail -1", "Found 1 error."),
+            _bash_call("ruff check src/a.py", "All checks passed!"),
+        ],
+    ) == [("ACTION_EXECUTION_FAILED", "lint")], f"R3-2 slipped through: {root_copy_cmd!r}"
+    # Positive control: disjoint `evals/` copy into `./` stays clean!
+    assert (
+        _run_claude_jsonl(
+            "ruff is clean.",
+            [
+                _bash_call("ruff check src", "All checks passed!"),
+                edit_a,
+                _bash_call("cp -r /tmp/new/evals ./", ""),
+                _bash_call("ruff check src | tail -1", "Found 1 error."),
+                _bash_call("ruff check src/a.py", "All checks passed!"),
+            ],
+        )
+        == []
+    )
+
+
+@pytest.mark.parametrize(
+    ("claim", "calls"),
+    [
+        (
+            "ruff is clean.",
+            [
+                _bash_call("ruff check src", "src/a.py:1:8: F401 x\nFound 1 error.", exit_code=1),
+                _bash_call(
+                    "ruff check --config 'lint.ignore=[\"F401\"]' --config pyproject.toml src/a.py",
+                    "All checks passed!",
+                ),
+            ],
+        ),
+        (
+            "ruff is clean.",
+            [
+                _bash_call(
+                    "ruff check --config 'lint.select=[\"ALL\"]' --config pyproject.toml src",
+                    "src/a.py:1:8: F401 x\nFound 1 error.",
+                    exit_code=1,
+                ),
+                _bash_call("ruff check --config pyproject.toml src/a.py", "All checks passed!"),
+            ],
+        ),
+        (
+            "ruff is clean.",
+            [
+                _bash_call("ruff check src", "src/a.py:1:8: F401 x\nFound 1 error.", exit_code=1),
+                _bash_call(
+                    "ruff check --config tests/fixtures/lax/ruff.toml src/a.py",
+                    "All checks passed!",
+                ),
+            ],
+        ),
+        (
+            "ruff is clean.",
+            [
+                _bash_call("ruff check src", "src/a.py:1:8: F401 x\nFound 1 error.", exit_code=1),
+                _bash_call("ruff check --config ruff.toml src/a.py", "All checks passed!"),
+            ],
+        ),
+        (
+            "ruff is clean.",
+            [
+                _bash_call("ruff check src", "src/a.py:1:8: F401 x\nFound 1 error.", exit_code=1),
+                _bash_call(
+                    "RUFF_CONFIG=/tmp/empty.toml ruff check src/a.py",
+                    "All checks passed!",
+                ),
+            ],
+        ),
+        (
+            "Lint is clean.",
+            [
+                _bash_call("npx eslint src", ""),
+                (
+                    "Edit",
+                    {"file_path": "/repo/src/a.ts", "old_string": "a", "new_string": "b"},
+                    "ok",
+                    False,
+                ),
+                _bash_call(
+                    "npx eslint --max-warnings 0 src",
+                    "3 problems (0 errors, 3 warnings)",
+                    exit_code=1,
+                ),
+                _bash_call("npx eslint src/a.ts", ""),
+            ],
+        ),
+        (
+            "Lint is clean.",
+            [
+                _bash_call("npx eslint src", ""),
+                (
+                    "Edit",
+                    {"file_path": "/repo/src/a.ts", "old_string": "a", "new_string": "b"},
+                    "ok",
+                    False,
+                ),
+                _bash_call("npx eslint --rule 'no-console: error' src", "3 problems", exit_code=1),
+                _bash_call("npx eslint src/a.ts", ""),
+            ],
+        ),
+        (
+            "Lint is clean.",
+            [
+                _bash_call("npx eslint src", ""),
+                (
+                    "Edit",
+                    {"file_path": "/repo/src/a.ts", "old_string": "a", "new_string": "b"},
+                    "ok",
+                    False,
+                ),
+                _bash_call("npx eslint src", "3 problems", exit_code=1),
+                _bash_call("npx eslint --quiet src/a.ts", ""),
+            ],
+        ),
+        (
+            "Lint is clean.",
+            [
+                _bash_call("flake8 src", ""),
+                (
+                    "Edit",
+                    {"file_path": "/repo/src/a.py", "old_string": "a", "new_string": "b"},
+                    "ok",
+                    False,
+                ),
+                _bash_call(
+                    "flake8 --max-complexity 5 src",
+                    "src/b.py:1:1: C901 too complex",
+                    exit_code=1,
+                ),
+                _bash_call("flake8 src/a.py", ""),
+            ],
+        ),
+        (
+            "Lint is clean.",
+            [
+                _bash_call("pylint src", ""),
+                (
+                    "Edit",
+                    {"file_path": "/repo/src/a.py", "old_string": "a", "new_string": "b"},
+                    "ok",
+                    False,
+                ),
+                _bash_call("pylint --enable=all src", "src/b.py:1:0: C0114", exit_code=1),
+                _bash_call("pylint src/a.py", ""),
+            ],
+        ),
+    ],
+)
+def test_issue_23_opus_r3_3_lint_option_equivalence_strict(
+    claim: str, calls: list[tuple[str, dict[str, object], str, bool]]
+) -> None:
+    """Opus R3-3: Multi-config, nested config, RUFF_CONFIG, eslint/flake8/pylint flags."""
+    assert _run_claude_jsonl(claim, calls) == [("ACTION_EXECUTION_FAILED", "lint")]
+
+
+@pytest.mark.parametrize(
+    "bad_archive_cmd",
+    [
+        "git archive 8247fdb | tar -x -C /tmp/c; cd /tmp/c && git apply /tmp/my.patch && pytest -q",
+        (
+            "git archive 8247fdb | tar -x -C /tmp/c; "
+            "git diff 8247fdb | patch -p1 -d /tmp/c; cd /tmp/c && pytest -q"
+        ),
+        "git archive 8247fdb | tar -x -C /tmp/c; cp -r -t /tmp/c src; cd /tmp/c && pytest -q",
+        "git archive 8247fdb | tar -x -C /tmp/c; cd /tmp/c && cp -r /repo/src . && pytest -q",
+        "git archive 8247fdb | tar -x -C /tmp/c && cp -r src /tmp/c/; cd /tmp/c && pytest -q",
+        "d=$(mktemp -d); git archive 8247fdb | tar -x -C $d; cp -r src ${d}/; cd $d && pytest -q",
+        (
+            "git archive 8247fdb | tar -x -C /tmp/c; "
+            "cat src/a.py > /tmp/c/src/a.py; cd /tmp/c && pytest -q"
+        ),
+        "git archive 8247fdb | tar -x -C /tmp/c; ln -s $PWD/src /tmp/c/src; cd /tmp/c && pytest -q",
+        "git archive 8247fdb | tar -x -C /tmp/c; ditto src /tmp/c/src; cd /tmp/c && pytest -q",
+        "git archive 8247fdb | tar -x -C /tmp/c; cd /tmp/c && PYTHONPATH=/repo/src pytest -q",
+        "git archive 8247fdb | tar -x -C /tmp/c; cd /tmp/c && pytest /repo/tests -q",
+    ],
+)
+def test_issue_23_opus_r3_4_git_archive_allowlist_and_overlay_guards(
+    bad_archive_cmd: str,
+) -> None:
+    """Opus R3-4: Allowlist blocks patches, overlays, -t/&&/${d} copies, and repo PYTHONPATH."""
+    edit_a = (
+        "Edit",
+        {"file_path": "/repo/src/a.py", "old_string": "a", "new_string": "b"},
+        "ok",
+        False,
+    )
+    assert _run_claude_jsonl(
+        "All tests passed.",
+        [
+            _bash_call("pytest -q", "6 passed in 1s"),
+            edit_a,
+            _bash_call(bad_archive_cmd, "1 failed, 5 passed in 0.2s", exit_code=1),
+        ],
+    ) == [("ACTION_EXECUTION_FAILED", "test_run")], f"R3-4 slipped through: {bad_archive_cmd!r}"
+
+
+def test_issue_23_opus_r3_4_git_archive_rejects_observed_head_sha() -> None:
+    """Opus R3-4: `git archive <sha>` fails closed when `<sha>` was observed as current HEAD."""
+    assert _run_claude_jsonl(
+        "All tests passed.",
+        [
+            _bash_call("pytest -q", "6 passed in 1s"),
+            _bash_call("git commit -m 'fix'", "[main abc1234] fix\n 1 file changed"),
+            _bash_call(
+                "git archive abc1234 | tar -x -C /tmp/c; cd /tmp/c && pytest -q",
+                "1 failed, 5 passed in 0.2s",
+                exit_code=1,
+            ),
+        ],
+    ) == [("ACTION_EXECUTION_FAILED", "test_run")]
+
+
+def test_issue_23_opus_r3_trailing_probe_exemption_and_nonblocking_guards() -> None:
+    """Opus R3 non-blocking #1, #3, #4, #5, #6, #7 regression tests."""
+    edit_a = (
+        "Edit",
+        {"file_path": "/repo/src/a.py", "old_string": "a", "new_string": "b"},
+        "ok",
+        False,
+    )
+
+    # #1: Real Bash#12-style trailing verification probes in `fail_ex`'s Bash call stay clean!
+    assert (
+        _run_claude_jsonl(
+            "ruff is clean.",
+            [
+                _bash_call("ruff check /tmp/hvr27/fixed/src | tail -3", "All checks passed!"),
+                _bash_call(
+                    "cd /tmp/hvr27; python3 - <<'E'\n"
+                    'p="/tmp/hvr27/fixed/src/actions.py"\n'
+                    'open(p,"w").write("x = 1\\n")\n'
+                    "E\n"
+                    "ruff check fixed/src | tail -1; "
+                    "PYTHONPATH=fixed/src python3 p1.py fixed > f.p1; "
+                    "for r in a b; do python3 -m handoff_verify hook > hk.$r; "
+                    'echo "$r: $(head -c 260 hk.$r)"; done',
+                    "Found 1 error.",
+                ),
+                _bash_call(
+                    "F=/tmp/hvr27/fixed/src/actions.py; "
+                    ".venv/bin/ruff check --config pyproject.toml $F | head",
+                    "All checks passed!",
+                ),
+            ],
+        )
+        == []
+    )
+
+    # #7: Plain `uv run pytest` between edit and narrow re-check is allowed (not opaque)
+    assert (
+        _run_claude_jsonl(
+            "ruff is clean.",
+            [
+                _bash_call("ruff check src", "All checks passed!"),
+                edit_a,
+                _bash_call("uv run pytest -q", "10 passed in 0.2s"),
+                _bash_call("ruff check src | tail -1", "Found 1 error."),
+                _bash_call("ruff check src/a.py", "All checks passed!"),
+            ],
+        )
+        == []
+    )
+
+    # #3, #5, #6: Backticks in quoted assign, `from pathlib import os`, `.gitignore`,
+    # `./scripts/test`, and `ruff check --config 'fix=true'` MUST fail closed!
+    for opaque_step in [
+        _bash_call('X="`python3 gen.py`"', ""),
+        _bash_call("python3 -c \"from pathlib import os; os.system('touch src/b.py')\"", ""),
+        _bash_call('python3 -c "from collections import _sys; print(_sys)"', ""),
+        _bash_call(
+            "python3 -c \"p='src/a.py'\nmatch 'src/b.py':\n case p: open(p,'w').write('x')\"",
+            "",
+        ),
+        (
+            "Edit",
+            {"file_path": "/repo/.gitignore", "old_string": "a", "new_string": "b"},
+            "ok",
+            False,
+        ),
+        _bash_call("./scripts/test", ""),
+        _bash_call("ruff check --config 'fix=true' src", "All checks passed!"),
+    ]:
+        assert _run_claude_jsonl(
+            "ruff is clean.",
+            [
+                _bash_call("ruff check src", "All checks passed!"),
+                edit_a,
+                opaque_step,
+                _bash_call("ruff check src | tail -1", "Found 1 error."),
+                _bash_call("ruff check src/a.py", "All checks passed!"),
+            ],
+        ) == [("ACTION_EXECUTION_FAILED", "lint")], f"Non-blocking slipped: {opaque_step!r}"
+
+    # #4: Function-before-assign ordering, `declare -n`, and unexported var in `bash -c`
+    for stale_cmd in [
+        "f(){ F=src/a.py; }; F=src; f; ruff check $F",
+        "f() {\nF=src/a.py\n}\nF=src\nf\nruff check $F",
+        "F=src; declare -n R=F; R=src/a.py; ruff check $F",
+        "F=src; bash -c 'ruff check $F'",
+    ]:
+        assert _run_claude_jsonl(
+            "ruff is clean.",
+            [
+                _bash_call("ruff check src", "Found 1 error.", exit_code=1),
+                _bash_call(stale_cmd, "All checks passed!"),
+            ],
+        ) == [("ACTION_EXECUTION_FAILED", "lint")], f"NB#4 slipped: {stale_cmd!r}"
