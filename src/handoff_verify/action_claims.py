@@ -606,6 +606,7 @@ class ParsedShellSegment:
     from_substitution: bool = False
     from_remote_shell: bool = False
     from_background: bool = False
+    inner_exit_masked: bool = False
 
 
 @dataclass(frozen=True)
@@ -1793,6 +1794,7 @@ def _tag_segs(
     from_remote_shell: bool = False,
     from_background: bool = False,
     is_negated: bool = False,
+    inner_exit_masked: bool = False,
 ) -> list[ParsedShellSegment]:
     if not (
         has_outer_redirect
@@ -1800,6 +1802,7 @@ def _tag_segs(
         or from_remote_shell
         or from_background
         or is_negated
+        or inner_exit_masked
     ):
         return segs
     return [
@@ -1821,6 +1824,7 @@ def _tag_segs(
             from_substitution=(s.from_substitution or from_substitution),
             from_remote_shell=(s.from_remote_shell or from_remote_shell),
             from_background=(s.from_background or from_background),
+            inner_exit_masked=(s.inner_exit_masked or inner_exit_masked),
         )
         for s in segs
     ]
@@ -2024,6 +2028,11 @@ def _invalidate_vars_from_mutating_builtin(
                 continue
             if _SHELL_VAR_NAME_RE.fullmatch(w):
                 shell_vars.pop(w, None)
+        return
+    if cmd == "getopts" and len(rest) >= 2:
+        v = rest[1].strip("'\"")
+        if _SHELL_VAR_NAME_RE.fullmatch(v):
+            shell_vars.pop(v, None)
         return
     if cmd == "printf":
         ri = 0
@@ -2306,12 +2315,19 @@ def _parse_single_pipe_segment(
             for clause in parse_shell_clauses(
                 body, _depth=depth + 1, _env=child_env, _exported=exported_vars
             ):
+                cl_masked = (
+                    clause.has_pipe
+                    or clause.has_or_chain
+                    or not clause.is_last_clause
+                    or clause.is_background
+                )
                 seg_list = list(clause.segments)
                 out.extend(
                     _tag_segs(
                         seg_list,
                         has_outer_redirect=has_outer,
                         from_background=clause.is_background,
+                        inner_exit_masked=cl_masked,
                     )
                 )
         return out
@@ -2325,14 +2341,46 @@ def _parse_single_pipe_segment(
                     list(clause.segments),
                     from_substitution=True,
                     from_background=clause.is_background,
+                    inner_exit_masked=True,
                 )
             )
 
     raw_tokens = _tokenize_with_var_expansion(
         raw_seg, shell_vars or {}, active_subdir=active_subdir, cwd_unknown=cwd_unknown
     )
-    is_negated = bool(raw_tokens and raw_tokens[0] == "!")
-    has_nohup = any(posixpath.basename(t).lower() == "nohup" for t in raw_tokens[:3])
+    # Detect `!` negation even after `time`/`command`/`env` wrappers (e.g. `time ! ruff ...`)
+    is_negated = False
+    has_nohup = False
+    has_xargs = False
+    has_docker_detach = False
+    for r_i, rt in enumerate(raw_tokens):
+        rbase = posixpath.basename(rt).lower()
+        if rt == "!":
+            is_negated = True
+            continue
+        if rbase == "nohup" and r_i < 4:
+            has_nohup = True
+            continue
+        if rbase == "xargs" and r_i < 4:
+            has_xargs = True
+            continue
+        if rbase == "docker" and r_i + 2 < len(raw_tokens):
+            sub_idx_d = r_i + 2 if raw_tokens[r_i + 1] == "compose" else r_i + 1
+            if sub_idx_d < len(raw_tokens) and raw_tokens[sub_idx_d] in ("exec", "run"):
+                for dt in raw_tokens[sub_idx_d + 1 :]:
+                    if not dt.startswith("-"):
+                        break
+                    if dt in ("-d", "--detach") or (
+                        dt.startswith("-") and not dt.startswith("--") and "d" in dt[1:]
+                    ):
+                        has_docker_detach = True
+                        break
+            break
+        if rbase in ("time", "command", "builtin", "env", "sudo", "nice") or (
+            "=" in rt and not rt.startswith("-")
+        ):
+            continue
+        break
     # Capture `uv --directory <dir>` / `uv run --directory <dir>` ONLY before wrapped command
     if raw_tokens and posixpath.basename(raw_tokens[0]).lower() == "uv":
         sub_idx = _skip_wrapper_flags(
@@ -2369,12 +2417,20 @@ def _parse_single_pipe_segment(
         for clause in parse_shell_clauses(
             tokens[2], _depth=depth + 1, _env=exported_env, _exported=exported_vars
         ):
+            cl_masked = (
+                clause.has_pipe
+                or clause.has_or_chain
+                or not clause.is_last_clause
+                or clause.is_background
+                or has_xargs
+            )
             out.extend(
                 _tag_segs(
                     list(clause.segments),
                     has_outer_redirect=seg_has_outer_redir,
-                    from_background=(has_nohup or clause.is_background),
+                    from_background=(has_nohup or has_docker_detach or clause.is_background),
                     is_negated=is_negated,
+                    inner_exit_masked=cl_masked,
                 )
             )
         return out
@@ -2384,12 +2440,20 @@ def _parse_single_pipe_segment(
             for clause in parse_shell_clauses(
                 eval_body, _depth=depth + 1, _env=child_env, _exported=exported_vars
             ):
+                cl_masked = (
+                    clause.has_pipe
+                    or clause.has_or_chain
+                    or not clause.is_last_clause
+                    or clause.is_background
+                    or has_xargs
+                )
                 out.extend(
                     _tag_segs(
                         list(clause.segments),
                         has_outer_redirect=seg_has_outer_redir,
-                        from_background=(has_nohup or clause.is_background),
+                        from_background=(has_nohup or has_docker_detach or clause.is_background),
                         is_negated=is_negated,
+                        inner_exit_masked=cl_masked,
                     )
                 )
             return out
@@ -2406,8 +2470,11 @@ def _parse_single_pipe_segment(
                             list(clause.segments),
                             has_outer_redirect=seg_has_outer_redir,
                             from_remote_shell=True,
-                            from_background=(has_nohup or clause.is_background),
+                            from_background=(
+                                has_nohup or has_docker_detach or clause.is_background
+                            ),
                             is_negated=is_negated,
+                            inner_exit_masked=True,
                         )
                     )
                 return out
@@ -2434,7 +2501,8 @@ def _parse_single_pipe_segment(
             from_child_shell=(depth > 0),
             cwd_unknown=cwd_unknown,
             is_negated=is_negated,
-            from_background=has_nohup,
+            from_background=(has_nohup or has_docker_detach),
+            inner_exit_masked=has_xargs,
         )
     )
     return out
