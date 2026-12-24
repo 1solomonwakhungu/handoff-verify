@@ -971,21 +971,52 @@ def _collapse_line_continuations(command: str) -> str:
     return "".join(out)
 
 
+def _advance_quote_state(chunk: str, in_sq: bool, in_dq: bool) -> tuple[bool, bool, bool]:
+    """Advance `(in_sq, in_dq)` across `chunk`, returning `(in_sq, in_dq, ends_with_cont)`."""
+    escaped = False
+    for ch in chunk:
+        if escaped:
+            escaped = False
+            continue
+        if ch == "\\" and not in_sq:
+            escaped = True
+            continue
+        if ch == "'" and not in_dq:
+            in_sq = not in_sq
+        elif ch == '"' and not in_sq:
+            in_dq = not in_dq
+    return in_sq, in_dq, escaped
+
+
 def _strip_heredocs(command: str) -> tuple[str, list[tuple[str, str]]]:
-    """Remove heredoc bodies and collapse line continuations, returning (clean_cmd, heredocs)."""
-    collapsed = _collapse_line_continuations(command)
-    lines = split_lf_lines(collapsed)
+    """Remove heredoc bodies and collapse line continuations on non-heredoc lines (O(N))."""
+    normalized = command.replace("\r\n", "\n") if "\r\n" in command else command
+    lines = split_lf_lines(normalized)
     out_lines: list[str] = []
     heredocs: list[tuple[str, str]] = []
     i = 0
-    while i < len(lines):
-        line = lines[i]
+    n_lines = len(lines)
+    while i < n_lines:
+        raw_line = lines[i]
+        i += 1
+        # Collapse unquoted `\\\n` continuations ONLY on non-heredoc lines (incrementally O(N))
+        if raw_line.endswith("\\"):
+            chunks = [raw_line]
+            in_sq, in_dq, ends_cont = _advance_quote_state(raw_line, False, False)
+            while ends_cont and i < n_lines:
+                chunks[-1] = chunks[-1][:-1]
+                nxt = lines[i]
+                i += 1
+                chunks.append(nxt)
+                in_sq, in_dq, ends_cont = _advance_quote_state(nxt, in_sq, in_dq)
+            line = "".join(chunks)
+        else:
+            line = raw_line
         out_lines.append(line)
         matches = _find_unquoted_heredocs(line)
-        i += 1
         for strip_tabs, delim in matches:
             body_lines: list[str] = []
-            while i < len(lines):
+            while i < n_lines:
                 cand = lines[i]
                 check = cand.lstrip("\t") if strip_tabs else cand
                 if check == delim:
@@ -998,30 +1029,58 @@ def _strip_heredocs(command: str) -> tuple[str, list[tuple[str, str]]]:
 
 
 def _find_unquoted_heredocs(line: str) -> list[tuple[bool, str]]:
-    """Find `<<EOF` / `<<'EOF'` / `<<-EOF` operators outside quotes (excluding `<<<`)."""
+    """Find `<<EOF` / `<<'EOF'` / `<<-EOF` outside quotes, including inside `"$(...)"` (R16-B1)."""
     results: list[tuple[bool, str]] = []
     quote: str | None = None
+    in_bt = False
+    paren_depth = 0
+    sub_stack: list[tuple[str | None, int]] = []
     i = 0
     n = len(line)
     while i < n:
         ch = line[i]
-        if quote:
-            if ch == "\\" and quote == '"' and i + 1 < n:
-                i += 2
-                continue
-            if ch == quote:
+        if quote == "'":
+            if ch == "'":
                 quote = None
-            i += 1
-            continue
-        if ch in ("'", '"'):
-            quote = ch
             i += 1
             continue
         if ch == "\\" and i + 1 < n:
             i += 2
             continue
-        if ch == "#":
-            break
+        # Push quote state on `$(` (e.g. `git commit -m "$(cat <<'EOF'\n...\nEOF\n)"`)
+        if not in_bt and ch == "$" and i + 1 < n and line[i + 1] == "(":
+            sub_stack.append((quote, paren_depth))
+            quote = None
+            paren_depth = 1
+            i += 2
+            continue
+        if ch == "`":
+            in_bt = not in_bt
+            i += 1
+            continue
+        if quote == '"':
+            if ch == '"' and not in_bt:
+                quote = None
+            i += 1
+            continue
+        if not in_bt:
+            if ch in ("'", '"'):
+                quote = ch
+                i += 1
+                continue
+            if ch == "(":
+                paren_depth += 1
+                i += 1
+                continue
+            if ch == ")":
+                if sub_stack and paren_depth == 1:
+                    quote, paren_depth = sub_stack.pop()
+                elif paren_depth > 0:
+                    paren_depth -= 1
+                i += 1
+                continue
+            if ch == "#" and (i == 0 or line[i - 1] in " \t;&|("):
+                break
         if line.startswith("<<", i) and not line.startswith("<<<", i):
             m = _HEREDOC_OP_RE.match(line, i)
             if m:

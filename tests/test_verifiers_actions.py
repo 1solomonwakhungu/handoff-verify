@@ -8883,3 +8883,95 @@ def test_issue_23_opus_r15_b1_b2_nb1_param_exp_cmd_subst_and_semi_redir_tails() 
                 _bash_call(cmd, "1 failed, 5 passed", exit_code=1),
             ],
         ) == [("ACTION_EXECUTION_FAILED", "test_run")], f"R15 missed failure: {cmd!r}"
+
+
+def test_issue_23_opus_r16_b1_heredoc_inside_cmd_subst_and_trailing_backslash() -> None:
+    """Opus R16-B1: `$(cat <<'EOF' ... don't ... EOF)` (incl. trailing `\\`) keeps later cmds."""
+    from handoff_verify.parsers._common import _strip_heredocs
+    from handoff_verify.verifiers._redirects import _analyze_command_redirects
+
+    cases = [
+        "git commit -m \"$(cat <<'EOF'\nfix: don't drop rows\n\nEOF\n)\" && pytest -q",
+        "git commit -m \"$(cat <<'EOF'\nfix: don't drop rows\nEOF\n)\"; pytest -q",
+        "git commit -m \"$(cat <<'EOF'\nfix: don't drop rows\nEOF\n)\"\npytest -q",
+        'git commit -m "$(cat <<EOF\nfix: don\'t (or `x` or ${y})\nEOF\n)" && pytest -q',
+        'git commit -m "$(cat <<"EOF"\nfix: don\'t\nEOF\n)" && pytest -q',
+        "git commit -m \"$(cat <<-'EOF'\n\tfix: don't\n\tEOF\n)\" && pytest -q",
+        "gh pr create --body \"$(cat <<'EOF'\nit doesn't break\nEOF\n)\"\npytest -q",
+        # Trailing backslash on last body line must NOT swallow `EOF`!
+        "git commit -m \"$(cat <<'EOF'\nfix: don't end with \\\nEOF\n)\" && pytest -q",
+    ]
+    for cmd in cases:
+        assert (
+            _run_claude_jsonl("All tests passed.", [_bash_call(cmd, "6 passed in 0.5s")]) == []
+        ), f"R16-B1 passing false alarm: {cmd!r}"
+        assert _run_claude_jsonl(
+            "All tests passed.",
+            [
+                _bash_call("npm test", "5 passing"),
+                _bash_call(cmd, "1 failed, 5 passed", exit_code=1),
+            ],
+        ) == [("ACTION_EXECUTION_FAILED", "test_run")], f"R16-B1 missed failure: {cmd!r}"
+
+    # Git push after commit heredoc with apostrophe
+    assert (
+        _run_claude_jsonl(
+            "I pushed the branch to origin.",
+            [
+                _bash_call(
+                    "git commit -m \"$(cat <<'EOF'\nfix: don't drop rows\nEOF\n)\" "
+                    "&& git push origin feat",
+                    "[feat abc1234] fix\nTo origin\n   aaa..abc1234  feat -> feat",
+                )
+            ],
+        )
+        == []
+    )
+
+    # Shared `_strip_heredocs` + `_redirects` verification: body redirects aren't treated as writes
+    heredoc_cmd = (
+        "git commit -m \"$(cat <<'EOF'\nexample: echo hi > fake_out.txt \\\nEOF\n)\" "
+        "&& echo real > real_out.txt"
+    )
+    clean_h, hdocs = _strip_heredocs(heredoc_cmd)
+    assert len(hdocs) == 1
+    assert "fake_out.txt" not in clean_h
+    assert "real_out.txt" in clean_h
+    ev = CommandEvent(
+        event_index=0,
+        tool_name="Bash",
+        command=heredoc_cmd,
+        stdout="",
+        exit_code=0,
+        has_result=True,
+    )
+    provs = _analyze_command_redirects(ev, ("/repo",), [0])
+    dests = {p.target_path for p in provs}
+    assert "real_out.txt" in dests
+    assert "fake_out.txt" not in dests
+
+
+def test_issue_23_opus_r16_b2_and_nb1_hash_in_param_exp_and_multiline_subshell() -> None:
+    """Opus R16-B2 & NB1: `#` inside `${...}`, `$'...'`, and multiline `( ... \\n pytest )`."""
+    cases = [
+        'while read -r l; do\n  l=${l%% #*}\n  echo "$l"\ndone < f\npytest -q',
+        "echo ${line%% #*}\npytest -q",
+        "echo ${line/ #/}\npytest -q",
+        "echo ${line%%;#*}\npytest -q",
+        "echo ${x:-a #b}\npytest -q",
+        "echo $'it\\'s #1' && pytest -q",
+        "( (ls) >/dev/null\npytest -q)",
+        "(\n  cd app\n  pytest -q\n)",
+        "(echo $(echo ${x%%)*})\npytest -q) 2>&1",
+    ]
+    for cmd in cases:
+        assert (
+            _run_claude_jsonl("All tests passed.", [_bash_call(cmd, "6 passed in 0.5s")]) == []
+        ), f"R16-B2/NB1 passing false alarm: {cmd!r}"
+        assert _run_claude_jsonl(
+            "All tests passed.",
+            [
+                _bash_call("npm test", "5 passing"),
+                _bash_call(cmd, "1 failed, 5 passed", exit_code=1),
+            ],
+        ) == [("ACTION_EXECUTION_FAILED", "test_run")], f"R16-B2/NB1 missed failure: {cmd!r}"

@@ -627,27 +627,95 @@ class ParsedShellClause:
 
 
 def _strip_shell_comments(command: str) -> str:
-    """Strip unquoted shell `# ...` comments line-by-line (fixes `ls # && pytest`)."""
+    """Strip unquoted shell `# ...` comments line-by-line, ignoring `${...#...}` and `$'...'`."""
     out_lines: list[str] = []
     for line in command.splitlines():
         in_sq = False
+        ansi_c_sq = False
         in_dq = False
+        in_bt = False
         escaped = False
+        paren_depth = 0
+        param_brace_depth = 0
+        sub_stack: list[tuple[bool, int, int]] = []
         cut: int | None = None
-        for i, ch in enumerate(line):
+        i = 0
+        n = len(line)
+        while i < n:
+            ch = line[i]
             if escaped:
                 escaped = False
+                i += 1
                 continue
-            if ch == "\\" and not in_sq:
+            if ch == "\\" and (not in_sq or ansi_c_sq):
                 escaped = True
+                i += 1
                 continue
-            if ch == "'" and not in_dq:
-                in_sq = not in_sq
-            elif ch == '"' and not in_sq:
-                in_dq = not in_dq
-            elif ch == "#" and not in_sq and not in_dq and (i == 0 or line[i - 1] in " \t;&|("):
-                cut = i
-                break
+            if not in_sq and not in_bt and ch == "$" and i + 1 < n and line[i + 1] == "$":
+                i += 2
+                continue
+            if (
+                not in_sq
+                and not in_dq
+                and not in_bt
+                and ch == "$"
+                and i + 1 < n
+                and line[i + 1] == "'"
+            ):
+                in_sq = True
+                ansi_c_sq = True
+                i += 2
+                continue
+            if (
+                not in_sq
+                and not in_dq
+                and not in_bt
+                and ch == "$"
+                and i + 1 < n
+                and line[i + 1] == "{"
+            ):
+                param_brace_depth += 1
+                i += 2
+                continue
+            if not in_sq and not in_bt and ch == "$" and i + 1 < n and line[i + 1] == "(":
+                sub_stack.append((in_dq, paren_depth, param_brace_depth))
+                in_dq = False
+                paren_depth = 1
+                param_brace_depth = 0
+                i += 2
+                continue
+            if ch == "`" and not in_sq:
+                in_bt = not in_bt
+                i += 1
+                continue
+            if not in_bt:
+                if ch == "'" and not in_dq:
+                    in_sq = not in_sq
+                    if not in_sq:
+                        ansi_c_sq = False
+                    i += 1
+                    continue
+                if ch == '"' and not in_sq:
+                    in_dq = not in_dq
+                    i += 1
+                    continue
+            if not in_sq and not in_dq and not in_bt:
+                if param_brace_depth > 0:
+                    if ch == "}":
+                        param_brace_depth -= 1
+                    i += 1
+                    continue
+                if ch == "(":
+                    paren_depth += 1
+                elif ch == ")":
+                    if sub_stack and paren_depth == 1:
+                        in_dq, paren_depth, param_brace_depth = sub_stack.pop()
+                    elif paren_depth > 0:
+                        paren_depth -= 1
+                elif ch == "#" and (i == 0 or line[i - 1] in " \t;&|("):
+                    cut = i
+                    break
+            i += 1
         out_lines.append(line if cut is None else line[:cut])
     return "\n".join(out_lines)
 
@@ -2994,7 +3062,7 @@ def parse_shell_clauses(
                 and trimmed_clause[1].isspace()
             ):
                 trimmed_clause = trimmed_clause[1:].lstrip()
-        if ";" in trimmed_clause or "&" in trimmed_clause:
+        if ";" in trimmed_clause or "&" in trimmed_clause or "\n" in trimmed_clause:
             sub_parts = _split_top_level_semicolons_with_bg(trimmed_clause)
             if len(sub_parts) > 1 or (len(sub_parts) == 1 and sub_parts[0][1]):
                 next_depth = clause_depth + 1 if clause_depth > 0 else 0
