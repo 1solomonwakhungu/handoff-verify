@@ -179,7 +179,7 @@ _SECRET_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     ),
     (
         re.compile(
-            r"((?:^|(?<=[\s;&|\n(]))ab\b[^\n;&|]{0,60}-[AP]\s*)"
+            r"((?:^|(?<=[\s;&|\n(\`\"'/]))ab\b[^\n;&|]{0,60}-[AP]\s*)"
             r"(?:'[^'\n:]{0,60}:[^'\n]{1,120}'|\"[^\"\n:]{0,60}:[^\"\n]{1,120}\"|[^\s'\"&;,:]+:[^\s'\"&;,]+)"
         ),
         r"\1***:[REDACTED]",
@@ -218,7 +218,7 @@ _USER_FLAG_TRIGGER_RE = re.compile(
     r"(?:\s*=\s*|\s*(?:,\s*)?(?:\\\r?\n\s*)?))|"
     r'(?:^|(?<=[\s;&|(\[`"\',]))(?:\\)?["\']?-[A-Za-z]*?[uU]'
     r'(?:\\)?["\']?(?:\s*=\s*|\s*(?:,\s*)?(?:\\\r?\n\s*)?)|'
-    r'(?i:(?:^|(?<=[\s;&|(\[`"\',]))(?:https?|xhs?|httpie)(?!://)\b'
+    r'(?i:(?:^|(?<=[\s;&|(\[`"\',{/]))(?:https?|xhs?|httpie)(?!://)\b'
     r'(?:[^\n]|\\\r?\n){0,180}\s(?:\\)?["\']?-a'
     r'(?:\\)?["\']?(?=\s|=|["\']|[^\s=]*:)\s*(?:,\s*)?)'
     r")"
@@ -3076,7 +3076,7 @@ _CI_UPPER_ENUM_PEND: frozenset[str] = frozenset(
     {"IN_PROGRESS", "QUEUED", "PENDING", "WAITING", "REQUESTED", "EXPECTED"}
 )
 _CI_UPPER_ENUM_OK: frozenset[str] = frozenset(
-    {"SUCCESS", "SUCCESSFUL", "PASS", "PASSED", "SKIPPED", "SKIPPING", "NEUTRAL"}
+    {"SUCCESS", "SUCCESSFUL", "PASS", "PASSED", "SKIPPED", "SKIPPING", "NEUTRAL", "STALE"}
 )
 _CI_CONTAINER_KEYS: frozenset[str] = frozenset(
     {
@@ -3166,30 +3166,52 @@ def _classify_ci_scalar(val: str) -> str:
     return "none"
 
 
-def _extract_jq_expression(raw_cmd: str) -> str:
-    """Extract the jq filter string from `--jq`/`-q` or a piped `| jq` (handles escaped quotes)."""
-    # Find `--jq` / `-q` or `| jq [flags...]`
-    m = re.search(
-        r"(?:(?:--jq|-q)\s+|\|\s*jq\b(?:\s+-[A-Za-z-]+|\s+--[A-Za-z-]+)*\s+)",
-        raw_cmd,
-    )
-    if not m:
-        return ""
-    i = m.end()
+def _slice_gh_run_list_pipeline(raw_cmd: str) -> str:
+    """Return ONLY the `gh run list ... [| jq ...]` pipeline slice (R15-B3)."""
+    m_rl = re.search(r"\bgh\s+(?:-[A-Za-z]\s+\S+\s+|--[a-z-]+\s+\S+\s+)*run\s+list\b", raw_cmd)
+    if not m_rl:
+        return raw_cmd
+    start = m_rl.start()
+    in_sq = False
+    in_dq = False
+    i = start
     n = len(raw_cmd)
+    while i < n:
+        ch = raw_cmd[i]
+        if ch == "\\" and not in_sq and i + 1 < n:
+            i += 2
+            continue
+        if ch == "'" and not in_dq:
+            in_sq = not in_sq
+        elif ch == '"' and not in_sq:
+            in_dq = not in_dq
+        elif not in_sq and not in_dq and (ch in ";\n" or raw_cmd[i : i + 2] in ("&&", "||")):
+            return raw_cmd[start:i]
+        i += 1
+    return raw_cmd[start:]
+
+
+def _read_shell_arg_at(text: str, pos: int) -> tuple[str, int]:
+    """Read one shell argument starting at `pos`, handling `'...'` and escaped `"..."`."""
+    n = len(text)
+    i = pos
+    while i < n and text[i] in " \t":
+        i += 1
     if i >= n:
-        return ""
-    q = raw_cmd[i]
+        return "", i
+    q = text[i]
     if q == "'":
-        end = raw_cmd.find("'", i + 1)
-        return raw_cmd[i + 1 : end] if end != -1 else raw_cmd[i + 1 :]
+        end = text.find("'", i + 1)
+        if end == -1:
+            return text[i + 1 :], n
+        return text[i + 1 : end], end + 1
     if q == '"':
         buf: list[str] = []
         i += 1
         while i < n:
-            ch = raw_cmd[i]
+            ch = text[i]
             if ch == "\\" and i + 1 < n:
-                nxt = raw_cmd[i + 1]
+                nxt = text[i + 1]
                 if nxt in ('"', "\\", "$", "`"):
                     buf.append(nxt)
                 else:
@@ -3197,14 +3219,82 @@ def _extract_jq_expression(raw_cmd: str) -> str:
                 i += 2
                 continue
             if ch == '"':
+                i += 1
                 break
             buf.append(ch)
             i += 1
-        return "".join(buf)
+        return "".join(buf), i
     end_ws = i
-    while end_ws < n and raw_cmd[end_ws] not in " \t\r\n;|&":
+    while end_ws < n and text[end_ws] not in " \t\r\n;|&":
         end_ws += 1
-    return raw_cmd[i:end_ws]
+    return text[i:end_ws], end_ws
+
+
+def _extract_jq_expression(raw_cmd: str) -> str:
+    """Extract the jq filter ONLY from `gh run list`'s `--jq`/`-q` or piped `| jq` (R15-B3)."""
+    scoped = _slice_gh_run_list_pipeline(raw_cmd)
+    # 1. `--jq` / `-q` with space OR `=` (`--jq='...'`, `-q '...'`)
+    m_gh = re.search(r"(?:^|\s)(?:--jq|-q)(?:=|\s+)", scoped)
+    if m_gh:
+        expr, _ = _read_shell_arg_at(scoped, m_gh.end())
+        if expr:
+            return expr
+    # 2. Piped `| jq [flags...]` skipping value-taking flags like `--arg k v` / `--argjson k v`
+    m_pipe = re.search(r"\|\s*jq\b", scoped)
+    if not m_pipe:
+        return ""
+    pos = m_pipe.end()
+    n = len(scoped)
+    jq_two_val_flags = {"--arg", "--argjson", "--rawfile", "--slurpfile", "--argfile"}
+    jq_one_val_flags = {"-L", "-f", "--from-file"}
+    while pos < n:
+        while pos < n and scoped[pos] in " \t":
+            pos += 1
+        if pos >= n or scoped[pos] in ";|\n&":
+            break
+        tok, nxt = _read_shell_arg_at(scoped, pos)
+        if not tok:
+            break
+        if tok == "--":
+            expr, _ = _read_shell_arg_at(scoped, nxt)
+            return expr
+        if tok in jq_two_val_flags:
+            _, nxt = _read_shell_arg_at(scoped, nxt)
+            _, pos = _read_shell_arg_at(scoped, nxt)
+            continue
+        if tok in jq_one_val_flags:
+            _, pos = _read_shell_arg_at(scoped, nxt)
+            continue
+        if tok.startswith("-") and len(tok) >= 2:
+            pos = nxt
+            continue
+        return tok
+    return ""
+
+
+def _extract_go_template_projection(raw_cmd: str) -> tuple[list[str], list[str] | None]:
+    """Extract roles/literals from `gh run list --template '{{range .}}...{{end}}'`."""
+    scoped = _slice_gh_run_list_pipeline(raw_cmd)
+    m_t = re.search(r"(?:^|\s)(?:--template|-t)(?:=|\s+)", scoped)
+    if not m_t:
+        return [], None
+    tmpl, _ = _read_shell_arg_at(scoped, m_t.end())
+    if not tmpl or "{{" not in tmpl:
+        return [], None
+    m_rng = re.search(r"\{\{\s*range\s+\.\s*\}\}(.*?)\{\{\s*end\s*\}\}", tmpl, re.DOTALL)
+    body = m_rng.group(1) if m_rng else tmpl
+    body = re.sub(r'\{\{"\\n"\}\}\s*$', "", body)
+    roles: list[str] = []
+    lits: list[str] = []
+    pos = 0
+    for m_f in re.finditer(r"\{\{\s*(\.[A-Za-z_][A-Za-z0-9_]*)\s*\}\}", body):
+        lits.append(body[pos : m_f.start()])
+        roles.append(_classify_jq_expr_role(m_f.group(1)))
+        pos = m_f.end()
+    if roles:
+        lits.append(body[pos:])
+        return roles, lits
+    return [], None
 
 
 def _classify_jq_expr_role(expr: str) -> str:
@@ -3214,7 +3304,7 @@ def _classify_jq_expr_role(expr: str) -> str:
         return "wf"
     if "headbranch" in fields:
         return "br"
-    if "headsha" in fields:
+    if any(f in ("headsha", "head_sha") for f in fields):
         return "sha"
     if any(f in ("conclusion", "status") for f in fields):
         return "status"
@@ -3222,18 +3312,14 @@ def _classify_jq_expr_role(expr: str) -> str:
 
 
 def _extract_jq_projection(raw_cmd: str) -> tuple[list[str], list[str] | None]:
-    """Parse ONLY the final jq projection (`[e0,e1,...]` or `"\\(e0)sep\\(e1)..."`) (R14-B1).
-
-    Returns `(col_roles, template_lits)` where:
-    - `col_roles` is the ordered list of column roles (`wf`/`br`/`sha`/`status`/`other`),
-      one per projected column (never polluted by `select()` or `//`!).
-    - `template_lits` is the list of `len(col_roles) + 1` literal strings around `\\(...)`
-      interpolations when the final stage is a string template, or `None` for array projections.
-    NEVER falls back to `--json` field order!
-    """
+    """Parse ONLY the final jq or Go-template projection (R14-B1 / R15-B3)."""
     jq_expr = _extract_jq_expression(raw_cmd)
     if not jq_expr:
-        return [], None
+        return _extract_go_template_projection(raw_cmd)
+    # Unwrap `map(<inner>)|.[]` so `map([.workflowName,.conclusion]|@tsv)|.[]` parses cleanly!
+    m_map = re.match(r"^\s*map\((.+)\)\s*\|\s*\.\[\]\s*$", jq_expr)
+    if m_map:
+        jq_expr = m_map.group(1).strip()
     # Split top-level `|` stages outside quotes/brackets/parens
     stages: list[str] = []
     cur: list[str] = []
@@ -3268,10 +3354,15 @@ def _extract_jq_projection(raw_cmd: str) -> tuple[list[str], list[str] | None]:
     if cur:
         stages.append("".join(cur).strip())
 
-    # Pick the final projection stage (skip trailing `@tsv`, `@csv`, `join(...)`)
+    # Capture optional `join("<sep>")` literal separator from trailing stage!
+    join_sep: str | None = None
     proj = ""
     for st in reversed(stages):
-        if st in ("@tsv", "@csv", "@text") or st.startswith("join("):
+        if st in ("@tsv", "@csv", "@text"):
+            continue
+        m_j = re.fullmatch(r'join\(\s*"([^"]{1,16})"\s*\)', st)
+        if m_j:
+            join_sep = m_j.group(1).replace(r"\t", "\t")
             continue
         proj = st
         break
@@ -3312,20 +3403,24 @@ def _extract_jq_projection(raw_cmd: str) -> tuple[list[str], list[str] | None]:
             j += 1
         if ebuf:
             elems.append("".join(ebuf).strip())
-        return [_classify_jq_expr_role(e) for e in elems if e], None
+        roles = [_classify_jq_expr_role(e) for e in elems if e]
+        if join_sep is not None and roles:
+            lits = [""] + [join_sep] * (len(roles) - 1) + [""]
+            return roles, lits
+        return roles, None
 
     # Case B: Interpolated string template `"lit0\(expr0)lit1\(expr1)lit2"`
     if proj.startswith('"') and proj.endswith('"') and r"\(" in proj:
         body = proj[1:-1]
-        roles: list[str] = []
-        lits: list[str] = []
+        roles = []
+        lits = []
         pos = 0
         while True:
             idx = body.find(r"\(", pos)
             if idx == -1:
-                lits.append(body[pos:])
+                lits.append(body[pos:].replace(r"\t", "\t"))
                 break
-            lits.append(body[pos:idx])
+            lits.append(body[pos:idx].replace(r"\t", "\t"))
             k = idx + 2
             pdepth = 1
             while k < len(body) and pdepth > 0:
@@ -3340,6 +3435,112 @@ def _extract_jq_projection(raw_cmd: str) -> tuple[list[str], list[str] | None]:
         if roles:
             return roles, lits
     return [], None
+
+
+def _match_jq_template_linear(line: str, roles: list[str], lits: list[str]) -> list[str] | None:
+    """Strictly O(N) template cell extractor using `find`/`rfind` (zero backtracking, R15-B5)."""
+    k = len(roles)
+    if k == 0 or len(lits) != k + 1:
+        return None
+    prefix, suffix = lits[0], lits[-1]
+    if prefix and not line.startswith(prefix):
+        return None
+    if suffix and not line.endswith(suffix):
+        return None
+    s = line[len(prefix) : len(line) - len(suffix) if suffix else len(line)]
+    seps = lits[1:-1]
+    if k == 1:
+        return [s]
+
+    # Quick O(N) check: every non-space literal separator MUST exist in order!
+    scan = 0
+    for sep in seps:
+        if sep.strip() != "":
+            idx = s.find(sep, scan)
+            if idx == -1:
+                return None
+            scan = idx + len(sep)
+
+    # Case 1: All separators are non-space literals (e.g. `": "`, `" | "`, `"\t"`, `" ["`, `"] "`)
+    if all(sep.strip() != "" for sep in seps):
+        # If col 0 is free text (`other`, e.g. displayTitle `fix: login`), split from the RIGHT
+        # so colons inside the title stay in col 0!
+        if roles[0] == "other":
+            cells_r: list[str] = []
+            rem = s
+            for sep in reversed(seps):
+                idx = rem.rfind(sep)
+                if idx == -1:
+                    return None
+                cells_r.append(rem[idx + len(sep) :])
+                rem = rem[:idx]
+            cells_r.append(rem)
+            cells_r.reverse()
+            return cells_r if all(c != "" for c in cells_r) else None
+        cells_l: list[str] = []
+        rem = s
+        for sep in seps:
+            idx = rem.find(sep)
+            if idx == -1:
+                return None
+            cells_l.append(rem[:idx])
+            rem = rem[idx + len(sep) :]
+        cells_l.append(rem)
+        return cells_l if all(c != "" for c in cells_l) else None
+
+    # Case 2: Mixed non-space + space separators (e.g. `c: wf - title`, `wf [br] c`, `wf (br): c`)
+    # First split from left/right on non-space seps, then peel fixed tokens across spaces!
+    if any(sep.strip() != "" for sep in seps):
+        # Anchor on non-space separators linearly from the right (if col 0 is `other`) or left
+        cells: list[str] = [""] * k
+        # Walk from left while sep is non-space; walk from right while sep is non-space
+        l_idx = 0
+        rem = s
+        while l_idx < k - 1 and seps[l_idx].strip() != "":
+            sep = seps[l_idx]
+            pos = rem.find(sep)
+            if pos == -1:
+                return None
+            cells[l_idx] = rem[:pos]
+            rem = rem[pos + len(sep) :]
+            l_idx += 1
+        r_idx = k - 1
+        while r_idx > l_idx and seps[r_idx - 1].strip() != "":
+            sep = seps[r_idx - 1]
+            pos = rem.rfind(sep)
+            if pos == -1:
+                return None
+            cells[r_idx] = rem[pos + len(sep) :]
+            rem = rem[:pos]
+            r_idx -= 1
+        if l_idx == r_idx:
+            cells[l_idx] = rem
+            return cells if all(c != "" for c in cells) else None
+        # Remaining unresolved span `l_idx..r_idx` uses only space separators
+        span_roles = roles[l_idx : r_idx + 1]
+        span_k = len(span_roles)
+        if span_roles[0] == "other":
+            parts = rem.rsplit(" ", span_k - 1)
+        elif span_roles[-1] == "other":
+            parts = rem.split(" ", span_k - 1)
+        else:
+            parts = rem.split(" ")
+        if len(parts) != span_k:
+            return None
+        for off, p_val in enumerate(parts):
+            cells[l_idx + off] = p_val
+        return cells if all(c != "" for c in cells) else None
+
+    # Case 3: Pure single-space separators (`"\(.displayTitle) \(.workflowName) \(.conclusion)"`
+    # or `"\(.conclusion) \(.workflowName) \(.displayTitle)"`)
+    if roles[0] == "other" and all(r != "other" for r in roles[1:]):
+        parts = s.rsplit(" ", k - 1)
+        return parts if len(parts) == k and all(parts) else None
+    if roles[-1] == "other" and all(r != "other" for r in roles[:-1]):
+        parts = s.split(" ", k - 1)
+        return parts if len(parts) == k and all(parts) else None
+    parts = s.split(" ")
+    return parts if len(parts) == k and all(parts) else None
 
 
 def _classify_ci_json_values(
@@ -3707,8 +3908,11 @@ def _split_outside_parens(text: str, sep_char: str) -> list[str]:
 
 
 def _classify_single_ci_entry(seg: str, *, allow_blank_colon_pending: bool = False) -> str:
-    """Classify one CI check/status entry in linear time (R12-B2 + R13/R14)."""
+    """Classify one CI check/status entry in linear time (R12-B2 + R13/R14/R15)."""
     if not seg or len(seg) > 2000:
+        return "none"
+    # `Vercel: null` (StatusContext with null conclusion) is non-status, NOT blank pending!
+    if re.fullmatch(r"[^:=]{1,80}:\s*null", seg.strip(), re.I):
         return "none"
     cleaned = _CI_ZERO_COUNT_RE.sub(" ", seg).strip()
     if not cleaned:
@@ -3893,15 +4097,32 @@ def _classify_single_ci_entry(seg: str, *, allow_blank_colon_pending: bool = Fal
     return "none"
 
 
-_CI_META_KEYS = frozenset({"name", "status", "conclusion", "state", "bucket", "total", "url"})
+_CI_META_KEYS = frozenset(
+    {
+        "name",
+        "status",
+        "conclusion",
+        "state",
+        "bucket",
+        "total",
+        "url",
+        "mergeable",
+        "mergestatestatus",
+        "reviewdecision",
+        "isdraft",
+    }
+)
+_CI_ALLOWED_NONSTATUS_VALS = frozenset({"null", "none", "stale"})
 
 
 def _is_complete_ci_fragment(frag: str) -> bool:
-    """Return True iff `frag` is a self-contained status/count/kv CI entry (R14-B2)."""
+    """Return True iff `frag` is a self-contained status/count/kv CI entry (R14-B2 / R15-B1)."""
     f = frag.strip()
-    if not f or len(f) > 200:
+    if not f or len(f) > 300:
         return False
     if _classify_ci_scalar(f.strip("()[]\"' ")) != "none":
+        return True
+    if f.lower() in _CI_ALLOWED_NONSTATUS_VALS:
         return True
     # Count entry: `SUCCESS 5`, `FAILURE 0`, `SUCCESS: 5`, `5 SUCCESS`, `failed=0`, `total: 5`
     if re.fullmatch(r"(?:[A-Za-z_]+(?:\s*[:=]\s*|\s+)\d+|\d+\s+[A-Za-z_]+)", f):
@@ -3910,7 +4131,7 @@ def _is_complete_ci_fragment(frag: str) -> bool:
     hd, inp = _strip_trailing_paren_linear(f)
     if hd and inp and _classify_ci_scalar(inp.strip()) != "none":
         return True
-    # Delimited `key: val` / `key=val` — valid if value is a status/blank-conclusion OR key is meta
+    # Delimited `key: val` / `key=val` — valid if value is status, `null`/`STALE`, blank, or meta
     for sep in (": ", "=", ":"):
         if sep in f:
             lhs, rhs = f.rsplit(sep, 1)
@@ -3918,19 +4139,21 @@ def _is_complete_ci_fragment(frag: str) -> bool:
             rhs_s = rhs.strip()
             if lhs_k in _CI_META_KEYS:
                 return True
-            if _field_status(rhs_s) != "none":
+            if _field_status(rhs_s) != "none" or rhs_s.lower() in _CI_ALLOWED_NONSTATUS_VALS:
                 return True
-            if sep == ": " and re.fullmatch(r"[A-Za-z0-9_ .-]{1,40}", lhs_k) and rhs_s == "":
-                return True
-            break
-    # Undelimited `build FAILURE` / `lint SUCCESS` (2-3 tokens ending in status)
+            return bool(
+                sep in (": ", ":")
+                and re.fullmatch(r"[A-Za-z0-9_ ./()-]{1,60}", lhs_k)
+                and rhs_s == ""
+            )
+    # Undelimited `<1..8 word check name> <STATUS>` (e.g. `CI / Integration Tests FAILURE`)
     tks = f.split()
-    return 2 <= len(tks) <= 3 and _classify_ci_scalar(tks[-1].strip("()[]\"'")) != "none"
+    return 2 <= len(tks) <= 8 and _classify_ci_scalar(tks[-1].strip("()[]\"'")) != "none"
 
 
 def _expand_multi_ci_entries(line: str) -> list[str]:
-    """Split multi-check lines ONLY when every resulting part is a valid CI entry (R14-B2)."""
-    if not line or len(line) > 2000 or "\t" in line:
+    """Split multi-check lines ONLY when resulting parts are valid CI entries (R14-B2 / R15-B1)."""
+    if not line or len(line) > 32000 or "\t" in line:
         return [line]
     s = line
     raw_parts = [p.strip() for p in s.split(";") if p.strip()] if ";" in s else [s]
@@ -3940,7 +4163,7 @@ def _expand_multi_ci_entries(line: str) -> list[str]:
         if "," in part:
             c_parts = _split_outside_parens(part, ",")
             if len(c_parts) >= 2:
-                # Strip leading `PR 3: ` / `checks: ` / `OPEN MERGEABLE CLEAN ` on item 0 if bare
+                # Strip leading PR/title prefix (`PR 3: `, `OPEN MERGEABLE `, `fix login: `)
                 c0_stripped = re.sub(
                     r"^(?:(?:PR\s+)?#?\d+|checks|OPEN|CLOSED|MERGED|MERGEABLE|CLEAN|DIRTY)"
                     r"(?:[\s:]+(?:OPEN|CLOSED|MERGED|MERGEABLE|CLEAN|DIRTY|checks|#?\d+))*"
@@ -3949,6 +4172,12 @@ def _expand_multi_ci_entries(line: str) -> list[str]:
                     c_parts[0],
                     flags=re.I,
                 ).strip()
+                if (
+                    c0_stripped == c_parts[0]
+                    and c_parts[0].count(": ") >= 2
+                    and _field_status(c_parts[0].rsplit(": ", 1)[1]) != "none"
+                ):
+                    c0_stripped = c_parts[0].split(": ", 1)[1].strip()
                 cand_parts = (
                     [c0_stripped, *c_parts[1:]]
                     if c0_stripped and _is_complete_ci_fragment(c0_stripped)
@@ -3973,15 +4202,32 @@ def _expand_multi_ci_entries(line: str) -> list[str]:
     for part in expanded:
         if "|" in part:
             p_parts = [p.strip() for p in part.split("|") if p.strip()]
-            if len(p_parts) >= 2 and (
-                (
-                    all((":" in p or "=" in p) for p in p_parts)
-                    and all(_is_complete_ci_fragment(p) for p in p_parts)
+            if len(p_parts) >= 2:
+                # Allow leading `#3 fix login` header before `build: FAILURE | lint: SUCCESS`
+                eff_parts = (
+                    p_parts[1:]
+                    if len(p_parts) >= 3
+                    and p_parts[0].startswith("#")
+                    and ":" not in p_parts[0]
+                    and all((":" in p or "=" in p) for p in p_parts[1:])
+                    else p_parts
                 )
-                or all(_classify_ci_scalar(p) != "none" for p in p_parts)
-            ):
-                pipe_expanded.extend(p_parts)
-                continue
+                if (
+                    (
+                        all((":" in p or "=" in p) for p in eff_parts)
+                        and all(_is_complete_ci_fragment(p) for p in eff_parts)
+                    )
+                    or all(_classify_ci_scalar(p) != "none" for p in eff_parts)
+                    or (
+                        all(len(p.split()) >= 2 and _field_status(p) == "none" for p in eff_parts)
+                        and all(
+                            _classify_ci_scalar(p.split()[-1].strip("()[]\"'")) != "none"
+                            for p in eff_parts
+                        )
+                    )
+                ):
+                    pipe_expanded.extend(eff_parts)
+                    continue
         pipe_expanded.append(part)
 
     final_parts: list[str] = []
@@ -3999,11 +4245,42 @@ def _expand_multi_ci_entries(line: str) -> list[str]:
         ):
             final_parts.extend(ws_toks)
             continue
-        # Space-separated `word: val` pairs ONLY when >=2 colons exist AND EVERY part has `:`!
+        # Multi-word `Unit Tests=FAILURE Lint=SUCCESS` (zero lookbehind, strictly O(N))
+        if part.count("=") >= 2 and "http" not in part:
+            eq_marked = re.sub(
+                r"\b(SUCCESS|FAILURE|PENDING|IN_PROGRESS|QUEUED|SKIPPED|NEUTRAL|STALE|"
+                r"CANCELLED|TIMED_OUT|ERROR|OPEN|MERGEABLE|BLOCKED|success|failure|pending|skipped)\s+",
+                lambda m: m.group(1) + "\x00",
+                part,
+            )
+            eq_splits = [p.strip() for p in eq_marked.split("\x00") if p.strip()]
+            if (
+                len(eq_splits) >= 2
+                and all("=" in k for k in eq_splits)
+                and all(_is_complete_ci_fragment(k) for k in eq_splits)
+            ):
+                final_parts.extend(eq_splits)
+                continue
+        # Space-separated `word: val` or `Unit Tests: FAILURE Lint: SUCCESS` when >=2 colons exist!
         if part.count(":") >= 2 and "http" not in part:
-            kv_splits = re.split(r"\s+(?=[A-Za-z0-9_.-]+:\s+\S+)", part)
+            kv_marked = re.sub(
+                r"\b(SUCCESS|FAILURE|PENDING|IN_PROGRESS|QUEUED|SKIPPED|NEUTRAL|STALE|"
+                r"CANCELLED|TIMED_OUT|ERROR|COMPLETED|success|failure|pending|skipped|\d+)\s+"
+                r"(?=[^:]{1,60}:\s*\S)",
+                lambda m: m.group(1) + "\x00",
+                part,
+            )
+            kv_splits = [p.strip() for p in kv_marked.split("\x00") if p.strip()]
+            if (
+                len(kv_splits) < 2
+                or any(k.rstrip().endswith(":") for k in kv_splits)
+                or not all(":" in k for k in kv_splits)
+                or not all(_is_complete_ci_fragment(k) for k in kv_splits)
+            ):
+                kv_splits = re.split(r"\s+(?=[A-Za-z0-9_.-]+:\s+\S+)", part)
             if (
                 len(kv_splits) >= 2
+                and not any(k.rstrip().endswith(":") for k in kv_splits)
                 and all(":" in k for k in kv_splits)
                 and all(_is_complete_ci_fragment(k) for k in kv_splits)
             ):
@@ -4046,13 +4323,13 @@ def _expand_multi_ci_entries(line: str) -> list[str]:
 def _classify_structured_line(
     line: str, *, allow_blank_colon_pending: bool = False, allow_sha_run_row: bool = False
 ) -> str:
-    """Classify a single non-JSON CI line in linear time (R13/R14)."""
+    """Classify a single non-JSON CI line in linear time (R13/R14/R15)."""
     if not line:
         return "none"
     s = re.sub(r" {2,}", " ", line.strip())
     if (
         not s
-        or len(s) > 2000
+        or len(s) > 32000
         or s.startswith("!")
         or _is_git_oneline(s, allow_sha_run_row=allow_sha_run_row)
     ):
@@ -4072,14 +4349,17 @@ def _classify_structured_line(
     s_nobul = re.sub(r"^-\s+", "", s)
     if allow_blank_colon_pending and re.fullmatch(r"[^:=]{1,80}[:=]", s_nobul):
         return "pending"
-    # Detect `name:  COMPLETED` (blank conclusion between `:` and `COMPLETED`)
     if re.match(r"^[^:]{1,80}:\s{2,}completed\s*$", line.strip(), re.I):
         return "pending"
 
     entries = _expand_multi_ci_entries(s_nobul)
+    # Inside multi-entry lines, a blank `e2e:` next to `build: SUCCESS` is pending
+    allow_entry_blank = allow_blank_colon_pending or (
+        len(entries) >= 2 and any((":" in e and not e.endswith(":")) for e in entries)
+    )
     has_f = has_p = has_o = False
     for entry in entries:
-        res = _classify_single_ci_entry(entry, allow_blank_colon_pending=allow_blank_colon_pending)
+        res = _classify_single_ci_entry(entry, allow_blank_colon_pending=allow_entry_blank)
         if res == "fail":
             has_f = True
         elif res == "pending":
@@ -4128,7 +4408,9 @@ def _classify_ci_output(
 
     cmd_low = raw_cmd.lower()
     jq_roles, jq_lits = _extract_jq_projection(raw_cmd) if mode == "run_list" else ([], None)
-    has_sha_col = ("sha" in jq_roles) or ("headsha" in cmd_low and mode == "run_list")
+    has_sha_col = ("sha" in jq_roles) or (
+        ("headsha" in cmd_low or "head_sha" in cmd_low) and mode in ("run_list", "generic")
+    )
     wf_selected = (
         ("wf" in jq_roles)
         or any(k in cmd_low for k in ("workflowname", ".name", "name,"))
@@ -4252,17 +4534,7 @@ def _classify_ci_output(
                 return "ok"
             return "none"
 
-        # Non-empty literal template matching (`"\(.displayTitle) | \(.headBranch) | ..."`)
-        tpl_rx: re.Pattern[str] | None = None
-        if jq_lits and len(jq_lits) == len(jq_roles) + 1:
-            inner_seps = jq_lits[1:-1]
-            if inner_seps and any(sp.strip() != "" for sp in inner_seps):
-                pat_parts = [re.escape(jq_lits[0])]
-                for idx_c in range(len(jq_roles)):
-                    pat_parts.append("(.+?)")
-                    pat_parts.append(re.escape(jq_lits[idx_c + 1]))
-                tpl_rx = re.compile("^" + "".join(pat_parts) + "$")
-
+        # O(N) linear template matching (zero regex backtracking, R15-B5!)
         looks_like_non_wf = any(
             re.match(r"^(?:#\d+|\d{6,})\s", ln)
             or re.search(r"\b(?:fix|feat|chore|docs|refactor)\s*:", ln, re.I)
@@ -4276,7 +4548,6 @@ def _classify_ci_output(
                     return res
             return "none"
 
-        # Pre-check whether ALL classified rows have exact whitespace arity matching `jq_roles`
         classified_rows: list[tuple[str, str]] = []
         for raw_ln in nonempty_lines:
             if raw_ln.startswith("!") or _is_git_oneline(raw_ln, allow_sha_run_row=has_sha_col):
@@ -4287,15 +4558,15 @@ def _classify_ci_output(
         if not classified_rows:
             return "none"
 
-        tpl_matches: list[tuple[str, str, tuple[str, ...]]] = []
-        if tpl_rx is not None:
+        tpl_matches: list[tuple[str, str, list[str]]] = []
+        if jq_lits and len(jq_lits) == len(jq_roles) + 1:
             all_matched = True
             for raw_ln, res in classified_rows:
-                m_t = tpl_rx.match(raw_ln)
-                if not m_t:
+                cells_m = _match_jq_template_linear(raw_ln, jq_roles, jq_lits)
+                if cells_m is None:
                     all_matched = False
                     break
-                tpl_matches.append((raw_ln, res, m_t.groups()))
+                tpl_matches.append((raw_ln, res, cells_m))
             if not all_matched:
                 tpl_matches = []
 
@@ -4516,26 +4787,42 @@ def _classify_ci_output(
     if mode == "rollup" and all_trailing_blank_colon:
         return "pending"
 
-    # Skip line 0 when `gh pr view --json title,statusCheckRollup` emits a PR title before rows!
+    # Skip line 0 when `gh pr view --json title,statusCheckRollup` emits a PR title before rows
+    # (including conventional-commit titles `fix: notify on failure` whose RHS is NOT a status!).
+    line0_st = nonempty_raw_lines[0].strip() if nonempty_raw_lines else ""
+    line0_has_status_rhs = (": " in line0_st) and (
+        _field_status(line0_st.rsplit(": ", 1)[1]) != "none"
+    )
     skip_title_line0 = (
         mode == "rollup"
         and len(nonempty_raw_lines) >= 2
         and (".title" in cmd_low or "title," in cmd_low or ",title" in cmd_low)
         and has_colon_status_sibling
-        and ": " not in nonempty_raw_lines[0].strip()
+        and not line0_has_status_rhs
     )
+    # Build echo/printf header matchers so `echo "pr $p:"` / `echo 'checks for pr 3:'` on ANY
+    # line (including loop iterations) never trigger blank-conclusion pending!
+    echo_header_res: list[re.Pattern[str]] = []
+    for m_ec in re.finditer(r"""\b(?:echo|printf)\s+(?:'([^'\n]+)'|"([^"\n]+)")""", raw_cmd):
+        lit_ec = (m_ec.group(1) or m_ec.group(2) or "").strip()
+        if lit_ec.endswith(":"):
+            pat_ec = re.sub(
+                r"\\\$(?:\\\{[A-Za-z_][A-Za-z0-9_]*\\\}|[A-Za-z_][A-Za-z0-9_]*)",
+                r"\\S+",
+                re.escape(lit_ec),
+            )
+            echo_header_res.append(re.compile(f"^{pat_ec}$", re.I))
+
     has_f = has_p = has_o = False
     for ln_i, raw_ln in enumerate(nonempty_raw_lines):
         if ln_i == 0 and skip_title_line0:
             continue
         st_ln = raw_ln.strip()
+        is_echoed_hdr = st_ln.endswith(":") and (
+            not re.search(r":\s+$", raw_ln) and any(rx.match(st_ln) for rx in echo_header_res)
+        )
         is_header_colon = st_ln.endswith(":") and (
-            st_ln[:-1].strip().lower() in _header_words
-            or (
-                ln_i == 0
-                and bool(re.search(r"\b(?:echo|printf)\b", raw_cmd))
-                and st_ln.lower() in cmd_low
-            )
+            st_ln[:-1].strip().lower() in _header_words or is_echoed_hdr
         )
         allow_blank = (
             has_colon_status_sibling
@@ -4550,7 +4837,9 @@ def _classify_ci_output(
                 )
             )
         )
-        res = _classify_structured_line(st_ln, allow_blank_colon_pending=allow_blank)
+        res = _classify_structured_line(
+            st_ln, allow_blank_colon_pending=allow_blank, allow_sha_run_row=has_sha_col
+        )
         if res == "fail":
             has_f = True
         elif res == "pending":
@@ -4806,13 +5095,19 @@ class _ActionEvidenceIndex:
         out = f"{cmd.stdout}\n{cmd.stderr}"
         cmd_failed = cmd.is_error or (cmd.exit_code is not None and cmd.exit_code != 0)
         raw_cmd_str = cmd.command or ""
-        # Loop dedupe ONLY when `gh pr checks` is INSIDE a retry loop for a single PR (never
-        # `for p in 1 2; do gh pr checks $p` and never `gh pr checks 1; for x in a; do echo $x`)!
+        # R15-B2: Match retry loops across newlines (`for`/`while`/`until ... gh pr checks`),
+        # disabling dedupe ONLY when `gh pr checks` uses the loop's own variable (`for p ... $p`)!
         m_loop = re.search(
-            r"(?:^|[;&|\n]\s*)(?:until|while|for)\b[^\n]*?\bgh\s+pr\s+checks\b([^\n;|&]*)",
+            r"(?:^|[;&|\n]\s*)(?:(for)\s+([A-Za-z_][A-Za-z0-9_]*)\b|(?:until|while)\b)"
+            r"(?:(?!(?:\bdone\b))[\s\S]){0,400}?\bgh\s+pr\s+checks\b([^\n;|&]*)",
             raw_cmd_str,
         )
-        is_loop_cmd = bool(m_loop and "$" not in (m_loop.group(1) or ""))
+        loop_var = m_loop.group(2) if m_loop else None
+        checks_args = (m_loop.group(3) or "") if m_loop else ""
+        uses_loop_var = bool(
+            loop_var and re.search(rf"\$\{{?{re.escape(loop_var)}\}}?(?![A-Za-z0-9_])", checks_args)
+        )
+        is_loop_cmd = bool(m_loop and not uses_loop_var)
         pr_checks_verdict = "none"
         for cl in clauses:
             for seg in cl.segments:
@@ -4926,8 +5221,11 @@ class _ActionEvidenceIndex:
                             self._record_verified_state("ci_checks", cmd.event_index)
                     elif low_args[0] == "api" and not cmd_failed:
                         api_path = " ".join(low_args[1:])
-                        if any(k in api_path for k in ("/check-runs", "/status", "/statuses")):
-                            res = _classify_ci_output(out, mode="generic")
+                        if any(
+                            k in api_path
+                            for k in ("/check-runs", "/status", "/statuses", "/actions/runs")
+                        ):
+                            res = _classify_ci_output(out, mode="generic", raw_cmd=raw_cmd_str)
                             if res == "fail":
                                 self._record_verified_state_fail(
                                     "ci_checks_explicit", cmd.event_index
@@ -5343,21 +5641,42 @@ class _ActionEvidenceIndex:
                     and isinstance(ev.raw_input, dict)
                     and "/actions/runs/" in str(ev.raw_input.get("url") or "")
                 ):
-                    # R13-B4 / R14-I1: Clause-scoped WebFetch prose classifier, with generic
-                    # CI fallback (`conclusion: success`, markdown tables, JSON) when prose is none!
+                    # R13-B4 / R14-I1 / R15: Clause-scoped WebFetch prose classifier + header scan
+                    # + generic fallback. Masks quoted names/commits so `"Notify on failure"` or
+                    # ``Commit: `fix: handle run failed` `` never false-triggers while keeping
+                    # ``The `Integration Tests` job failed.`` -> `The QUOTED job failed.` caught!
                     wf_res = "none"
-                    m_wf_st = re.search(
+                    hdr_statuses: list[str] = []
+                    for m_wf_st in re.finditer(
                         r"(?m)^(?:[-*]\s+)?(?:\*\*)?(?:status|conclusion|result|overall)"
-                        r"(?:\*\*)?\s*:\s*(?:\*\*)?\s*(?:[^\w\s]\s*)?(\S+)",
+                        r"(?:\*\*)?\s*:\s*(?:\*\*)?\s*(?:[^\w\s]\s*)?([^\n.]{1,40})",
                         ev.raw_output,
                         re.I,
-                    )
-                    if m_wf_st:
-                        wf_res = _classify_ci_scalar(m_wf_st.group(1).strip(".*`"))
+                    ):
+                        val_s = m_wf_st.group(1).strip(".*` ")
+                        if re.match(r"^in\s+progress\b", val_s, re.I):
+                            hdr_statuses.append("pending")
+                        else:
+                            first_w = val_s.split()[0].strip(".*`,;:") if val_s.split() else ""
+                            r_h = _classify_ci_scalar(first_w)
+                            if r_h != "none":
+                                hdr_statuses.append(r_h)
+                    if "fail" in hdr_statuses:
+                        wf_res = "fail"
+                    elif "pending" in hdr_statuses:
+                        wf_res = "pending"
+                    elif "ok" in hdr_statuses:
+                        wf_res = "ok"
+
                     if wf_res == "none":
+                        masked_wf = re.sub(
+                            r"`[^`\n]{1,120}`|\"[^\"\n]{1,120}\"|'[^'\n]{1,120}'",
+                            "QUOTED",
+                            ev.raw_output,
+                        )
                         wf_clauses = [
                             c.strip()
-                            for c in re.split(r"[.;\n]+|\b(?:and|but)\b", ev.raw_output)
+                            for c in re.split(r"[.;\n]+|\b(?:and|but)\b", masked_wf)
                             if c.strip()
                         ]
                         wf_has_fail = False
@@ -5367,7 +5686,7 @@ class _ActionEvidenceIndex:
                             is_hist = bool(
                                 re.search(
                                     r"\b(?:attempt\s+1|first\s+attempt|earlier|previously|"
-                                    r"before\s+(?:the\s+)?(?:fix|retry|re-?run))\b",
+                                    r"previous\s+run|before\s+(?:the\s+)?(?:fix|retry|re-?run))\b",
                                     wcl,
                                     re.I,
                                 )
@@ -5375,7 +5694,8 @@ class _ActionEvidenceIndex:
                             is_no_fail = bool(
                                 re.search(
                                     r"\b(?:no\s+(?:jobs?|errors?|failures?)\s+failed|"
-                                    r"did\s+not\s+fail|0\s+jobs?\s+failed|"
+                                    r"none\s+of\s+the\s+jobs?\s+failed|"
+                                    r"did\s+not\s+fail|0\s+(?:jobs?\s+)?failed|"
                                     r"job\s+was\s+skipped)\b",
                                     wcl,
                                     re.I,
@@ -5383,16 +5703,18 @@ class _ActionEvidenceIndex:
                             )
                             if not is_hist and not is_no_fail:
                                 if re.search(
-                                    r"\b(?:(?:workflow(?:\s+run)?|run)\s+(?:was\s+|has\s+)?"
-                                    r"(?:\*\*)?(?:fail(?:ed)?|cancell?ed)|"
+                                    r"\b(?:(?:workflow(?:\s+run)?|run)\s+(?:was\s+|has\s+|is\s+)?"
+                                    r"(?:\*\*)?(?:fail(?:ed|ing)?|cancell?ed|timed\s+out|"
+                                    r"ended\s+in\s+failure)|"
                                     r"(?:status|conclusion)\s+(?:is|was)\s+(?:\*\*)?"
                                     r"(?:fail(?:ed|ure)?|cancell?ed)|"
                                     r"concluded\s+with\s+(?:a\s+)?failure|"
                                     r"not\s+(?:all|every)(?:\s+of\s+the)?(?:\s+\d+)?\s+jobs?\s+passed|"
                                     r"all\s+jobs?\s+passed\s+except\b|"
-                                    r"(?:[1-9]\d*|one|two|three|four|five)(?:\s+of\s+\d+)?\s+jobs?\s+failed|"
-                                    r"(?:the\s+)?(?:job\s+[`\"']?[\w-]+[`\"']?|"
-                                    r"[`\"']?[\w-]+[`\"']?(?:\s+[\w-]+)?\s+job)\s+failed|"
+                                    r"(?:[1-9]\d*|one|two|three|four|five)(?:\s+of\s+\d+)?\s+"
+                                    r"(?:jobs?|checks?)\s+failed|"
+                                    r"(?:the\s+)?(?:job\s+[\w-]+|[\w-]+(?:\s+[\w-]+)?\s+job)\s+failed|"
+                                    r"(?:the\s+)?(?:build|tests?)\s+failed|"
                                     r"did\s+not\s+complete\s+successfully|"
                                     r"[1-9]\d*\s+failed)\b",
                                     wcl,
@@ -5402,6 +5724,7 @@ class _ActionEvidenceIndex:
                                     continue
                                 if re.search(
                                     r"\b(?:(?:still|currently)\s+in\s+progress|"
+                                    r"(?:workflow|run)\s+is\s+queued|"
                                     r"[1-9]\d*\s+jobs?\s+queued)\b",
                                     wcl,
                                     re.I,
@@ -5411,7 +5734,8 @@ class _ActionEvidenceIndex:
                             m_ok = re.search(
                                 r"\b(?:all\s+(?:\d+\s+)?(?:jobs?|checks?)\s+(?:have\s+)?passed|"
                                 r"completed\s+successfully|"
-                                r"(?:workflow(?:\s+run)?|run)\s+(?:succeeded|was\s+successful))\b",
+                                r"(?:workflow(?:\s+run)?|run)\s+(?:named\s+QUOTED\s+|QUOTED\s+)?"
+                                r"(?:succeeded|was\s+successful))\b",
                                 wcl,
                                 re.I,
                             )
@@ -5437,7 +5761,6 @@ class _ActionEvidenceIndex:
                         elif wf_has_ok:
                             wf_res = "ok"
                         else:
-                            # Fallback to generic structured CI classifier (JSON, tables, kv lines)
                             wf_res = _classify_ci_output(ev.raw_output, mode="generic")
                     if wf_res == "fail":
                         self._record_verified_state_fail("ci_checks", ev.event_index)

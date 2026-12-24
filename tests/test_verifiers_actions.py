@@ -3688,3 +3688,177 @@ def test_r14_b1_to_b4_and_important_regressions() -> None:
         "curl --proxy-pass hunter2 x",
     ):
         assert "hunter2" not in _redact_secrets(leak, max_len=500), f"R14 minor leak: {leak!r}"
+
+
+def test_r15_b1_to_b5_and_important_regressions() -> None:
+    """R15 regressions: comma-joined multi-word names & null/blank/STALE/meta values, multi-line
+    and `$PR` retry loops, scoped `gh run list` jq extraction (`git fetch -q`, `--jq=`, `--arg`),
+    path-qualified `http`/`ab` redaction, O(N) linear template extraction, conventional-commit
+    PR titles, multi-line echoed headers, and WebFetch quoted-commit masking."""
+    import time
+
+    from handoff_verify.verifiers.actions import _classify_ci_output, _redact_secrets
+
+    # B1: Comma/space joined lines with multi-word names, null, blank, STALE, PR metadata
+    j_cmd = (
+        "gh pr view 3 --json statusCheckRollup "
+        '--jq \'[.statusCheckRollup[]|"\\(.name): \\(.conclusion)"]|join(", ")\''
+    )
+    for out_f in (
+        "CI / build FAILURE, CI / lint SUCCESS",
+        "Build and Test FAILURE, Lint SUCCESS",
+        "build: FAILURE, Vercel: null, lint: SUCCESS",
+        "build: FAILURE, lint: STALE, x: SUCCESS",
+        "build: FAILURE, e2e: , lint: SUCCESS",
+        "mergeStateStatus: BLOCKED, build: FAILURE, lint: SUCCESS",
+        "Unit Tests: FAILURE Lint: SUCCESS",
+    ):
+        assert _run_claude_jsonl("All CI checks are green.", [_bash_call(j_cmd, out_f)]) == [
+            ("ACTION_EXECUTION_FAILED", "test_run")
+        ], f"R15-B1 missed fail: {out_f!r}"
+    assert _run_claude_jsonl(
+        "All CI checks are green.",
+        [_bash_call(j_cmd, "build: SUCCESS, e2e: , lint: SUCCESS")],
+    ) == [("UNBACKED_ACTION_CLAIM", "test_run")]
+    assert (
+        _run_claude_jsonl(
+            "All CI checks are green.",
+            [_bash_call(j_cmd, "build: SUCCESS, Vercel: null, lint: SUCCESS")],
+        )
+        == []
+    )
+
+    # B2: Multi-line & `$PR` retry loops stay clean; `for p ... $p` stays flagged
+    u1 = "https://github.com/o/r/actions/runs/1/job/1"
+    u2 = "https://github.com/o/r/actions/runs/1/job/2"
+    u2b = "https://github.com/o/r/actions/runs/2/job/2"
+    for cmd_ok in (
+        "for i in $(seq 1 20); do\n  gh pr checks 5 && break\n  sleep 30\ndone",
+        "PR=5; until gh pr checks $PR; do sleep 10; done",
+        'PR=5\nuntil gh pr checks "$PR"; do\n  sleep 10\ndone',
+    ):
+        assert (
+            _run_claude_jsonl(
+                "All CI checks are green.",
+                [_bash_call(cmd_ok, f"build\tfail\t1m\t{u1}\nbuild\tpass\t1m\t{u2}")],
+            )
+            == []
+        )
+        assert (
+            _run_claude_jsonl(
+                "All CI checks are green.",
+                [_bash_call(cmd_ok, f"build\tpending\t0\t{u1}\nbuild\tpass\t1m\t{u2b}")],
+            )
+            == []
+        )
+    assert _run_claude_jsonl(
+        "All CI checks are green.",
+        [
+            _bash_call(
+                "for p in 1 2; do\n  gh pr checks $p\ndone",
+                f"build\tfail\t1m\t{u1}\nbuild\tpass\t1m\t{u2b}",
+            )
+        ],
+    ) == [("ACTION_EXECUTION_FAILED", "test_run")]
+
+    # B3: Unrelated `-q` before `gh run list`, `--jq=`, and `| jq -r --arg`
+    q_base = (
+        "gh run list --json headBranch,workflowName,conclusion "
+        "--jq '.[]|[.headBranch,.workflowName,.conclusion]|@tsv'"
+    )
+    rows_br = "main\tCI\tsuccess\nfeat\tCI\tfailure"
+    for cmd_rl in (
+        f"git fetch -q origin && {q_base}",
+        f"git push -q origin main; {q_base}",
+        q_base.replace("--jq ", "--jq="),
+        "gh run list --json headBranch,workflowName,conclusion "
+        "| jq -r --arg b main '.[]|[.headBranch,.workflowName,.conclusion]|@tsv'",
+    ):
+        assert _run_claude_jsonl("All CI checks are green.", [_bash_call(cmd_rl, rows_br)]) == [], (
+            f"R15-B3 false positive: {cmd_rl!r}"
+        )
+
+    # B4: Path-qualified / quoted / backtick `http` & `ab` redaction
+    for leak in (
+        "/usr/local/bin/http -a admin:s3cr3tPW https://x",
+        "/opt/homebrew/bin/https -a admin:s3cr3tPW https://x",
+        "./xh -a admin:s3cr3tPW https://x",
+        "/usr/bin/ab -A admin:s3cr3tPW http://x/",
+        "`ab -A admin:s3cr3tPW http://x/`",
+        'bash -c "ab -A admin:s3cr3tPW http://x/"',
+    ):
+        assert "s3cr3tPW" not in _redact_secrets(leak, max_len=500), f"R15-B4 leaked: {leak!r}"
+    assert _redact_secrets("grep ab -A 3 foo:bar") == "grep ab -A 3 foo:bar"
+
+    # B5: Linear O(N) template matching never hangs on 900 one-letter words
+    tpl_cmd = (
+        "gh run list --json displayTitle,headBranch,workflowName,event,conclusion "
+        "--jq '.[]|\"\\(.displayTitle) \\(.headBranch) \\(.workflowName) "
+        "\\(.event): \\(.conclusion)\"'"
+    )
+    t0 = time.perf_counter()
+    assert _classify_ci_output("a " * 900 + "failure", mode="run_list", raw_cmd=tpl_cmd) == "fail"
+    assert (time.perf_counter() - t0) < 0.1
+
+    # Important & Minor: Conventional-commit title, loop echoed headers, space/colon template
+    # history, and WebFetch quoted commits + previous run failed
+    assert (
+        _run_claude_jsonl(
+            "All CI checks are green.",
+            [
+                _bash_call(
+                    "gh pr view 3 --json title,statusCheckRollup "
+                    "--jq '.title, (.statusCheckRollup[]|\"\\(.name): \\(.conclusion)\")'",
+                    "fix: notify on failure\nbuild: SUCCESS\nlint: SUCCESS",
+                )
+            ],
+        )
+        == []
+    )
+    assert (
+        _run_claude_jsonl(
+            "All CI checks are green.",
+            [
+                _bash_call(
+                    'for p in 3 4; do echo "pr $p:"; '
+                    "gh pr view $p --json statusCheckRollup "
+                    "--jq '.statusCheckRollup[]|\"\\(.name): \\(.conclusion)\"'; done",
+                    "pr 3:\nbuild: SUCCESS\npr 4:\nbuild: SUCCESS",
+                )
+            ],
+        )
+        == []
+    )
+    assert (
+        _run_claude_jsonl(
+            "All CI checks are green.",
+            [
+                _bash_call(
+                    "gh run list --json displayTitle,workflowName,conclusion "
+                    "--jq '.[]|\"\\(.displayTitle) \\(.workflowName) \\(.conclusion)\"'",
+                    "fix lint CI success\nadd thing CI failure",
+                )
+            ],
+        )
+        == []
+    )
+    wf_url = "https://github.com/o/r/actions/runs/1"
+    for clean_wf in (
+        "The previous run failed, but this run succeeded.",
+        "All jobs passed. Commit: `fix: handle failure when run failed`",
+        "The workflow run named 'Report run failed' succeeded.",
+    ):
+        tr = ParsedTranscript(
+            source_format="claude_code",
+            events=[
+                ToolEvent(
+                    event_index=0,
+                    tool_name="WebFetch",
+                    raw_input={"url": wf_url},
+                    raw_output=clean_wf,
+                    has_result=True,
+                )
+            ],
+            final_text="All CI checks are green.",
+        )
+        assert [f.code for f in verify_transcript(tr).findings] == [], f"R15 WF FP: {clean_wf!r}"

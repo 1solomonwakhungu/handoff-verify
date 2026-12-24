@@ -1717,7 +1717,8 @@ def test_invariant_9_ci_format_space_generator() -> None:
                         )
                         generated += 1
 
-    # R13-B1: Joined multi-check lines (failure in every position, 2..5 checks, `, `/space/`|`/`,`)
+    # R13-B1 / R15-B1: Joined multi-check lines (1..5 word check names + null/blank/STALE/SKIPPED)
+    check_name_variants = ("chk", "CI / build", "Build and Test", "Unit Tests on Windows x64")
     for n_checks in (2, 3, 5):
         for fail_pos in range(n_checks):
             vals = ["SUCCESS"] * n_checks
@@ -1732,6 +1733,17 @@ def test_invariant_9_ci_format_space_generator() -> None:
                     _make_transcript("CI is green.", [ok_prev, _ce(1, gh_cmd, joined_kv)])
                 ) == ["ACTION_EXECUTION_FAILED"], f"Joined kv missed: {joined_kv!r}"
                 generated += 2
+    for cn in check_name_variants:
+        for extra_val in ("null", "", "STALE", "SKIPPED", "NEUTRAL"):
+            line_f = f"{cn}: FAILURE, extra: {extra_val}, lint: SUCCESS"
+            assert _action_finding_codes(
+                _make_transcript("CI is green.", [ok_prev, _ce(1, gh_cmd, line_f)])
+            ) == ["ACTION_EXECUTION_FAILED"], f"Joined extra_val missed fail: {line_f!r}"
+            line_sp = f"{cn} FAILURE, Lint SUCCESS"
+            assert _action_finding_codes(
+                _make_transcript("CI is green.", [ok_prev, _ce(1, gh_cmd, line_sp)])
+            ) == ["ACTION_EXECUTION_FAILED"], f"Joined space-sep missed fail: {line_sp!r}"
+            generated += 2
 
     # R13-B3: `gh run list` with title/branch/number/id/sha alongside workflowName
     rl_matrix = [
@@ -1816,6 +1828,15 @@ def test_invariant_10_redaction_space_generator() -> None:
         "curl -sSfK - x <<< 'user = admin:hunter2'",
         'curl -K- <<< "user = admin:hun ter2"',
         'curl -K- <<< "user = \\"admin:hunter2\\""',
+        "/usr/local/bin/http -a admin:hunter2 https://x",
+        "/opt/homebrew/bin/https -a admin:hunter2 https://x",
+        "./xh -a admin:hunter2 https://x",
+        "ab -A admin:hunter2 http://x/",
+        "/usr/bin/ab -A admin:hunter2 http://x/",
+        "`ab -A admin:hunter2 http://x/`",
+        'bash -c "ab -A admin:hunter2 http://x/"',
+        "curl --pass hunter2 https://x",
+        "curl --proxy-pass hunter2 https://x",
     )
 
     checked = 0
@@ -1944,7 +1965,9 @@ def test_invariant_11_jq_projection_and_output_coupled_generator() -> None:
                 escaped_dq = full_jq.replace("\\", "\\\\").replace('"', '\\"')
                 cmd_variants = (
                     f"gh run list -L 5 --json {json_cols} --jq '{full_jq}'",
-                    f"gh run list -L 5 --json {json_cols} | jq -r '{full_jq}'",
+                    f"gh run list -L 5 --json {json_cols} --jq='{full_jq}'",
+                    f"git fetch -q origin && gh run list -L 5 --json {json_cols} --jq '{full_jq}'",
+                    f"gh run list -L 5 --json {json_cols} | jq -r --arg b main '{full_jq}'",
                     f'gh run list -L 5 --json {json_cols} --jq "{escaped_dq}"',
                 )
                 for cmd in cmd_variants:
@@ -2005,5 +2028,49 @@ def test_invariant_11_jq_projection_and_output_coupled_generator() -> None:
                                     == []
                                 ), f"JQ gen FP (other branch): cmd={cmd!r} out={out_br!r}"
                                 generated += 1
+
+    # R15-B2 + R15-B5: Multi-line/$PR loop matrix & O(N) template timing check
+    u = "https://github.com/o/r/actions/runs/{r}/job/{j}"
+    fp_out = f"build\tfail\t1m\t{u.format(r=1, j=1)}\nbuild\tpass\t1m\t{u.format(r=1, j=2)}"
+    pp_out = f"build\tpending\t0\t{u.format(r=1, j=1)}\nbuild\tpass\t1m\t{u.format(r=2, j=2)}"
+    for loop_cmd in (
+        "for i in 1 2 3; do gh pr checks 5; sleep 30; done",
+        "for i in 1 2 3; do\n  gh pr checks 5\n  sleep 30\ndone",
+        "while true; do\n  gh pr checks 5 && break\n  sleep 30\ndone",
+        "PR=5; until gh pr checks $PR; do sleep 10; done",
+        'PR=5\nuntil gh pr checks "$PR"; do\n  sleep 10\ndone',
+    ):
+        assert (
+            _action_finding_codes(_make_transcript("CI is green.", [_ce(0, loop_cmd, fp_out)]))
+            == []
+        )
+        assert (
+            _action_finding_codes(_make_transcript("CI is green.", [_ce(0, loop_cmd, pp_out)]))
+            == []
+        )
+        generated += 2
+    diff_run_fp = f"build\tfail\t1m\t{u.format(r=1, j=1)}\nbuild\tpass\t1m\t{u.format(r=2, j=2)}"
+    for multi_pr_cmd in (
+        "for p in 1 2; do gh pr checks $p; done",
+        "for p in 1 2; do\n  gh pr checks $p\ndone",
+    ):
+        assert _action_finding_codes(
+            _make_transcript(
+                "CI is green.",
+                [_ce(0, multi_pr_cmd, diff_run_fp)],
+            )
+        ) == ["ACTION_EXECUTION_FAILED"]
+        generated += 1
+
+    from handoff_verify.verifiers.actions import _classify_ci_output
+
+    t0 = time.perf_counter()
+    tpl_cmd = (
+        "gh run list --json displayTitle,headBranch,workflowName,event,conclusion "
+        "--jq '.[]|\"\\(.displayTitle) \\(.headBranch) \\(.workflowName) "
+        "\\(.event): \\(.conclusion)\"'"
+    )
+    assert _classify_ci_output("a " * 900 + "failure", mode="run_list", raw_cmd=tpl_cmd) == "fail"
+    assert (time.perf_counter() - t0) < 0.1
 
     assert generated >= 1500
