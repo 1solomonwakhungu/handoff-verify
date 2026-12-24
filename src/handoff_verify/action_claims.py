@@ -858,7 +858,7 @@ def _strip_shell_wrappers(tokens: list[str]) -> list[str]:
 def _extract_subshell_and_substitution_bodies(text: str) -> list[str]:
     """Extract inner commands from `( ... ) [redirects]`, `$( ... )`, and `{ ...; }` in O(N)."""
     bodies: list[str] = []
-    s = text.strip()
+    s = re.sub(r"^(?:(?:do|then|else|!)\s+)+", "", text.strip())
     if s.startswith(("(", "{")):
         open_ch = s[0]
         close_ch = ")" if open_ch == "(" else "}"
@@ -1756,6 +1756,8 @@ def parse_shell_clauses(command: str, *, _depth: int = 0) -> list[ParsedShellCla
 
     for idx, raw_clause in enumerate(raw_clauses):
         trimmed_clause = raw_clause.strip()
+        # Unwrap leading shell control keywords before subshell/group (`do (cd $r; gh ...)`)
+        trimmed_clause = re.sub(r"^(?:(?:do|then|else|!)\s+)+(?=[({])", "", trimmed_clause)
         clause_depth = _depth
         # Strip `(a; b) > log 2>&1` ONCE, then strip nested `(((pytest)))` in O(N) total time
         if trimmed_clause.startswith("("):
