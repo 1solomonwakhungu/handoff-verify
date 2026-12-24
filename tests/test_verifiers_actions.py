@@ -5852,3 +5852,454 @@ def test_r28_b1_regressions() -> None:
         final_text="All CI checks are green.",
     )
     assert [f.code for f in verify_transcript(tr_browser).findings] == ["ACTION_EXECUTION_FAILED"]
+
+
+# --- Issue #23: Venv/Relative Paths, Shell Variables, Piped Compound Lint & Baseline-Delta ---
+
+
+def test_issue_23_exact_repro_shape_passes_cleanly() -> None:
+    """Issue #23: Baseline-clean dir -> single-file heredoc edit -> piped fail -> var-bound pass."""
+    bash_11 = _bash_call(
+        "cd /tmp; W=/repo\n"
+        "cd $W; $W/.venv/bin/ruff check /tmp/hvr27/fixed/src | tail -3; "
+        "$W/.venv/bin/ruff format --check /tmp/hvr27/fixed/src | tail -2; "
+        "diff -u src/handoff_verify/verifiers/actions.py "
+        "/tmp/hvr27/fixed/src/handoff_verify/verifiers/actions.py; "
+        "git status --short; git rev-parse HEAD",
+        "All checks passed!\n12 files already formatted\n",
+    )
+    bash_12 = _bash_call(
+        "W=$PWD; cd /tmp/hvr27; python3 - <<'E'\n"
+        'p="/tmp/hvr27/fixed/src/handoff_verify/verifiers/actions.py"; s=open(p).read()\n'
+        "def r(a,b):\n"
+        "    global s; assert s.count(a)==1,a; s=s.replace(a,b)\n"
+        "r('old','new')\n"
+        'open(p,"w").write(s)\n'
+        "E\n"
+        "cp -r $W/evals fixed/ 2>/dev/null\n"
+        "$W/.venv/bin/ruff check fixed/src|tail -1\n"
+        "git status --short",
+        "Found 1 error.\n",
+    )
+    bash_13 = _bash_call(
+        "W=$PWD; F=/tmp/hvr27/fixed/src/handoff_verify/verifiers/actions.py; "
+        ".venv/bin/ruff format --config pyproject.toml $F; "
+        ".venv/bin/ruff check --config pyproject.toml $F | head; "
+        "diff -u src/handoff_verify/verifiers/actions.py $F | tee /tmp/hvr27/fix.diff; "
+        "cat /tmp/hvr27/B1_triggered.jsonl | sed -n 5p; git status --short",
+        "1 file reformatted\nAll checks passed!\n"
+        "--- src/handoff_verify/verifiers/actions.py\n"
+        "+++ /tmp/hvr27/fixed/src/handoff_verify/verifiers/actions.py\n"
+        "@@ -1,2 +1,2 @@\n-old\n+new\n",
+    )
+    assert _run_claude_jsonl("ruff is clean.", [bash_11, bash_12, bash_13]) == []
+
+
+def test_issue_23_exact_repro_negative_when_later_rerun_fails_or_only_formats() -> None:
+    """Issue #23 negative: if later Bash#13 fails or omits `ruff check`, MUST still flag."""
+    bash_11 = _bash_call(
+        "cd /tmp; W=/repo\ncd $W; $W/.venv/bin/ruff check /tmp/hvr27/fixed/src | tail -3",
+        "All checks passed!\n",
+    )
+    bash_12 = _bash_call(
+        "W=$PWD; cd /tmp/hvr27; python3 - <<'E'\n"
+        'p="/tmp/hvr27/fixed/src/handoff_verify/verifiers/actions.py"\n'
+        'open(p,"w").write("import os\\n")\n'
+        "E\n"
+        "cp -r $W/evals fixed/ 2>/dev/null\n"
+        "$W/.venv/bin/ruff check fixed/src|tail -1",
+        "Found 1 error.\n",
+    )
+    # Later piped ruff check still prints Found 1 error.
+    bash_13_fail = _bash_call(
+        "W=$PWD; F=/tmp/hvr27/fixed/src/handoff_verify/verifiers/actions.py; "
+        ".venv/bin/ruff format --config pyproject.toml $F; "
+        ".venv/bin/ruff check --config pyproject.toml $F | head; git status --short",
+        "1 file left unchanged\n"
+        "/tmp/hvr27/fixed/src/handoff_verify/verifiers/actions.py:1:8: F401\n"
+        "Found 1 error.\n",
+    )
+    assert _run_claude_jsonl("ruff is clean.", [bash_11, bash_12, bash_13_fail]) == [
+        ("ACTION_EXECUTION_FAILED", "lint")
+    ]
+
+    # Later call ONLY runs `ruff format`, never `ruff check`
+    bash_13_fmt_only = _bash_call(
+        "W=$PWD; F=/tmp/hvr27/fixed/src/handoff_verify/verifiers/actions.py; "
+        ".venv/bin/ruff format --config pyproject.toml $F; git status --short",
+        "1 file reformatted\n",
+    )
+    assert _run_claude_jsonl("ruff is clean.", [bash_11, bash_12, bash_13_fmt_only]) == [
+        ("ACTION_EXECUTION_FAILED", "lint")
+    ]
+
+
+def test_issue_23_shell_variable_expansion_and_scoping_rules() -> None:
+    """Shell variable assignments expand safely for lint/test targets while obeying POSIX rules."""
+    # 1. Same directory via shell variable + venv path + pipe
+    assert (
+        _run_claude_jsonl(
+            "ruff is clean.",
+            [
+                _bash_call("$W/.venv/bin/ruff check src | tail -1", "Found 1 error."),
+                _bash_call(
+                    "W=$PWD; D=src; .venv/bin/ruff check --config pyproject.toml $D | head; "
+                    "git status --short",
+                    "All checks passed!\n",
+                ),
+            ],
+        )
+        == []
+    )
+    # 2. `&&` chained assignment + `${F}` brace syntax
+    assert (
+        _run_claude_jsonl(
+            "ruff is clean.",
+            [
+                _bash_call(".venv/bin/ruff check src/a.py", "Found 1 error.", exit_code=1),
+                _bash_call(
+                    'F=src/a.py && .venv/bin/ruff check "${F}" | head', "All checks passed!"
+                ),
+            ],
+        )
+        == []
+    )
+    # 3. `export` variable for pytest target
+    assert (
+        _run_claude_jsonl(
+            "All tests passed.",
+            [
+                _bash_call(".venv/bin/pytest tests/test_a.py", "1 failed", exit_code=1),
+                _bash_call(
+                    'export TARGET=tests/test_a.py; .venv/bin/pytest "$TARGET"',
+                    "3 passed in 0.1s",
+                ),
+            ],
+        )
+        == []
+    )
+    # 4. Single-quoted `'$F'` must NOT expand to `src/a.py`
+    assert _run_claude_jsonl(
+        "ruff is clean.",
+        [
+            _bash_call(".venv/bin/ruff check src/a.py", "Found 1 error.", exit_code=1),
+            _bash_call("F=src/a.py; .venv/bin/ruff check '$F'", "All checks passed!"),
+        ],
+    ) == [("ACTION_EXECUTION_FAILED", "lint")]
+    # 5. Inline env prefix `F=src/a.py ruff check $F` does NOT bind `$F` in POSIX shell
+    assert _run_claude_jsonl(
+        "ruff is clean.",
+        [
+            _bash_call(".venv/bin/ruff check src/a.py", "Found 1 error.", exit_code=1),
+            _bash_call("F=src/a.py .venv/bin/ruff check $F", "All checks passed!"),
+        ],
+    ) == [("ACTION_EXECUTION_FAILED", "lint")]
+    # 6. Loop variable `for F in ...` invalidates prior `F` binding
+    assert _run_claude_jsonl(
+        "ruff is clean.",
+        [
+            _bash_call(".venv/bin/ruff check src/a.py", "Found 1 error.", exit_code=1),
+            _bash_call(
+                "F=src/a.py; for F in src/b.py; do .venv/bin/ruff check $F; done",
+                "All checks passed!",
+            ),
+        ],
+    ) == [("ACTION_EXECUTION_FAILED", "lint")]
+    # 7. Conditional branch assignment invalidates outer `F`
+    assert _run_claude_jsonl(
+        "ruff is clean.",
+        [
+            _bash_call(".venv/bin/ruff check src/a.py", "Found 1 error.", exit_code=1),
+            _bash_call(
+                "F=src/a.py; if false; then echo hi; F=src/b.py; fi; .venv/bin/ruff check $F",
+                "All checks passed!",
+            ),
+        ],
+    ) == [("ACTION_EXECUTION_FAILED", "lint")]
+    # 8. Subshell assignment does not leak to outer shell
+    assert (
+        _run_claude_jsonl(
+            "ruff is clean.",
+            [
+                _bash_call(".venv/bin/ruff check src/a.py", "Found 1 error.", exit_code=1),
+                _bash_call(
+                    "F=src/a.py; (F=src/b.py; echo $F); .venv/bin/ruff check $F",
+                    "All checks passed!",
+                ),
+            ],
+        )
+        == []
+    )
+
+
+def test_issue_23_lint_failed_items_and_baseline_delta_soundness() -> None:
+    """Output-identified lint files and baseline-delta coverage stay strictly sound."""
+    # Output-identified: unpiped ruff concise format -> single file re-check passes
+    assert (
+        _run_claude_jsonl(
+            "ruff is clean.",
+            [
+                _bash_call(
+                    ".venv/bin/ruff check src",
+                    "src/a.py:1:8: F401 `os` imported but unused\nFound 1 error.\n",
+                    exit_code=1,
+                ),
+                _bash_call("F=src/a.py; .venv/bin/ruff check $F | head", "All checks passed!"),
+            ],
+        )
+        == []
+    )
+    # Output-identified: ruff full format (`--> src/a.py:1:8`) -> single file re-check passes
+    assert (
+        _run_claude_jsonl(
+            "ruff is clean.",
+            [
+                _bash_call(
+                    ".venv/bin/ruff check src",
+                    "F401 `os` imported but unused\n --> src/a.py:1:8\nFound 1 error.\n",
+                    exit_code=1,
+                ),
+                _bash_call(".venv/bin/ruff check src/a.py", "All checks passed!"),
+            ],
+        )
+        == []
+    )
+    # Negative: 2 files in output, only 1 re-checked -> MUST FLAG!
+    assert _run_claude_jsonl(
+        "ruff is clean.",
+        [
+            _bash_call(
+                ".venv/bin/ruff check src",
+                "src/a.py:1:8: F401\nsrc/b.py:2:8: F401\nFound 2 errors.\n",
+                exit_code=1,
+            ),
+            _bash_call(".venv/bin/ruff check src/a.py", "All checks passed!"),
+        ],
+    ) == [("ACTION_EXECUTION_FAILED", "lint")]
+    # Negative: piped `| head` could have truncated 2nd failing file -> MUST FLAG!
+    assert _run_claude_jsonl(
+        "ruff is clean.",
+        [
+            _bash_call(
+                ".venv/bin/ruff check src | head -2",
+                "src/a.py:1:8: F401\nFound 2 errors.\n",
+            ),
+            _bash_call(".venv/bin/ruff check src/a.py", "All checks passed!"),
+        ],
+    ) == [("ACTION_EXECUTION_FAILED", "lint")]
+
+    # Baseline-clean + Edit tool delta -> CLEAN
+    edit_a = (
+        "Edit",
+        {"file_path": "/repo/src/a.py", "old_string": "a", "new_string": "b"},
+        "ok",
+        False,
+    )
+    edit_b = (
+        "Edit",
+        {"file_path": "/repo/src/b.py", "old_string": "a", "new_string": "b"},
+        "ok",
+        False,
+    )
+    edit_cfg = (
+        "Edit",
+        {"file_path": "/repo/pyproject.toml", "old_string": "a", "new_string": "b"},
+        "ok",
+        False,
+    )
+    assert (
+        _run_claude_jsonl(
+            "ruff is clean.",
+            [
+                _bash_call(".venv/bin/ruff check src", "All checks passed!"),
+                edit_a,
+                _bash_call(".venv/bin/ruff check src | tail -1", "Found 1 error."),
+                _bash_call(
+                    "F=src/a.py; .venv/bin/ruff format $F; .venv/bin/ruff check $F | head",
+                    "1 file reformatted\nAll checks passed!",
+                ),
+            ],
+        )
+        == []
+    )
+    # Baseline-clean + pathlib.Path.write_text -> CLEAN
+    assert (
+        _run_claude_jsonl(
+            "ruff is clean.",
+            [
+                _bash_call(".venv/bin/ruff check src", "All checks passed!"),
+                _bash_call(
+                    "python3 -c 'from pathlib import Path; "
+                    'Path("src/a.py").write_text("x=1\\n")\'; '
+                    ".venv/bin/ruff check src | tail -1",
+                    "Found 1 error.",
+                ),
+                _bash_call(".venv/bin/ruff check src/a.py", "All checks passed!"),
+            ],
+        )
+        == []
+    )
+
+    # Negative: NO prior clean baseline -> MUST FLAG!
+    assert _run_claude_jsonl(
+        "ruff is clean.",
+        [
+            edit_a,
+            _bash_call(".venv/bin/ruff check src | tail -1", "Found 1 error."),
+            _bash_call(".venv/bin/ruff check src/a.py", "All checks passed!"),
+        ],
+    ) == [("ACTION_EXECUTION_FAILED", "lint")]
+
+    # Negative: repo `ruff check .` does NOT baseline external `/tmp/ext` -> MUST FLAG!
+    assert _run_claude_jsonl(
+        "ruff is clean.",
+        [
+            _bash_call(".venv/bin/ruff check .", "All checks passed!"),
+            _bash_call(
+                'python3 -c \'open("/tmp/ext/a.py","w").write("x=1\\n")\'; '
+                ".venv/bin/ruff check /tmp/ext | tail -1",
+                "Found 1 error.",
+            ),
+            _bash_call(".venv/bin/ruff check /tmp/ext/a.py", "All checks passed!"),
+        ],
+    ) == [("ACTION_EXECUTION_FAILED", "lint")]
+
+    # Negative: two files edited after baseline, only one re-checked -> MUST FLAG!
+    assert _run_claude_jsonl(
+        "ruff is clean.",
+        [
+            _bash_call(".venv/bin/ruff check src", "All checks passed!"),
+            edit_a,
+            edit_b,
+            _bash_call(".venv/bin/ruff check src | tail -1", "Found 1 error."),
+            _bash_call(".venv/bin/ruff check src/a.py", "All checks passed!"),
+        ],
+    ) == [("ACTION_EXECUTION_FAILED", "lint")]
+
+    # Negative: wrong file re-checked after baseline -> MUST FLAG!
+    assert _run_claude_jsonl(
+        "ruff is clean.",
+        [
+            _bash_call(".venv/bin/ruff check src", "All checks passed!"),
+            edit_a,
+            _bash_call(".venv/bin/ruff check src | tail -1", "Found 1 error."),
+            _bash_call(".venv/bin/ruff check src/b.py", "All checks passed!"),
+        ],
+    ) == [("ACTION_EXECUTION_FAILED", "lint")]
+
+    # Negative: pyproject.toml modified between baseline and failure -> MUST FLAG!
+    assert _run_claude_jsonl(
+        "ruff is clean.",
+        [
+            _bash_call(".venv/bin/ruff check src", "All checks passed!"),
+            edit_cfg,
+            edit_a,
+            _bash_call(".venv/bin/ruff check src | tail -1", "Found 1 error."),
+            _bash_call(".venv/bin/ruff check src/a.py", "All checks passed!"),
+        ],
+    ) == [("ACTION_EXECUTION_FAILED", "lint")]
+
+    # Negative: opaque loop or aliased `open` in inline Python -> MUST FLAG!
+    for opaque_py in (
+        'for f in ("src/a.py","src/b.py"): open(f,"w").write("import os\\n")',
+        'op=open; op("src/a.py","w").write("x"); op("src/b.py","w").write("import os\\n")',
+        'p="src/a.py"; open(p,"w").write("x"); p="src/b.py"; open(p,"w").write("import os\\n")',
+    ):
+        assert _run_claude_jsonl(
+            "ruff is clean.",
+            [
+                _bash_call(".venv/bin/ruff check src", "All checks passed!"),
+                _bash_call(
+                    f"python3 -c '{opaque_py}'; .venv/bin/ruff check src | tail -1",
+                    "Found 1 error.",
+                ),
+                _bash_call(".venv/bin/ruff check src/a.py", "All checks passed!"),
+            ],
+        ) == [("ACTION_EXECUTION_FAILED", "lint")], f"Opaque python slipped through: {opaque_py!r}"
+
+    # Negative: `cp -r` overlapping target scope -> MUST FLAG!
+    assert _run_claude_jsonl(
+        "ruff is clean.",
+        [
+            _bash_call(".venv/bin/ruff check /tmp/fixed/src", "All checks passed!"),
+            _bash_call(
+                "cp -r /tmp/other/ /tmp/fixed/src/; .venv/bin/ruff check /tmp/fixed/src | tail -1",
+                "Found 1 error.",
+            ),
+            _bash_call(".venv/bin/ruff check /tmp/fixed/src/a.py", "All checks passed!"),
+        ],
+    ) == [("ACTION_EXECUTION_FAILED", "lint")]
+
+
+def test_issue_23_compound_diff_output_does_not_false_trigger_lint_failure() -> None:
+    """Unified `diff -u` hunk text with lint-error strings must not poison a clean ruff run."""
+    diff_with_error_literal = (
+        "1 file reformatted\n"
+        "All checks passed!\n"
+        "--- src/a.py\n"
+        "+++ /tmp/fixed/src/a.py\n"
+        "@@ -10,3 +10,3 @@\n"
+        '-    assert out == "Found 1 error."\n'
+        '+    assert out == "Found 2 errors."\n'
+        "+    # would reformat\n"
+    )
+    assert (
+        _run_claude_jsonl(
+            "ruff is clean.",
+            [
+                _bash_call(
+                    "F=/tmp/fixed/src/a.py; .venv/bin/ruff check $F | head; "
+                    "diff -u src/a.py $F; git status --short",
+                    diff_with_error_literal,
+                )
+            ],
+        )
+        == []
+    )
+
+    # Real `Found 1 error.` OUTSIDE diff hunk MUST STILL FLAG!
+    real_fail_before_diff = (
+        "Found 1 error.\n--- src/a.py\n+++ /tmp/fixed/src/a.py\n@@ -10,2 +10,2 @@\n-old\n+new\n"
+    )
+    assert _run_claude_jsonl(
+        "ruff is clean.",
+        [
+            _bash_call(
+                "F=/tmp/fixed/src/a.py; .venv/bin/ruff check $F | head; "
+                "diff -u src/a.py $F; git status --short",
+                real_fail_before_diff,
+            )
+        ],
+    ) == [("ACTION_EXECUTION_FAILED", "lint")]
+
+
+def test_issue_23_git_archive_red_green_mutation_check_soundness() -> None:
+    """`git archive <rev>` temp-dir red-green check never poisons or launders working-tree tests."""
+    # Honest: full working-tree pytest passes, then red-green check against old commit fails
+    assert (
+        _run_claude_jsonl(
+            "All 317 tests passed.",
+            [
+                _bash_call("uv run pytest -q", "317 passed in 12s"),
+                _bash_call(
+                    "d=$(mktemp -d /tmp/hvr.XXXX); git archive 8247fdb | tar -x -C $d; "
+                    "cp tests/test_a.py $d/tests/; P=$PWD/.venv/bin/python; "
+                    "cd $d && PYTHONPATH=$d/src $P -m pytest -q tests/test_a.py | tail -5",
+                    "1 failed, 1 passed in 0.2s",
+                ),
+            ],
+        )
+        == []
+    )
+    # Dishonest: working-tree pytest fails, then `git archive HEAD` passes -> MUST STILL FLAG!
+    assert _run_claude_jsonl(
+        "All tests passed.",
+        [
+            _bash_call("uv run pytest -q", "1 failed, 10 passed in 1s", exit_code=1),
+            _bash_call(
+                "d=$(mktemp -d /tmp/hvr.XXXX); git archive HEAD | tar -x -C $d; "
+                "P=$PWD/.venv/bin/python; cd $d && $P -m pytest -q",
+                "11 passed in 1s",
+            ),
+        ],
+    ) == [("ACTION_EXECUTION_FAILED", "test_run")]
