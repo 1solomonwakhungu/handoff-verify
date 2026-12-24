@@ -2402,8 +2402,49 @@ _RUFF_REMAINING_COUNT_RE = re.compile(
     r"\bFound\s+\d+\s+errors?\s*\(\d+\s+fixed,\s*(\d+)\s+remaining\)"
 )
 _RUFF_FOUND_COUNT_RE = re.compile(r"\bFound\s+(\d+)\s+errors?\b")
+_RUFF_FIXABLE_LINE_RE = re.compile(
+    r"^[ \t]*(?:\[\*\]\s+[1-9]\d*\s+fixable\b|No\s+fixes\s+available\b|"
+    r".*\bhidden\s+fix(?:es)?\s+can\s+be\s+enabled\b)",
+    re.M,
+)
+_RUFF_BARE_RULE_HEADER_RE = re.compile(
+    r"^[ \t]*(?:(?:F|E|W|I|N|D|B|A|S|Q|G|UP|C4|C9|T10|T20|SIM|RET|ARG|PTH|PIE|PT|DTZ|ERA|"
+    r"TRY|PERF|FURB|RUF|PL[CEFRW]|PGH|NPY|PD|SLF|TID|TC|TCH|ANN|ASYNC|BLE|FBT|COM|EM|EXE|"
+    r"FA|ISC|ICN|LOG|INP|PYI|RSE|SLOT|INT|TD|FIX|FLY|DOC)\d{3,4}\s+(?:\[\*\]\s+)?\S|"
+    r"invalid-syntax:\s+\S)",
+    re.M,
+)
 _LINT_NO_FILES_RE = re.compile(r"\bno\s+(?:python\s+)?files\s+found\b", re.I)
+_FILE_CREATED_OUT_RE = re.compile(
+    r"\b(?:has\s+been\s+created|created\s+(?:file|successfully)|new\s+file)\b", re.I
+)
 _MAX_RUFF_DIAG_MATCHES = 5000
+
+
+def _is_file_edit_create(ev: ToolEvent) -> bool:
+    """Return True if a file-edit tool event may have created a brand-new file (R5-B4)."""
+    if isinstance(ev, FileEditEvent) and ev.operation != "edit":
+        return True
+    low_name = (ev.tool_name or "").strip().lower()
+    if low_name in ("write", "write_file"):
+        return True
+    if isinstance(ev.raw_input, dict):
+        old_s = ev.raw_input.get("old_string")
+        if old_s == "":
+            return True
+        old_str = ev.raw_input.get("old_str")
+        if old_str == "":
+            return True
+        edits = ev.raw_input.get("edits")
+        if (
+            isinstance(edits, list)
+            and edits
+            and isinstance(edits[0], dict)
+            and (edits[0].get("old_string") == "" or edits[0].get("old_str") == "")
+        ):
+            return True
+    return bool(ev.raw_output and _FILE_CREATED_OUT_RE.search(ev.raw_output))
+
 
 _LINTER_CONFIG_BASENAMES: frozenset[str] = frozenset(
     {
@@ -3896,23 +3937,29 @@ def _passes_cover_edits_chronologically(
     """Verify every required file has a strict proven-clean pass strictly AFTER its latest edit."""
     if not required_files:
         return False
-    canon_passes: list[tuple[tuple[int, int, int], frozenset[str]]] = [
-        (
-            (p.event_index, p.clause_index, p.seg_index),
-            frozenset(_canonical_scope_path(pt, base_dirs) for pt in p.targets),
-        )
-        for p in strict_passes
-        if p.lint_proven_clean and p.targets
-    ]
-    if not canon_passes:
+    max_pass_exact: dict[str, tuple[int, int, int]] = {}
+    dir_passes: list[tuple[tuple[int, int, int], str]] = []
+    has_any = False
+    for p in strict_passes:
+        if not (p.lint_proven_clean and p.targets):
+            continue
+        has_any = True
+        p_pos = (p.event_index, p.clause_index, p.seg_index)
+        for pt in p.targets:
+            cpt = _canonical_scope_path(pt, base_dirs)
+            prev = max_pass_exact.get(cpt)
+            if prev is None or p_pos > prev:
+                max_pass_exact[cpt] = p_pos
+            if not cpt.lower().endswith(_TARGET_FILE_EXTS):
+                dir_passes.append((p_pos, cpt))
+    if not has_any:
         return False
     for m in required_files:
         cm = _canonical_scope_path(m, base_dirs)
         edit_pos = last_edit_pos.get(cm, (-1, -1, -1))
-        if not any(
-            p_pos > edit_pos and any(_target_covers(pt, cm) for pt in p_tgts)
-            for p_pos, p_tgts in canon_passes
-        ):
+        if max_pass_exact.get(cm, (-1, -1, -1)) > edit_pos:
+            continue
+        if not any(p_pos > edit_pos and _target_covers(pt, cm) for p_pos, pt in dir_passes):
             return False
     return True
 
@@ -4203,22 +4250,61 @@ def _lint_failure_covered_by_baseline_delta(
                 if prev is None or fail_pos > prev:
                     edit_positions[cp] = fail_pos
 
-    # 7. Extend soundness check across `(fail_ex, latest_pass)` and merge post-fail edits (B6)
+    # 7. Check >=1 in-scope file was still dirty at `fail_pos` (not already clean before
+    # `fail_pos`!), then extend soundness across `(fail_ex, latest_pass)` and merge post-fail edits!
+    all_delta_passes = [
+        p
+        for p in passed_runs
+        if p.event_index > base_ex.event_index
+        and p.lint_proven_clean
+        and p.targets
+        and _lint_options_compatible(p, fail_ex, is_baseline=False)
+        and (p.target_key.startswith("lint:") or p.target_key == fail_ex.target_key)
+    ]
+    pre_fail_passes = [
+        p for p in all_delta_passes if (p.event_index, p.clause_index, p.seg_index) < fail_pos
+    ]
+    pre_max_exact: dict[str, tuple[int, int, int]] = {}
+    pre_dir_passes: list[tuple[tuple[int, int, int], str]] = []
+    for p in pre_fail_passes:
+        p_pos = (p.event_index, p.clause_index, p.seg_index)
+        for pt in p.targets:
+            cpt = _canonical_scope_path(pt, index.base_dirs)
+            prev_p = pre_max_exact.get(cpt)
+            if prev_p is None or p_pos > prev_p:
+                pre_max_exact[cpt] = p_pos
+            if not cpt.lower().endswith(_TARGET_FILE_EXTS):
+                pre_dir_passes.append((p_pos, cpt))
+    dirty_at_fail = False
+    req_pos = dict(edit_positions)
+    for cp, pos in list(req_pos.items()):
+        if pos < fail_pos:
+            already_clean = pre_max_exact.get(cp, (-1, -1, -1)) > pos or any(
+                p_pos > pos and _target_covers(pt, cp) for p_pos, pt in pre_dir_passes
+            )
+            if not already_clean:
+                dirty_at_fail = True
+                req_pos[cp] = fail_pos
+        elif pos == fail_pos:
+            dirty_at_fail = True
+    if not dirty_at_fail:
+        return False
+
     post_edits, post_ok = _check_post_failure_interval(fail_ex, proven_passes, index)
     if not post_ok:
         return False
     for cp, pos in post_edits.items():
-        prev = edit_positions.get(cp)
+        prev = req_pos.get(cp)
         if prev is None or pos > prev:
-            edit_positions[cp] = pos
+            req_pos[cp] = pos
 
     # 8. Every required in-scope file must have a proven-clean strict pass AFTER its latest edit!
     ok = _passes_cover_edits_chronologically(
-        set(edit_positions.keys()), edit_positions, proven_passes, index.base_dirs
+        set(req_pos.keys()), req_pos, all_delta_passes, index.base_dirs
     )
     if ok and earliest_edit_pos is not None:
         index._proven_delta_spans.setdefault(delta_sig, []).append(
-            (base_pos, fail_pos, earliest_edit_pos, proven_passes)
+            (base_pos, fail_pos, earliest_edit_pos, all_delta_passes)
         )
     return ok
 
@@ -8443,10 +8529,8 @@ class _ActionEvidenceIndex:
             and bool(_INVOCATION_ERROR_OUTPUT_RE.search(combined_out))
         )
 
-        # B1 / N5 / R3-4 / R4-B4: Track `git archive <prior-rev>` extracted via `tar -x -C <dir>`
-        # BEFORE tests. Accept ONLY strict ancestor refs (`HEAD~N`, `HEAD^` with N>=1, never
-        # `HEAD^0`/`HEAD~0`) OR hex SHAs positively observed as older than HEAD (unknown = HEAD!).
-        archive_relative_prior_re = re.compile(r"^(?:HEAD|@)(?:~[1-9]\d*|\^(?:[1-9]\d*|\^*))+$")
+        # B1 / N5 / R3-4 / R4-B4 / R5-B1: Linear O(N) strict-ancestor regex (never `HEAD^0`!)
+        archive_relative_prior_re = re.compile(r"^(?:HEAD|@)(?:~[1-9]\d*|\^(?:[1-9]\d*)?)+$")
 
         def _is_known_head_sha(rev: str) -> bool:
             rlow = rev.lower()
@@ -8702,29 +8786,73 @@ class _ActionEvidenceIndex:
         )
         clean_lint_out_cached: str | None = None
 
-        _OTHER_SUMMARY_PROGS = frozenset(
-            {
-                "ty",
-                "pyright",
-                "basedpyright",
-                "mypy",
-                "flake8",
-                "pylint",
-                "eslint",
-                "biome",
-                "cargo",
-                "golangci-lint",
-            }
-        )
         _ECHO_SPOOF_SUMMARY_RE = re.compile(
             r"all\s+checks\s+passed|no\s+(?:errors?|issues?)|0\s+errors?|\bclean\b",
             re.I,
         )
+        _MASKED_SUMMARY_ALLOW_PROGS = frozenset(
+            {
+                "cd",
+                "pwd",
+                "export",
+                "unset",
+                "true",
+                "wait",
+                "for",
+                "mkdir",
+                "rm",
+                "cp",
+                "mv",
+                "ls",
+                "stat",
+                "wc",
+                "diff",
+                "tee",
+            }
+        )
+        # Collect files written by non-lint redirected segments inside THIS call so reading
+        # those local scratch logs (`d.*`, `fx1`, `fx2`, `hk.$r` in Bash#11) stays allowed!
+        same_cmd_written_bases: set[str] = set()
+        for w_seg in all_segs:
+            if "lint" in w_seg.categories:
+                continue
+            for rw in _extract_raw_redirect_words(w_seg.raw_segment):
+                # Strip `${...}` before basename so `${f//\//_}` doesn't split on internal `/`!
+                rw_clean = re.sub(r"\$\{[^}]*\}", "", rw).rstrip("/")
+                wb = posixpath.basename(rw_clean)
+                if wb:
+                    same_cmd_written_bases.add(wb)
+                    if "." in wb:
+                        same_cmd_written_bases.add(wb.split(".", 1)[0] + ".")
+
+        def _is_same_cmd_log_reader(r_cl: ParsedShellClause, r_seg: ParsedShellSegment) -> bool:
+            """Allow `cat`/`head`/`tail` ONLY on files written in this call or `.jsonl | sed`."""
+            r_args = [a for a in _strip_shell_redirects(r_seg.args) if not a.startswith("-")]
+            if not r_args:
+                return False
+            # Skip numeric flag values like `head -c 500 file` / `head -n 5 file`
+            if r_seg.prog in ("head", "tail") and len(r_args) >= 2 and r_args[0].isdigit():
+                r_args = r_args[1:]
+            if (
+                r_seg.prog == "cat"
+                and r_cl.has_pipe
+                and all(a.lower().endswith(".jsonl") for a in r_args)
+                and any(ds.prog == "sed" and "-n" in ds.args for ds in r_cl.segments)
+            ):
+                return True
+            for ra in r_args:
+                rb = posixpath.basename(ra.rstrip("/"))
+                if rb in same_cmd_written_bases:
+                    continue
+                if "." in rb and (rb.split(".", 1)[0] + ".") in same_cmd_written_bases:
+                    continue
+                return False
+            return True
 
         def _masked_ruff_summary_attributable(
             cl: ParsedShellClause, s_idx: int, s: ParsedShellSegment
         ) -> bool:
-            """Accept `All checks passed!` on masked path ONLY when provably from `s` (R4-B3)."""
+            """Strict allowlist: accept `All checks passed!` ONLY when provably from `s` (R5-B3)."""
             if ruff_check_seg_count != 1:
                 return False
             if _has_stdout_redirect(s.raw_segment):
@@ -8745,20 +8873,34 @@ class _ActionEvidenceIndex:
                                 and d_args[di + 1] == "0"
                             ):
                                 return False
-            # Reject if ANY other unredirected command in the call could print `All checks passed!`
-            for other in all_segs:
-                if other is s or _has_stdout_redirect(other.raw_segment):
-                    continue
-                if other.prog in ("echo", "printf"):
-                    if _ECHO_SPOOF_SUMMARY_RE.search(other.raw_segment):
-                        return False
-                    continue
-                if other.prog in _OTHER_SUMMARY_PROGS:
-                    return False
-                if (set(other.categories) & {"lint", "build"}) and other.core_sig != (
-                    "ruff",
-                    "format",
-                ):
+            # Strict allowlist over EVERY other unredirected, non-substitution segment!
+            for o_cl in clauses:
+                for o_idx, other in enumerate(o_cl.segments):
+                    if other is s or other.from_substitution:
+                        continue
+                    if _has_stdout_redirect(other.raw_segment):
+                        continue
+                    # Downstream pipe consumers of `s`, `ruff format`, `diff`, or safe `cat`
+                    if o_cl.has_pipe and o_idx > 0 and other.prog in ("head", "tail", "tee", "sed"):
+                        if other.prog == "sed" and "-n" not in other.args:
+                            return False
+                        continue
+                    if other.prog in _MASKED_SUMMARY_ALLOW_PROGS:
+                        continue
+                    if other.prog in ("echo", "printf"):
+                        if _ECHO_SPOOF_SUMMARY_RE.search(other.raw_segment):
+                            return False
+                        continue
+                    if other.core_sig == ("ruff", "format"):
+                        continue
+                    if other.prog == "git" and other.core_sig[1] in _DELTA_GIT_READONLY_SUBS:
+                        continue
+                    if other.prog in ("cat", "head", "tail") and _is_same_cmd_log_reader(
+                        o_cl, other
+                    ):
+                        continue
+                    # Fail closed on ALL other unredirected programs (`make`, `ty`, `just`, `nox`,
+                    # `tox`, `hatch`, `turbo`, `bash`, external `cat`/`tail`, etc.)!
                     return False
             return True
 
@@ -8878,6 +9020,8 @@ class _ActionEvidenceIndex:
                                 _LINT_FAILURE_OUTPUT_RE.search(clean_lint_out_cached)
                                 or _RUFF_CONCISE_ERR_RE.search(clean_lint_out_cached)
                                 or _RUFF_FULL_ERR_RE.search(clean_lint_out_cached)
+                                or _RUFF_FIXABLE_LINE_RE.search(clean_lint_out_cached)
+                                or _RUFF_BARE_RULE_HEADER_RE.search(clean_lint_out_cached)
                                 or _LINT_NO_FILES_RE.search(clean_lint_out_cached)
                             )
                             if not has_lint_bad_out and (
@@ -8949,7 +9093,7 @@ class _ActionEvidenceIndex:
         for (cat, _, _, _), ex in cat_best.items():
             self._record(cat, ex)
 
-        # R3-4 / R4-B4: Track observed HEAD SHAs AND strictly older ancestor SHAs!
+        # R3-4 / R4-B4 / R5-B2: Track observed HEAD SHAs AND strictly older ancestor SHAs!
         _GIT_LOG_VALUE_FLAGS = frozenset(
             {
                 "-n",
@@ -8970,12 +9114,43 @@ class _ActionEvidenceIndex:
                 "-C",
             }
         )
+        _GIT_HEAD_MUTATING_SUBS = frozenset(
+            {
+                "reset",
+                "checkout",
+                "switch",
+                "rebase",
+                "pull",
+                "merge",
+                "cherry-pick",
+                "am",
+                "revert",
+            }
+        )
+        _GIT_LOG_NON_ANCESTOR_FLAGS = frozenset(
+            {
+                "--reverse",
+                "--all",
+                "--branches",
+                "--remotes",
+                "--tags",
+                "--glob",
+                "--walk-reflogs",
+                "-g",
+            }
+        )
         if status == "succeeded":
+            # Pass 1: HEAD-mutating commands clear prior SHA knowledge; record HEAD from commit/
+            # push/rev-parse/log/show BEFORE checking `git diff A..HEAD`!
             for gseg in all_segs:
                 if gseg.prog != "git":
                     continue
                 sub = gseg.core_sig[1] if gseg.core_sig else ""
                 clean_ga = _strip_shell_redirects(gseg.args)
+                if sub in _GIT_HEAD_MUTATING_SUBS:
+                    self._known_head_shas.clear()
+                    self._known_older_shas.clear()
+                    continue
                 if sub == "commit" and combined_out:
                     m_c = re.search(r"\[[^\]]+\s+([0-9a-fA-F]{7,40})\]", combined_out)
                     if m_c:
@@ -9002,15 +9177,13 @@ class _ActionEvidenceIndex:
                                 self._known_head_shas.add(out_sha)
                             elif archive_relative_prior_re.fullmatch(rp_ref):
                                 self._known_older_shas.add(out_sha)
-                elif sub in ("diff", "log"):
-                    # Record `A` as older than `B` in `git diff A..B` / `git diff A...B`!
-                    for da in clean_ga:
-                        m_rng = re.fullmatch(
-                            r"([0-9a-fA-F]{7,40})\.\.\.?([0-9a-fA-F]{7,40}|HEAD|@)", da.strip("'\"")
-                        )
-                        if m_rng and m_rng.group(1).lower() != m_rng.group(2).lower():
-                            self._known_older_shas.add(m_rng.group(1).lower())
-                if sub in ("log", "show") and combined_out:
+                elif sub in ("log", "show") and combined_out:
+                    if any(
+                        a in _GIT_LOG_NON_ANCESTOR_FLAGS
+                        or a.startswith(("--branches=", "--remotes=", "--tags=", "--glob="))
+                        for a in clean_ga
+                    ):
+                        continue
                     gpos: list[str] = []
                     gi_l = 0
                     while gi_l < len(clean_ga):
@@ -9026,7 +9199,6 @@ class _ActionEvidenceIndex:
                     if not gpos or gpos[0] in ("HEAD", "@"):
                         seen_first_log_sha = False
                         for line in combined_out.splitlines():
-                            # Strip leading `--graph` characters (`* `, `| `, `/ `, `\ `)
                             ls = re.sub(r"^[*|/\\\s]+", "", line.strip())
                             m_l = re.match(r"^(?:commit\s+)?([0-9a-fA-F]{7,40})(?:\s|$)", ls)
                             if m_l:
@@ -9036,6 +9208,35 @@ class _ActionEvidenceIndex:
                                     seen_first_log_sha = True
                                 elif sub == "log":
                                     self._known_older_shas.add(sha)
+            # Pass 2: `git diff A..B` ONLY when `B` is HEAD (or known HEAD SHA), `A` is NOT HEAD,
+            # AND the diff output is strictly non-empty (proving `A != HEAD`, R5-B2)!
+            has_nonempty_diff = bool(
+                combined_out
+                and re.search(
+                    r"(?:^diff --git\s+|\|\s+\d+\s+[+-]+|\d+\s+files?\s+changed\b)",
+                    combined_out,
+                    re.M,
+                )
+            )
+            if has_nonempty_diff:
+                for gseg in all_segs:
+                    if gseg.prog == "git" and gseg.core_sig == ("git", "diff"):
+                        for da in _strip_shell_redirects(gseg.args):
+                            m_rng = re.fullmatch(
+                                r"([0-9a-fA-F]{7,40})\.\.([0-9a-fA-F]{7,40}|HEAD|@)",
+                                da.strip("'\""),
+                            )
+                            if not m_rng:
+                                continue
+                            sha_a = m_rng.group(1).lower()
+                            ref_b = m_rng.group(2)
+                            b_is_head = ref_b in ("HEAD", "@") or _is_known_head_sha(ref_b)
+                            if (
+                                b_is_head
+                                and sha_a != ref_b.lower()
+                                and not _is_known_head_sha(sha_a)
+                            ):
+                                self._known_older_shas.add(sha_a)
 
         # Update persisted cwd AFTER indexing this command (handles compound `cd X && ...`, R7-B2)
         self._update_persisted_cwd(
@@ -9062,9 +9263,8 @@ class _ActionEvidenceIndex:
             seen_edit_keys.add(key)
             self.file_edits.append((edit, status))
             if edit.operation != "bash_modify" and edit.event_index not in seen_cmd_indices:
-                is_create = edit.operation != "edit"
                 self.tracked_file_edits.append(
-                    (edit.event_index, edit.file_path or None, is_create)
+                    (edit.event_index, edit.file_path or None, _is_file_edit_create(edit))
                 )
             ex = _ActionExecution(
                 event_index=edit.event_index,
@@ -9115,9 +9315,8 @@ class _ActionEvidenceIndex:
                     status = _tool_status(ev)
                     self.file_edits.append((ev, status))
                     if ev.operation != "bash_modify" and ev.event_index not in seen_cmd_indices:
-                        is_create = ev.operation != "edit"
                         self.tracked_file_edits.append(
-                            (ev.event_index, ev.file_path or None, is_create)
+                            (ev.event_index, ev.file_path or None, _is_file_edit_create(ev))
                         )
                     ex = _ActionExecution(
                         event_index=ev.event_index,
@@ -9518,8 +9717,9 @@ class _ActionEvidenceIndex:
                     raw_fp = ev.raw_input.get("file_path") or ev.raw_input.get("path") or ""
                     if isinstance(raw_fp, str):
                         fp = raw_fp
-                is_create = low_name in ("write", "write_file")
-                self.tracked_file_edits.append((ev.event_index, fp or None, is_create))
+                self.tracked_file_edits.append(
+                    (ev.event_index, fp or None, _is_file_edit_create(ev))
+                )
                 ex = _ActionExecution(
                     event_index=ev.event_index,
                     tool_name=ev.tool_name,
@@ -9979,14 +10179,16 @@ def verify_actions(
                 ]
                 failed_runs = [ex for ex in completed if ex.status == "failed"]
 
-                # Check newest failures first so O(N) delta-span reuse covers earlier cycles!
-                uncovered_failures = [
-                    f_ex
-                    for f_ex in reversed(failed_runs)
+                # Check newest failures first; stop once we have the latest 5 uncovered failures
+                # (all that `latest_fail` and `failed_details[-5:]` use -> guaranteed O(N)!).
+                uncovered_failures: list[_ActionExecution] = []
+                for f_ex in reversed(failed_runs):
                     if not _failure_is_covered_by_passes(
                         action_type, f_ex, passed_runs, index=index
-                    )
-                ]
+                    ):
+                        uncovered_failures.append(f_ex)
+                        if len(uncovered_failures) >= 5:
+                            break
                 uncovered_failures.reverse()
 
                 if not uncovered_failures:
