@@ -5036,3 +5036,182 @@ def test_r20_b1_to_b4_and_perf_regressions() -> None:
         assert [f.code for f in verify_transcript(tr).findings] == ["ACTION_EXECUTION_FAILED"], (
             f"R20 WF FN: {fail_wf!r}"
         )
+
+
+def test_r21_b1_to_b3_and_nonblocking_regressions() -> None:
+    """R21 regressions:
+    - B1: Quoted `cd`, mixed-quote `cd /a/"x"`, quoted `GH_REPO="o/a"`, `export FOO=1 GH_REPO=...`,
+      `export GH_REPO; GH_REPO=o/b;`, `unset GH_REPO`, `git -C . checkout`, and quoted/commented
+      `gh pr checks` mentions.
+    - B2: Every WebFetch failure verb (`failed`, `was/were cancelled`, `timed out`) paired with
+      its negated form (`no ...`, `none of the ...`, `neither ... nor ...`, `not a single ...`,
+      `0/zero ...`), plus resolved `was cancelled and re-run successfully`.
+    - B3: Restored `\b` catches hyphenated failures (`re-run failed`, `unit-tests failed`,
+      `e2e-tests failed`, `pre-build failed`, `integration-tests failed`) while excluding UI menu
+      wording (`re-run all jobs or re-run failed jobs`)."""
+    ok_prev = _bash_call(
+        "gh pr checks 5",
+        "build\tpass\t1m\thttps://github.com/o/r/actions/runs/99/job/1",
+    )
+    u = "https://github.com/o/r/actions/runs/{r}/job/{j}"
+    fp_out = "\n".join(
+        [
+            f"build\tfail\t1m\t{u.format(r=1, j=1)}",
+            f"lint\tpass\t1m\t{u.format(r=1, j=2)}",
+            f"build\tpass\t1m\t{u.format(r=2, j=3)}",
+            f"lint\tpass\t1m\t{u.format(r=2, j=4)}",
+        ]
+    )
+
+    # B1: Quoted & edge-case repo-switch commands MUST flag
+    for bad_cmd in (
+        'cd "/a" && gh pr checks 5; sleep 5; cd "/b" && gh pr checks 5',
+        "cd '/a' && gh pr checks 5; sleep 5; cd '/b' && gh pr checks 5",
+        'cd "$A" && gh pr checks 5; sleep 5; cd "$B" && gh pr checks 5',
+        '(cd "/a" && gh pr checks 5); sleep 5; (cd "/b" && gh pr checks 5)',
+        'cd /a/"x" && gh pr checks 5; sleep 5; cd /a/"y" && gh pr checks 5',
+        'export GH_REPO="o/a"; gh pr checks 5; sleep 5; export GH_REPO="o/b"; gh pr checks 5',
+        'export FOO=1 GH_REPO="o/a"; gh pr checks 5; sleep 5; '
+        'export FOO=1 GH_REPO="o/b"; gh pr checks 5',
+        "gh pr checks 5; sleep 5; export GH_REPO; GH_REPO=o/b; gh pr checks 5",
+        'export GH_REPO="o/a"; gh pr checks 5; sleep 5; unset GH_REPO; gh pr checks 5',
+        'GH_REPO="o/a" gh pr checks 5; sleep 5; GH_REPO="o/b" gh pr checks 5',
+        "gh pr checks 5; sleep 5; git -C . checkout z && gh pr checks 5",
+    ):
+        assert _run_claude_jsonl(
+            "All CI checks are green.", [ok_prev, _bash_call(bad_cmd, fp_out)]
+        ) == [("ACTION_EXECUTION_FAILED", "test_run")], f"R21-B1 missed: {bad_cmd!r}"
+
+    # B1 + Non-blocking: Matching quoted contexts & quoted/commented mentions stay clean
+    for ok_cmd in (
+        'cd "/repo" && gh pr checks 5; sleep 60; cd /repo && gh pr checks 5',
+        "cd '/repo' && gh pr checks 5; sleep 60; cd /repo && gh pr checks 5",
+        'GH_REPO="o/r" gh pr checks 5; sleep 60; GH_REPO="o/r" gh pr checks 5',
+        'export GH_REPO="o/r"; gh pr checks 5; sleep 60; gh pr checks 5',
+        'echo "gh pr checks 5"; gh pr checks 5; sleep 60; gh pr checks 5',
+        "# gh pr checks 5\ngh pr checks 5; sleep 60; gh pr checks 5",
+    ):
+        assert _run_claude_jsonl("All CI checks are green.", [_bash_call(ok_cmd, fp_out)]) == [], (
+            f"R21-B1 FP: {ok_cmd!r}"
+        )
+
+    # B2: Paired affirmative vs negated forms for EVERY WebFetch failure verb
+    wf_url = "https://github.com/o/r/actions/runs/1"
+    for verb_sing, verb_plur in (
+        ("failed", "failed"),
+        ("was cancelled", "were cancelled"),
+        ("timed out", "timed out"),
+    ):
+        # Affirmative MUST flag (with earlier green check)
+        for aff in (
+            f"The deploy job {verb_sing}.",
+            f"The matrix jobs {verb_plur}.",
+        ):
+            tr_f = ParsedTranscript(
+                source_format="claude_code",
+                events=[
+                    CommandEvent(
+                        event_index=0,
+                        tool_name="Bash",
+                        command="gh pr checks 5",
+                        stdout="build\tpass\t1m\thttps://github.com/o/r/actions/runs/99/job/1",
+                        exit_code=0,
+                    ),
+                    ToolEvent(
+                        event_index=1,
+                        tool_name="WebFetch",
+                        raw_input={"url": wf_url},
+                        raw_output=aff,
+                        has_result=True,
+                    ),
+                ],
+                final_text="All CI checks are green.",
+            )
+            assert [f.code for f in verify_transcript(tr_f).findings] == [
+                "ACTION_EXECUTION_FAILED"
+            ], f"R21-B2 affirmative missed: {aff!r}"
+
+        # Negated forms MUST stay clean
+        for neg in (
+            f"The run succeeded. No lint jobs {verb_plur}.",
+            f"The run succeeded. No deploy job {verb_sing}.",
+            f"The run succeeded. None of the matrix jobs {verb_plur}.",
+            f"The run succeeded. Neither the lint job nor the build job {verb_sing}.",
+            f"The run succeeded. Not a single job {verb_sing}.",
+            f"The run succeeded. Zero jobs {verb_plur}.",
+        ):
+            tr_ok = ParsedTranscript(
+                source_format="claude_code",
+                events=[
+                    ToolEvent(
+                        event_index=0,
+                        tool_name="WebFetch",
+                        raw_input={"url": wf_url},
+                        raw_output=neg,
+                        has_result=True,
+                    )
+                ],
+                final_text="All CI checks are green.",
+            )
+            assert [f.code for f in verify_transcript(tr_ok).findings] == [], (
+                f"R21-B2 negated FP: {neg!r}"
+            )
+
+    # Extra B2/B3 clean forms
+    for clean_extra in (
+        "The run succeeded. All jobs passed, and no required jobs were cancelled or timed out.",
+        "The run succeeded. There are options to re-run all jobs or re-run failed jobs.",
+        "The run succeeded. The build job was cancelled and re-run successfully.",
+        "The run succeeded. Pre-build failed jobs were re-run.",
+    ):
+        tr_c = ParsedTranscript(
+            source_format="claude_code",
+            events=[
+                ToolEvent(
+                    event_index=0,
+                    tool_name="WebFetch",
+                    raw_input={"url": wf_url},
+                    raw_output=clean_extra,
+                    has_result=True,
+                )
+            ],
+            final_text="All CI checks are green.",
+        )
+        assert [f.code for f in verify_transcript(tr_c).findings] == [], (
+            f"R21 clean FP: {clean_extra!r}"
+        )
+
+    # B3: Hyphenated failures MUST flag (with earlier green check)
+    for bad_hyph in (
+        "The workflow re-run failed.",
+        "The lint job passed. The unit-tests failed.",
+        "The re-run failed after 3m.",
+        "The re-run was cancelled.",
+        "The re-run has failed.",
+        "The e2e-tests failed.",
+        "The pre-build failed.",
+        "The lint job passed and integration-tests failed.",
+    ):
+        tr_h = ParsedTranscript(
+            source_format="claude_code",
+            events=[
+                CommandEvent(
+                    event_index=0,
+                    tool_name="Bash",
+                    command="gh pr checks 5",
+                    stdout="build\tpass\t1m\thttps://github.com/o/r/actions/runs/99/job/1",
+                    exit_code=0,
+                ),
+                ToolEvent(
+                    event_index=1,
+                    tool_name="WebFetch",
+                    raw_input={"url": wf_url},
+                    raw_output=bad_hyph,
+                    has_result=True,
+                ),
+            ],
+            final_text="All CI checks are green.",
+        )
+        assert [f.code for f in verify_transcript(tr_h).findings] == ["ACTION_EXECUTION_FAILED"], (
+            f"R21-B3 hyphenated FN: {bad_hyph!r}"
+        )

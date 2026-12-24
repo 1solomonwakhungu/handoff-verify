@@ -3492,9 +3492,14 @@ def _is_constant_target_checks_loop(raw_cmd: str) -> bool:
         src = src[max(0, idx_pc - 2000) : idx_pc + 2000]
 
     unq = _strip_quotes_and_comments_linear(src)
-    seq_chks = list(
-        re.finditer(r"\bgh\s+(?:-[A-Za-z]\s+\S+\s+)*pr\s+checks\b((?:>&\d|[^\n;|&)}])*)", src)
-    )
+    # R21: Skip quoted/commented mentions of `gh pr checks` (those are masked to spaces in `unq`)
+    seq_chks = [
+        m
+        for m in re.finditer(
+            r"\bgh\s+(?:-[A-Za-z]\s+\S+\s+)*pr\s+checks\b((?:>&\d|[^\n;|&)}])*)", src
+        )
+        if unq[m.start() : m.start() + 2] == "gh"
+    ]
     if not seq_chks:
         return False
 
@@ -3613,23 +3618,69 @@ def _is_constant_target_checks_loop(raw_cmd: str) -> bool:
     return bool(re.search(r"\bsleep\b", unq)) and "$" not in next(iter(norm_targets))
 
 
+def _read_shell_word_raw(text: str, pos: int) -> tuple[str, bool, int]:
+    """Read one full shell word from `src` starting at `pos` (handling `'...'`, `"..."`, and
+    mixed segments like `/a/"x"`). Returns `(unquoted_value, has_var_expansion, end_pos)`."""
+    n = len(text)
+    i = pos
+    buf: list[str] = []
+    has_var = False
+    while i < n and text[i] not in " \t\r\n;|&)}":
+        ch = text[i]
+        if ch == "'":
+            end_sq = text.find("'", i + 1)
+            if end_sq == -1:
+                buf.append(text[i + 1 :])
+                i = n
+                break
+            buf.append(text[i + 1 : end_sq])
+            i = end_sq + 1
+        elif ch == '"':
+            i += 1
+            while i < n and text[i] != '"':
+                if text[i] == "\\" and i + 1 < n:
+                    nxt = text[i + 1]
+                    buf.append(nxt if nxt in ('"', "\\", "$", "`") else "\\" + nxt)
+                    i += 2
+                    continue
+                if text[i] in ("$", "`"):
+                    has_var = True
+                buf.append(text[i])
+                i += 1
+            if i < n and text[i] == '"':
+                i += 1
+        elif ch == "\\" and i + 1 < n:
+            buf.append(text[i + 1])
+            i += 2
+        else:
+            if ch in ("$", "`"):
+                has_var = True
+            buf.append(ch)
+            i += 1
+    return "".join(buf), has_var, i
+
+
 def _sequential_checks_same_context(src: str, unq: str, seq_chks: list[re.Match[str]]) -> bool:
     """Return True iff every sequential `gh pr checks` call runs under the same effective
-    `(cwd, GH_REPO)` including subshell `(...)` scoping and inline vs exported env vars (R20-B4)."""
+    `(cwd, GH_REPO)` including subshell `(...)` scoping, quoted paths/vars, `export`, and `unset`
+    (R20-B4 / R21-B1)."""
     if len(seq_chks) < 2:
         return False
     limit = seq_chks[-1].end()
     chk_starts = {m.start() for m in seq_chks}
     tok_re = re.compile(
         r"\(|\)|&&|\|\||[;|\n]"
-        r"|\bexport\s+GH_REPO=([^\s;&|\n)]+)"
-        r"|\bGH_REPO=([^\s;&|\n)]+)"
-        r"|\bcd\b(?:[ \t]+([^\s;&|\n)]+))?"
-        r"|\b(?:pushd|popd|git\s+checkout|git\s+switch|gh\s+pr\s+checkout)\b"
+        r"|\bexport\b"
+        r"|\bunset\b[^\n;|&)]{0,120}\bGH_REPO\b"
+        r"|\bGH_REPO="
+        r"|\bGH_REPO\b"
+        r"|\bcd\b"
+        r"|\b(?:pushd|popd|git(?:\s+-C\s+\S+)?\s+(?:checkout|switch)|gh\s+pr\s+checkout)\b"
         r"|\bgh\s+(?:-[A-Za-z]\s+\S+\s+)*pr\s+checks\b"
     )
-    stack: list[tuple[str, str]] = [("", "")]
+    stack: list[tuple[str, str, bool]] = [("", "", False)]
     inline_repo = ""
+    in_export = False
     step_id = 0
     observed: list[tuple[str, str]] = []
     for m in tok_re.finditer(unq, 0, limit):
@@ -3637,40 +3688,51 @@ def _sequential_checks_same_context(src: str, unq: str, seq_chks: list[re.Match[
         if tok == "(":
             stack.append(stack[-1])
             inline_repo = ""
+            in_export = False
         elif tok == ")":
             if len(stack) > 1:
                 stack.pop()
             inline_repo = ""
+            in_export = False
         elif tok in ("&&", "||", ";", "|", "\n"):
             inline_repo = ""
-        elif tok.startswith("export"):
-            raw_val = src[m.start(1) : m.end(1)].strip("'\"")
-            if "$" in raw_val:
+            in_export = False
+        elif tok == "export":
+            in_export = True
+        elif tok.startswith("unset"):
+            stack[-1] = (stack[-1][0], "", False)
+        elif tok == "GH_REPO":
+            if in_export:
+                stack[-1] = (stack[-1][0], stack[-1][1], True)
+        elif tok == "GH_REPO=":
+            raw_val, has_var, _ = _read_shell_word_raw(src, m.end())
+            if has_var:
                 step_id += 1
                 raw_val = f"__dyn_{step_id}__"
-            stack[-1] = (stack[-1][0], raw_val)
-        elif tok.startswith("GH_REPO="):
-            raw_val = src[m.start(2) : m.end(2)].strip("'\"")
-            if "$" in raw_val:
-                step_id += 1
-                raw_val = f"__dyn_{step_id}__"
-            inline_repo = raw_val
-        elif tok == "cd" or tok.startswith(("cd ", "cd\t")):
-            if m.group(3) is None:
+            if in_export or stack[-1][2]:
+                stack[-1] = (stack[-1][0], raw_val, True)
+            else:
+                inline_repo = raw_val
+        elif tok == "cd":
+            # Read raw target from `src` (never from space-masked `unq`!) so `cd "/a"` works!
+            p_arg = m.end()
+            while p_arg < len(src) and src[p_arg] in " \t":
+                p_arg += 1
+            if p_arg >= len(src) or src[p_arg] in ";\n&|)}":
                 new_cwd = "~"
             else:
-                raw_cd = src[m.start(3) : m.end(3)].strip("'\"")
-                if raw_cd.startswith("/") and "$" not in raw_cd:
+                raw_cd, has_var, _ = _read_shell_word_raw(src, p_arg)
+                if raw_cd.startswith("/") and not has_var:
                     new_cwd = posixpath.normpath(raw_cd)
                 else:
                     step_id += 1
                     new_cwd = f"__rel_{step_id}__"
-            stack[-1] = (new_cwd, stack[-1][1])
+            stack[-1] = (new_cwd, stack[-1][1], stack[-1][2])
         elif tok.startswith("gh ") and m.start() in chk_starts:
             observed.append((stack[-1][0], inline_repo or stack[-1][1]))
         elif not tok.startswith("gh "):
             step_id += 1
-            stack[-1] = (f"__mut_{step_id}__", stack[-1][1])
+            stack[-1] = (f"__mut_{step_id}__", stack[-1][1], stack[-1][2])
     return len(observed) == len(seq_chks) and len(set(observed)) == 1
 
 
@@ -3690,9 +3752,10 @@ def _final_pr_checks_exited_zero(raw_cmd: str, cmd_failed: bool) -> bool:
         src = src[max(0, idx_pc - 2000) : idx_pc + 2000]
     unq = _strip_quotes_and_comments_linear(src).strip()
     # 1. Final command in the script is bare `gh ... pr checks` (allowing `|| (sleep; gh ...)`,
-    #    `|| { sleep; gh ...; }`, inline env vars, and `&& echo ...`, NEVER `| cat` or `|| true`)
+    #    `|| { sleep; gh ...; }`, inline env vars including quoted values, and `&& echo ...`,
+    #    NEVER `| cat` or `|| true`)
     if re.search(
-        r"(?:^|[;&|\n({][ \t]*)(?:[A-Za-z_][A-Za-z0-9_]*=[^\s;&|\n]+[ \t]+)*"
+        r"(?:^|[;&|\n({][ \t]*)(?:[A-Za-z_][A-Za-z0-9_]*=[^\s;&|\n]*[ \t]+)*"
         r"gh\s+(?:-[A-Za-z]\s+\S+\s+)*pr\s+checks"
         r"(?:>&\d|[^\n;|&)}])*(?:\s*&&\s*(?:echo|printf)[^\n;|&)}]*)?[\s;})]*$",
         unq,
@@ -6474,6 +6537,14 @@ class _ActionEvidenceIndex:
                             _mask_wf_quote,
                             wf_sample,
                         )
+                        # R21: Resolve `was cancelled and re-run successfully` before `and`-split
+                        masked_wf = re.sub(
+                            r"\b(?:(?:was|were)\s+cancell?ed|failed)\s+and\s+"
+                            r"(?:(?:was|were)\s+)?re-?run\s+successfully\b",
+                            "completed successfully",
+                            masked_wf,
+                            flags=re.I,
+                        )
                         wf_clauses = [
                             c.strip()
                             for c in re.split(
@@ -6504,6 +6575,10 @@ class _ActionEvidenceIndex:
                             r"which|that|whether|what|several|many|few|most|"
                             r"the|a|an|of)\b)[\w-]{1,40}"
                         )
+                        _wf_fail_verb = (
+                            r"(?:failed|(?:were|was|are|is)\s+(?:marked\s+(?:as\s+)?failed|"
+                            r"cancell?ed)|cancell?ed|timed\s+out)"
+                        )
                         for wcl in wf_clauses:
                             wcl_eff = re.sub(
                                 r"(?:after\s+|its\s+|the\s+)?(?:previous(?:\s+workflow)?\s+run|"
@@ -6511,6 +6586,14 @@ class _ActionEvidenceIndex:
                                 r"(?:had\s+)?(?:failed|was\s+cancell?ed)",
                                 "HIST_RUN",
                                 wcl,
+                                flags=re.I,
+                            )
+                            # R21-B3: Exclude only GitHub Actions UI menu wording & rerun history
+                            wcl_eff = re.sub(
+                                r"\b(?:re-?run\s+(?:all\s+|failed\s+)jobs?|"
+                                r"(?:[\w-]+\s+)?failed\s+jobs?\s+(?:were|have\s+been)\s+re-?run)\b",
+                                "RERUN_MENU",
+                                wcl_eff,
                                 flags=re.I,
                             )
                             is_hist = bool(
@@ -6528,20 +6611,21 @@ class _ActionEvidenceIndex:
                             )
                             is_no_fail = bool(
                                 re.search(
-                                    r"\b(?:no\s+(?:[\w-]+\s+){0,3}"
-                                    r"(?:jobs?|errors?|failures?|build|checks?|tests?)\s+"
-                                    r"(?:failed|(?:were|was|are|is)\s+marked\s+(?:as\s+)?failed)|"
-                                    r"not\s+a\s+single\s+(?:[\w-]+\s+)?(?:job|check|test)\s+failed|"
+                                    rf"\b(?:no\s+(?:[\w-]+\s+){{0,3}}"
+                                    rf"(?:jobs?|errors?|failures?|build|checks?|tests?)\s+"
+                                    rf"{_wf_fail_verb}|"
+                                    rf"not\s+a\s+single\s+(?:[\w-]+\s+)?(?:job|check|test)\s+"
+                                    rf"{_wf_fail_verb}|"
                                     r"no\s+(?:evidence|indication|sign)\s+that\b|"
-                                    r"neither\s+[^,.;]{1,40}\s+nor\s+[^,.;]{1,40}\s+"
-                                    r"(?:jobs?|checks?|tests?|runs?)\s+failed|"
-                                    r"neither\s+(?:[\w-]+\s+)?(?:job|check|run)\s+failed|"
-                                    r"none\s+of\s+the\s+(?:[\w-]+\s+){0,2}"
-                                    r"(?:jobs?|checks?|tests?)\s+failed|"
+                                    rf"neither\s+[^,.;]{{1,40}}\s+nor\s+[^,.;]{{1,40}}\s+"
+                                    rf"(?:jobs?|checks?|tests?|runs?)\s+{_wf_fail_verb}|"
+                                    rf"neither\s+(?:[\w-]+\s+)?(?:job|check|run)\s+{_wf_fail_verb}|"
+                                    rf"none\s+of\s+the\s+(?:[\w-]+\s+){{0,2}}"
+                                    rf"(?:jobs?|checks?|tests?)\s+{_wf_fail_verb}|"
                                     r"without\s+any\s+(?:[\w-]+\s+){0,2}jobs?\s+failing|"
                                     r"did\s+not\s+fail|"
-                                    r"(?:0|zero)\s+(?:(?:[\w-]+\s+){0,2}"
-                                    r"(?:jobs?|checks?|tests?)\s+)?failed|"
+                                    rf"(?:0|zero)\s+(?:(?:[\w-]+\s+){{0,2}}"
+                                    rf"(?:jobs?|checks?|tests?)\s+)?{_wf_fail_verb}|"
                                     r"job\s+was\s+skipped)\b",
                                     wcl_eff,
                                     re.I,
@@ -6559,7 +6643,7 @@ class _ActionEvidenceIndex:
                                     is_hist = True
                             if not is_hist and not is_no_fail:
                                 m_wf_f = re.search(
-                                    r"(?<![-\w])(?:(?:workflow(?:\s+run)?|run)\s+"
+                                    r"\b(?:(?:workflow(?:\s+run)?|run)\s+"
                                     r"(?:(?:(?:titled|named)\s+)?QUOTED\s+|#?\d+\s+|"
                                     r"\(#?\d+\)\s+|was\s+triggered\s+(?:by|via|on|from)\s+"
                                     r"[^,.;]{1,40}\s+and\s+)?"
