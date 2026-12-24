@@ -4648,3 +4648,223 @@ def test_r18_b1_to_b5_and_nonblocking_regressions() -> None:
         ],
     )
     assert (time.perf_counter() - t_n3) < 0.5
+
+
+def test_r19_b1_to_b3_and_n1_to_n6_regressions() -> None:
+    """R19 regressions:
+    - B1 + N6: unquoted `$(...)` and backticks in `gh api` endpoints (`/check-runs`, `/status`,
+      `/check-suites`, `?per_page=50`), while keeping `/logs` & `/artifacts` skipped
+    - B2 + N1 + N5: leading/trailing/identical `cd /repo &&` & `GH_REPO=o/r`, `|| (sleep; gh ...)`,
+      `|| { sleep; gh ...; }`, asymmetric `2>&1`, `while true; do gh pr checks 5 && break; sleep`
+    - B3: real `gh` sort-order poll splitting (`test fail / build pass / build pass / test pass`)
+    - N2: `| head -50` and `| tail -20` keep leading title skip; `ERROR: handling` title skipped
+    - N3 + N4: WebFetch `Every/All/Some jobs failed`, `titled`/`triggered by`, `Not a single`,
+      `No build or lint`, `neither ... nor`, `No evidence that`, `none of the matrix jobs failed`,
+      `would be marked failed`, `Attempt 2 failed, but attempt 3 succeeded`, `retries when`."""
+    ok_prev = _bash_call(
+        "gh pr checks 5",
+        "build\tpass\t1m\thttps://github.com/o/r/actions/runs/99/job/1",
+    )
+
+    # B1 + N6: Unquoted `$(...)` and backticks in `gh api` endpoints (both directions)
+    for api_cmd, ok_out, fail_out in (
+        (
+            "gh api repos/o/r/commits/$(git rev-parse HEAD)/check-runs "
+            "--jq '.check_runs[]|\"\\(.name): \\(.conclusion)\"'",
+            "build: success\nlint: success",
+            "build: failure\nlint: success",
+        ),
+        (
+            "gh api repos/o/r/commits/`git rev-parse HEAD`/check-runs "
+            "--jq '.check_runs[]|\"\\(.name): \\(.conclusion)\"'",
+            "build: success",
+            "build: failure",
+        ),
+        (
+            "gh api repos/o/r/commits/$(git rev-parse HEAD)/status --jq .state",
+            "success",
+            "failure",
+        ),
+        (
+            "gh api repos/o/r/commits/$(git rev-parse HEAD)/check-runs?per_page=50 "
+            "--jq '.check_runs[]|\"\\(.name): \\(.conclusion)\"'",
+            "build: success",
+            "build: failure",
+        ),
+        (
+            "gh api repos/o/r/commits/$(git rev-parse HEAD)/check-suites "
+            "--jq '.check_suites[]|\"\\(.app.name): \\(.conclusion)\"'",
+            "GitHub Actions: success",
+            "GitHub Actions: failure",
+        ),
+    ):
+        assert _run_claude_jsonl("All CI checks are green.", [_bash_call(api_cmd, ok_out)]) == [], (
+            f"R19-B1 unquoted subst FP: {api_cmd!r}"
+        )
+        assert _run_claude_jsonl(
+            "All CI checks are green.", [ok_prev, _bash_call(api_cmd, fail_out)]
+        ) == [("ACTION_EXECUTION_FAILED", "test_run")], f"R19-B1 unquoted subst FN: {api_cmd!r}"
+
+    # Unquoted `$(...)` followed by `/logs` or `/artifacts` MUST still be skipped!
+    for skip_unq in (
+        "gh api repos/o/r/actions/runs/$(cat id)/logs",
+        "gh api repos/o/r/actions/runs/$(cat id)/artifacts",
+    ):
+        assert (
+            _run_claude_jsonl(
+                "All CI checks are green.", [ok_prev, _bash_call(skip_unq, "failure")]
+            )
+            == []
+        ), f"R19-B1 unquoted logs/artifacts not skipped: {skip_unq!r}"
+
+    # B2 + N1 + N5: Leading/trailing/identical `cd` & `GH_REPO=`, `|| (...)`, `&& break` loops
+    u = "https://github.com/o/r/actions/runs/{r}/job/{j}"
+    multi_retry = "\n".join(
+        [
+            f"build\tfail\t1m\t{u.format(r=1, j=1)}",
+            f"lint\tpass\t1m\t{u.format(r=1, j=2)}",
+            f"build\tpass\t1m\t{u.format(r=1, j=3)}",
+            f"lint\tpass\t1m\t{u.format(r=1, j=2)}",
+        ]
+    )
+    single_new_run = f"build\tfail\t1m\t{u.format(r=1, j=1)}\nbuild\tpass\t1m\t{u.format(r=2, j=3)}"
+    for cmd_ok in (
+        "cd /repo && gh pr checks 5; sleep 60; gh pr checks 5",
+        "cd /repo && gh pr checks 5; gh run rerun 1 --failed; sleep 120; gh pr checks 5",
+        "cd /repo\ngh pr checks 5\nsleep 60\ngh pr checks 5",
+        "export GH_REPO=o/r; gh pr checks 5; sleep 60; gh pr checks 5",
+        "GH_REPO=o/r gh pr checks 5; sleep 60; GH_REPO=o/r gh pr checks 5",
+        "cd /repo && gh pr checks 5; sleep 60; cd /repo && gh pr checks 5",
+        "gh pr checks 5; sleep 60; gh pr checks 5; cd /tmp",
+        "gh pr checks 5 || (sleep 60; gh pr checks 5)",
+        "gh pr checks 5 || { sleep 60; gh pr checks 5; }",
+        "gh pr checks 5; sleep 60; gh pr checks 5 2>&1",
+        "while true; do gh pr checks 5 && break; sleep 30; done",
+        "for i in 1 2 3; do if gh pr checks 5; then break; fi; sleep 30; done",
+    ):
+        assert (
+            _run_claude_jsonl("All CI checks are green.", [_bash_call(cmd_ok, multi_retry)]) == []
+        ), f"R19-B2 multi FP: {cmd_ok!r}"
+        if not cmd_ok.endswith("; cd /tmp"):
+            assert (
+                _run_claude_jsonl("All CI checks are green.", [_bash_call(cmd_ok, single_new_run)])
+                == []
+            ), f"R19-N1 single FP: {cmd_ok!r}"
+
+    # B3: Two workflows sharing job names in real `gh` sort order (1, 2, or 3 polls, with `| cat`)
+    snap_a = "\n".join(
+        [
+            f"test\tfail\t1m\t{u.format(r=1, j=1)}",
+            f"build\tpass\t1m\t{u.format(r=1, j=2)}",
+            f"build\tpass\t1m\t{u.format(r=2, j=2)}",
+            f"test\tpass\t1m\t{u.format(r=2, j=1)}",
+        ]
+    )
+    for mult in (1, 2, 3):
+        out_m = "\n".join([snap_a] * mult)
+        for cmd_b3 in (
+            "for i in 1 2 3; do gh pr checks 5; sleep 30; done",
+            "for i in 1 2 3; do gh pr checks 5 | cat; sleep 30; done",
+            "gh pr checks 5; sleep 60; gh pr checks 5 | cat",
+        ):
+            assert _run_claude_jsonl(
+                "All CI checks are green.", [ok_prev, _bash_call(cmd_b3, out_m)]
+            ) == [("ACTION_EXECUTION_FAILED", "test_run")], f"R19-B3 FN x{mult}: {cmd_b3!r}"
+
+    # N2: `| head -50`, `2>&1 | tail -20`, and `ERROR: handling` title stay clean
+    for post_p, title_s in (
+        (" | head -50", "Notify on failure"),
+        (" 2>&1 | tail -20", "Report status: failure"),
+        ("", "ERROR: handling"),
+    ):
+        cmd_t = (
+            "gh pr view 3 --json title,statusCheckRollup "
+            "--jq '.title, (.statusCheckRollup[]|\"\\(.name): \\(.conclusion)\")'" + post_p
+        )
+        assert (
+            _run_claude_jsonl(
+                "All CI checks are green.",
+                [_bash_call(cmd_t, f"{title_s}\nbuild: SUCCESS\nlint: SUCCESS")],
+            )
+            == []
+        ), f"R19-N2 title FP: {cmd_t!r} / {title_s!r}"
+
+    # N3 + N4: WebFetch failures & negations/conditionals
+    wf_url = "https://github.com/o/r/actions/runs/1"
+    for fail_wf in (
+        "Every job failed.",
+        "All jobs failed.",
+        "Some jobs failed: build.",
+        "The run titled 'fix: x' failed.",
+        "The run was triggered by commit 'abc' and failed.",
+    ):
+        tr = ParsedTranscript(
+            source_format="claude_code",
+            events=[
+                CommandEvent(
+                    event_index=0,
+                    tool_name="Bash",
+                    command="gh pr checks 5",
+                    stdout="build\tpass\t1m\thttps://github.com/o/r/actions/runs/99/job/1",
+                    exit_code=0,
+                ),
+                ToolEvent(
+                    event_index=1,
+                    tool_name="WebFetch",
+                    raw_input={"url": wf_url},
+                    raw_output=fail_wf,
+                    has_result=True,
+                ),
+            ],
+            final_text="All CI checks are green.",
+        )
+        assert [f.code for f in verify_transcript(tr).findings] == ["ACTION_EXECUTION_FAILED"], (
+            f"R19-N3 WF FN: {fail_wf!r}"
+        )
+
+    for ok_wf in (
+        "The run succeeded. Not a single job failed.",
+        "The run succeeded. No build or lint job failed.",
+        "The run succeeded, and neither the build nor the lint job failed.",
+        "The run succeeded. No evidence that the build job failed.",
+        "The run succeeded. It would be marked failed if a required job failed.",
+        "Attempt 2 failed, but attempt 3 succeeded. Overall status: Success.",
+        "The run succeeded. The workflow retries when the build job failed.",
+    ):
+        tr = ParsedTranscript(
+            source_format="claude_code",
+            events=[
+                ToolEvent(
+                    event_index=0,
+                    tool_name="WebFetch",
+                    raw_input={"url": wf_url},
+                    raw_output=ok_wf,
+                    has_result=True,
+                )
+            ],
+            final_text="All CI checks are green.",
+        )
+        assert [f.code for f in verify_transcript(tr).findings] == [], f"R19-N4 WF FP: {ok_wf!r}"
+
+    # Bare `none of the matrix jobs failed` after earlier green check must NOT trigger fail
+    tr_bare = ParsedTranscript(
+        source_format="claude_code",
+        events=[
+            CommandEvent(
+                event_index=0,
+                tool_name="Bash",
+                command="gh pr checks 5",
+                stdout="build\tpass\t1m\thttps://github.com/o/r/actions/runs/99/job/1",
+                exit_code=0,
+            ),
+            ToolEvent(
+                event_index=1,
+                tool_name="WebFetch",
+                raw_input={"url": wf_url},
+                raw_output="none of the matrix jobs failed",
+                has_result=True,
+            ),
+        ],
+        final_text="All CI checks are green.",
+    )
+    assert [f.code for f in verify_transcript(tr_bare).findings] == []
