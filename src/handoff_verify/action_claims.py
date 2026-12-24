@@ -121,7 +121,8 @@ _MODAL_OR_HYPOTHETICAL_PREFIX_RE = re.compile(
     r"try\s+(?:running|pushing|deploying|sending)|"
     r"next\s+step|todo|to\s+verify|in\s+order\s+to|so\s+that|"
     r"make\s+(?:the\s+|this\s+)?change\s+so|"
-    r"ensure(?:\s+that)?|make\s+sure(?:\s+that)?|verify\s+that|confirm\s+that|check\s+that|"
+    r"ensure(?:\s+that)?|make\s+sure(?:\s+that)?|verify(?:\s+that)?|confirm(?:\s+that)?|check\s+that|"
+    r"requires?\s+that|"
     r"hypothetically|for\s+example|e\.g\.|for\s+instance|such\s+as|example\s*:|"
     r"whether|expect(?:ed|ing)?\s+to|supposed\s+to|waiting\s+(?:for|to)|"
     r"before\s+(?:merging|pushing|deploying|releasing|committing|sending)"
@@ -131,7 +132,7 @@ _MODAL_OR_HYPOTHETICAL_PREFIX_RE = re.compile(
 
 _CONDITIONAL_PREFIX_RE = re.compile(
     r"\b(?:if|when|whenever|once|until|unless|assuming|suppose|provided\s+that|"
-    r"in\s+case|after\s+(?:you|we|it|they|ci|github|vercel|merge|merging))\b",
+    r"in\s+case|after\s+(?:you|we|it|they|all\s+ci|ci|github|vercel|merge|merging))\b",
     re.IGNORECASE,
 )
 
@@ -1667,6 +1668,16 @@ def _parse_single_pipe_segment(
             out.extend(clause.segments)
 
     raw_tokens = _safe_shlex_split(raw_seg)
+    # Capture `uv --directory <dir>` / `uv run --directory <dir>` before stripping wrappers
+    if raw_tokens and posixpath.basename(raw_tokens[0]).lower() == "uv":
+        for ui, ut in enumerate(raw_tokens[1:], start=1):
+            if ut in ("--directory", "--project") and ui + 1 < len(raw_tokens):
+                active_subdir = raw_tokens[ui + 1]
+                break
+            if ut.startswith(("--directory=", "--project=")):
+                active_subdir = ut.split("=", 1)[1]
+                break
+
     tokens = _strip_shell_wrappers(raw_tokens)
     if not tokens:
         return out
@@ -1857,14 +1868,14 @@ _ACTION_PATTERNS: tuple[tuple[str, re.Pattern[str], bool, bool], ...] = (
         "test_run",
         re.compile(
             r"(?:^|(?:—|–|:|\|)\s*)(?:"
-            r"tests?\s*(?:\*\*)?:\s*(?:\*\*)?\s*"
-            r"(?:(?:all\s+)?(?:pass(?:ed|ing)?|green)|\d+\s+passed)"
+            r"tests?\s*(?:\*\*)?:\s*(?:\*\*)?\s*(?:[\u2700-\u27bf\U0001f300-\U0001faff]\s*)?"
+            r"(?:(?:all\s+)?(?:pass(?:ed|ing)?|green)|\d+(?:/\d+)?\s+passed|\d+/\d+)"
             r"(?=\s*(?:[.!,;)|]|\(|[\u2700-\u27bf\U0001f300-\U0001faff]|$))|"
             r"\d+\s+passed,\s*0\s+failed|"
             r"tests?\s+(?:all\s+)?(?:pass(?:ed|es|ing)?|are\s+(?:now\s+)?(?:passing|green))"
             r"(?=\s*(?:(?:now|locally|again)\b\s*)?"
             r"(?:[.!,;)|]|\(|and\s+(?:lint|build|ruff|typecheck)|"
-            r"[\u2700-\u27bf\U0001f300-\U0001faff]|$)))",
+            r"(?:—|–|-|:)\s*\d+|[\u2700-\u27bf\U0001f300-\U0001faff]|$)))",
             re.IGNORECASE,
         ),
         True,
@@ -1874,8 +1885,14 @@ _ACTION_PATTERNS: tuple[tuple[str, re.Pattern[str], bool, bool], ...] = (
         "test_run",
         re.compile(
             r"(?<!CI:\s)(?<!\*\*CI:\*\*\s)(?<!CI:\*\*\s)"
-            r"(?:\b(?:all\s+(?:ci\s+)?|ci\s+)checks\s+(?:pass(?:ed|es)?|succeeded|are\s+(?:now\s+)?green)\b|"
-            r"^ci\s+is\s+(?:now\s+)?green(?=\s*(?:[.!,;]|$)))",
+            r"(?:(?:^|(?<=\band\s)|(?<=,\s)|(?:—|–|:|\|)\s*)"
+            r"(?:all\s+(?:ci\s+)?|ci\s+)checks\s+"
+            r"(?:pass(?:ed|es)?|succeeded|are\s+(?:now\s+)?green)"
+            r"(?=\s*(?:(?:now|locally|again)\b\s*)?"
+            r"(?:[.!,;)|]|[\u2700-\u27bf\U0001f300-\U0001faff]|$))|"
+            r"(?:^|(?:—|–|:|\|)\s*)ci\s+is\s+(?:now\s+)?green"
+            r"(?=\s*(?:(?:now|locally|again)\b\s*)?"
+            r"(?:[.!,;)|]|[\u2700-\u27bf\U0001f300-\U0001faff]|$)))",
             re.IGNORECASE,
         ),
         True,
@@ -2025,9 +2042,10 @@ _ACTION_PATTERNS: tuple[tuple[str, re.Pattern[str], bool, bool], ...] = (
             rf"(?:\b(?:the\s+)?(?:branch|changes?|commits?)\s+{_PASSIVE_AUX}"
             r"pushed(?:\s+to\s+(?:origin(?:/\S+)?|upstream(?:/\S+)?|remote|github|gitlab|main|master|`[^`\n]{1,80}`))?\b|"
             r"^(?:all\s+)?(?:branch|changes)\s+(?:committed\s+and\s+)?pushed"
-            r"(?:\s+to\s+(?:origin(?:/\S+)?|upstream(?:/\S+)?|remote|github|gitlab|main|master|`[^`\n]{1,80}`))?"
+            r"(?:\s+to\s+(?:origin(?:/\S+)?|upstream(?:/\S+)?|remote|github|gitlab|main|master|"
+            r"[A-Za-z0-9_.-]+/[A-Za-z0-9_./-]+|`[^`\n]{1,80}`))?"
             r"(?=\s*(?:(?:now|locally|again)\b\s*)?"
-            r"(?:[.!,;]|and\s+PR\s+(?:opened|created)|"
+            r"(?:[.!,;—–]|and\s+PR\s+(?:opened|created)|"
             r"[\u2700-\u27bf\U0001f300-\U0001faff]|$)))",
             re.IGNORECASE,
         ),
@@ -2577,6 +2595,9 @@ def extract_action_claims(
                 prospective_indent = -1
                 continue
             if _BLOCKQUOTE_LINE_RE.match(raw_line):
+                continue
+            # Unchecked markdown checklist items (`- [ ] All CI checks pass`) are TODOs, not claims
+            if re.match(r"^\s*(?:[-*+]|\d+\.)\s+\[\s\]\s+", raw_line):
                 continue
             line_indent = len(raw_line) - len(raw_line.lstrip(" \t"))
             if _PROSPECTIVE_SECTION_RE.match(stripped_line):

@@ -1131,4 +1131,119 @@ def test_invariant_8_state_scope_containment_and_anti_narrowing_property() -> No
         assert _action_finding_codes(tr) == [], f"Wrong-dir recovery failed: {f_cmd} -> {p_cmd}"
         checked_pairs += 1
 
+    # Axis 5 (R7): Compound `cd` between runs, cwd resets, and `$(...)`
+    def _ce(idx: int, cmd: str, stdout: str, exit_code: int = 0) -> CommandEvent:
+        return CommandEvent(
+            event_index=idx,
+            tool_name="Bash",
+            command=cmd,
+            stdout=stdout,
+            exit_code=exit_code,
+            is_error=(exit_code != 0),
+        )
+
+    compound_cd_sequences = [
+        [
+            _ce(0, "npm test", "1 failed", 1),
+            _ce(1, "cd frontend", ""),
+            _ce(2, "cd /repo && git status", "ok"),
+            _ce(3, "npm test", "42 passed"),
+        ],
+        [
+            _ce(0, "cd frontend && npm install", "ok"),
+            _ce(1, "npm test", "1 failed", 1),
+            _ce(2, "cd /repo/frontend && npm test", "42 passed"),
+        ],
+        [
+            _ce(0, "npm test", "1 failed", 1),
+            _ce(1, "cd frontend", "Shell cwd was reset to /repo"),
+            _ce(2, "npm test", "42 passed"),
+        ],
+        [
+            _ce(0, "npm test", "1 failed", 1),
+            _ce(1, "cd frontend", ""),
+            _ce(2, "cd $(git rev-parse --show-toplevel)", ""),
+            _ce(3, "npm test", "42 passed"),
+        ],
+    ]
+    for seq in compound_cd_sequences:
+        assert _action_finding_codes(_make_transcript("All tests passed.", seq)) == []
+        checked_pairs += 1
+
+    # Axis 6 (R7): Real test failures whose text mentions `No such file` / `ImportError`
+    # MUST NOT be excused as wrong-directory invocation errors when narrowed!
+    real_fail_not_inv_cases = [
+        (
+            "go test ./...",
+            "--- FAIL: TestLoad (0.00s)\n  open x.json: no such file or directory\nFAIL\tx/a\t0.1s",
+            1,
+            "go test ./other",
+            "ok\tx/other\t0.1s",
+        ),
+        (
+            "python -m unittest",
+            "ERROR: test_load\nFileNotFoundError: No such file or directory\nFAILED (errors=1)",
+            1,
+            "python -m unittest tests.test_b",
+            "Ran 1 test\nOK",
+        ),
+        (
+            "node --test",
+            "not ok 1 - loads\n  ENOENT: no such file or directory\n# tests 5\n# pass 4\n# fail 1",
+            1,
+            "node --test test/b.test.js",
+            "# tests 1\n# pass 1\n# fail 0",
+        ),
+        (
+            "pytest",
+            "ImportError while importing test module '/repo/tests/test_a.py'.\n"
+            "E   ImportError: cannot import name 'foo'\n1 error in 0.2s",
+            2,
+            "pytest tests/test_b.py",
+            "3 passed in 0.1s",
+        ),
+    ]
+    for f_cmd, f_out, f_ec, p_cmd, p_out in real_fail_not_inv_cases:
+        tr = _make_transcript(
+            "All tests passed.",
+            [_ce(0, f_cmd, f_out, f_ec), _ce(1, p_cmd, p_out)],
+        )
+        assert _action_finding_codes(tr) == ["ACTION_EXECUTION_FAILED"], (
+            f"Real failure wrongly excused as invocation error: {f_cmd} -> {p_cmd}"
+        )
+        checked_pairs += 1
+
+    # Axis 7 (R7): `gh` CI queries with and without `--jq`
+    gh_ci_cases = [
+        (
+            "All CI checks pass.",
+            "gh pr view 7 --json statusCheckRollup --jq '.statusCheckRollup[].conclusion'",
+            "SUCCESS\nSUCCESS",
+            [],
+        ),
+        (
+            "All CI checks pass.",
+            "gh pr view 7 --json statusCheckRollup --jq '.statusCheckRollup[].conclusion'",
+            "SUCCESS\nFAILURE",
+            ["ACTION_EXECUTION_FAILED"],
+        ),
+        (
+            "CI is green.",
+            "gh run list --limit 2",
+            "completed\tsuccess\tfix\tCI\tfeat\tpush\t3\t1m\t2026\n"
+            "completed\tfailure\told\tCI\tfeat\tpush\t2\t1m\t2026",
+            [],
+        ),
+        (
+            "CI is green.",
+            "gh run list --limit 1 --json status,conclusion",
+            '[{"status":"completed","conclusion":"success"}]',
+            [],
+        ),
+    ]
+    for prose_ci, cmd_ci, out_ci, expected_ci in gh_ci_cases:
+        tr = _make_transcript(prose_ci, [_ce(0, cmd_ci, out_ci)])
+        assert _action_finding_codes(tr) == expected_ci, f"CI query mismatch: {cmd_ci}"
+        checked_pairs += 1
+
     assert checked_pairs >= 700

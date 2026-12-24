@@ -2505,3 +2505,127 @@ def test_r6_b1_b2_b3_i1_i2_i3_i4_and_ci_workflows() -> None:
                 _bash_call(p_cmd, "42 passed"),
             ],
         ) == [("ACTION_EXECUTION_FAILED", "test_run")], f"R6 narrowing missed: {f_cmd} -> {p_cmd}"
+
+
+def test_r7_b1_b2_b3_b4_and_i1_i2_i3_regressions() -> None:
+    """R7 regressions: CI --jq/history/prose, compound cd, invocation-error FN, tsc/mypy -p,
+    combined -su/mixed-quote redaction, broader filters, and workspace matching."""
+    from handoff_verify.verifiers.actions import _redact_secrets
+
+    # B1: CI --jq, older run list history, --log-failed, job name with `failed`, prose guards
+    jq_cmd = (
+        "gh pr view 7 --json headRefOid,statusCheckRollup "
+        "--jq '.headRefOid, (.statusCheckRollup[]|\"\\(.name) \\(.conclusion)\")'"
+    )
+    assert (
+        _run_claude_jsonl(
+            "All CI checks pass.",
+            [_bash_call(jq_cmd, "abc123\nlint SUCCESS\ntest SUCCESS")],
+        )
+        == []
+    )
+    assert (
+        _run_claude_jsonl(
+            "All checks pass.",
+            [
+                _bash_call("gh pr checks 3", "build\tpass\t1m\thttps://x"),
+                _bash_call(
+                    "gh run list --limit 2",
+                    "completed\tsuccess\tfix\tCI\tfeat\tpush\t3\t1m\t2026\n"
+                    "completed\tfailure\told\tCI\tfeat\tpush\t2\t1m\t2026",
+                ),
+            ],
+        )
+        == []
+    )
+    assert (
+        _run_claude_jsonl(
+            "All checks pass.",
+            [
+                _bash_call("gh run view 1 --log-failed", "E assert 1\n1 failed"),
+                _bash_call("ruff check .", "All checks passed!"),
+                _bash_call("pytest", "42 passed in 1s"),
+                _bash_call("npm run build", "built in 2s"),
+            ],
+        )
+        == []
+    )
+    assert (
+        _run_claude_jsonl(
+            "CI is green.",
+            [
+                _bash_call(
+                    "gh run view 1",
+                    "✓ main CI · 1\nJOBS\n✓ Upload failed screenshots in 1s\n✓ build in 1m",
+                )
+            ],
+        )
+        == []
+    )
+    for ci_prose in (
+        "After CI checks pass, the bot deploys.",
+        "Verify all CI checks pass before merging.",
+        "- [ ] All CI checks pass",
+        "The branch protection rule requires that all CI checks pass.",
+        "CI checks passed to the reporter are typed as `Check[]`.",
+    ):
+        assert _run_claude_jsonl(ci_prose, []) == [], f"R7-B1 CI prose FP: {ci_prose!r}"
+
+    # B4: `tsc -p` and `mypy -p` flags do not narrow typecheck scope
+    for fc, pc in (
+        ("npx tsc --noEmit", "npx tsc --noEmit -p tsconfig.json"),
+        ("npx tsc --noEmit", "npx tsc -p tsconfig.app.json --noEmit"),
+        ("mypy src", "mypy -p handoff_verify"),
+    ):
+        assert (
+            _run_claude_jsonl(
+                "Typecheck passes.",
+                [
+                    _bash_call(fc, "src/a.ts(3,1): error TS2322", exit_code=2),
+                    _bash_call(pc, ""),
+                ],
+            )
+            == []
+        ), f"R7-B4 typecheck flag flagged: {fc} -> {pc}"
+
+    # I1: Combined `-su` / `-sSu` and mixed-quote redaction with zero over-redaction
+    sec = "hunter2secret"
+    for leak_cmd in (
+        f"curl -sSu admin:{sec} https://x",
+        f'curl -su "admin:{sec}" https://x',
+        f'curl -u admin:"{sec} a" x',
+        f"curl -u 'admin':'{sec}' x",
+        f'curl -u "admin:a\\"{sec}" x',
+        f"curl -u admin:ab,{sec} x",
+        f"http -a admin:{sec} GET https://x",
+    ):
+        assert sec not in _redact_secrets(leak_cmd, max_len=500), f"R7-I1 leak: {leak_cmd!r}"
+    for safe_cmd in (
+        "git push -u origin feat:main",
+        'python -u "tests/a.py::test_x"',
+        "docker run -u 1000:1000 img pytest",
+        "rsync -u host:/a /b",
+    ):
+        assert _redact_secrets(safe_cmd) == safe_cmd, f"R7-I1 over-redacted: {safe_cmd!r}"
+
+    # I2 + I3: Broader filters and workspace label containment
+    for fc, pc in (
+        ("go test ./auth -run TestAuth/bad_token", "go test ./auth -run TestAuth"),
+        ("pytest -k test_auth_refresh", "pytest -k auth"),
+        ("npx vitest run -t 'auth rejects bad'", "npx vitest run -t 'auth'"),
+        ("pytest tests/test_a.py::test_x", "pytest tests/test_a.py -k test_x"),
+        ("pnpm --filter web test", "pnpm --filter @acme/web test"),
+        ("npm test -w apps/web", "npm test -w web"),
+        ("pnpm --filter a test", "pnpm --filter a --filter b test"),
+        ("cd backend && pytest", "pytest backend"),
+    ):
+        assert (
+            _run_claude_jsonl(
+                "All tests passed.",
+                [
+                    _bash_call(fc, "1 failed, 3 passed", exit_code=1),
+                    _bash_call(pc, "42 passed"),
+                ],
+            )
+            == []
+        ), f"R7-I2/I3 honest rerun flagged: {fc} -> {pc}"

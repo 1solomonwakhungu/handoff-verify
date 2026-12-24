@@ -178,27 +178,6 @@ _SECRET_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     ),
     (
         re.compile(
-            r'(?i)((?:--(?:proxy-)?user=|--(?:proxy-)?user\s+|-[uU]\s*|--auth(?:=|\s+))")'
-            r'([^:"\n]*):([^"\n]+)"?'
-        ),
-        r'\1***:[REDACTED]"',
-    ),
-    (
-        re.compile(
-            r"(?i)((?:--(?:proxy-)?user=|--(?:proxy-)?user\s+|-[uU]\s*|--auth(?:=|\s+))')"
-            r"([^:'\n]*):([^'\n]+)'?"
-        ),
-        r"\1***:[REDACTED]'",
-    ),
-    (
-        re.compile(
-            r"(?i)((?:--(?:proxy-)?user=|--(?:proxy-)?user\s+|-[uU]\s*|--auth(?:=|\s+)))"
-            r"([^\s:'\"]*):([^\s'\"&;,]+)"
-        ),
-        r"\1***:[REDACTED]",
-    ),
-    (
-        re.compile(
             r"(?i)(?<![/A-Za-z0-9_-])([A-Za-z0-9_-]{0,30}"
             r"(?:api[_-]?key|access[_-]?key|private[_-]?key|client[_-]?secret|"
             r"access[_-]?token|auth[_-]?token|refresh[_-]?token|authtoken|token|secret|"
@@ -213,6 +192,91 @@ _SECRET_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     ),
 )
 
+_USER_FLAG_TRIGGER_RE = re.compile(
+    r"(?:"
+    r"(?i:--(?:proxy-)?user(?:=|\s+(?:\\\r?\n\s*)?))|"
+    r"(?i:--auth(?:=|\s+))|"
+    r"(?:^|(?<=[\s;&|]))-[A-Za-z]*[uU](?:\s*(?:\\\r?\n\s*)?)|"
+    r"(?i:\b(?:http|xh)\s+(?:-[A-Za-z]+\s+){0,3}-a\s+)"
+    r")"
+)
+_NON_CRED_UID_GID_RE = re.compile(r"^\d+:\d+$")
+
+
+def _consume_shell_word(text: str, start: int) -> int:
+    """Advance past one shell word starting at `start` (handles quotes, escapes, `$'...'`)."""
+    n = len(text)
+    i = start
+    while i < n:
+        ch = text[i]
+        if ch in " \t\r\n;|&":
+            break
+        if ch == "\\" and i + 1 < n:
+            i += 2
+            continue
+        if ch == "$" and i + 1 < n and text[i + 1] == "'":
+            i += 2
+            while i < n:
+                if text[i] == "\\" and i + 1 < n:
+                    i += 2
+                    continue
+                if text[i] == "'":
+                    i += 1
+                    break
+                i += 1
+            continue
+        if ch == "'":
+            i += 1
+            while i < n and text[i] != "'":
+                i += 1
+            if i < n:
+                i += 1
+            continue
+        if ch == '"':
+            i += 1
+            while i < n:
+                if text[i] == "\\" and i + 1 < n:
+                    i += 2
+                    continue
+                if text[i] == '"':
+                    i += 1
+                    break
+                i += 1
+            continue
+        i += 1
+    return i
+
+
+def _redact_user_flag_secrets(text: str) -> str:
+    """Linear-time shell-word redactor for `-u`/`-su`/`--user`/`--proxy-user`/`--auth` (R7-I1)."""
+    out: list[str] = []
+    cursor = 0
+    for m in _USER_FLAG_TRIGGER_RE.finditer(text):
+        if m.start() < cursor:
+            continue
+        val_start = m.end()
+        val_end = _consume_shell_word(text, val_start)
+        if val_end <= val_start:
+            continue
+        word = text[val_start:val_end]
+        # Only redact actual `user:password` credentials — never `git push -u origin`,
+        # `python -u "a.py::test_x"`, `docker run -u 1000:1000`, or `rsync -u host:/a`!
+        unquoted = word.replace('"', "").replace("'", "")
+        if (
+            ":" not in unquoted
+            or "::" in unquoted
+            or ":/" in unquoted
+            or _NON_CRED_UID_GID_RE.fullmatch(unquoted)
+        ):
+            continue
+        out.append(text[cursor:val_start])
+        out.append("***:[REDACTED]")
+        cursor = val_end
+    if cursor == 0:
+        return text
+    out.append(text[cursor:])
+    return "".join(out)
+
 
 def _redact_secrets(text: str, *, max_len: int = 400) -> str:
     """Redact credentials/tokens in linear time (bounded slice prevents quadratic blowup)."""
@@ -220,7 +284,7 @@ def _redact_secrets(text: str, *, max_len: int = 400) -> str:
         return text
     # Bound input length before regex scanning so multi-megabyte strings stay O(1)
     sample = text[:max_len] if max_len > 0 else text
-    out = sample
+    out = _redact_user_flag_secrets(sample)
     for pat, repl in _SECRET_PATTERNS:
         out = pat.sub(repl, out)
     return out
@@ -324,8 +388,12 @@ _INVOCATION_ERROR_OUTPUT_RE = re.compile(
     r"npm\s+ERR!\s+missing|Could\s+not\s+read\s+package\.json|npm\s+error\s+code\s+ENOENT|"
     r"could\s+not\s+find\s+`?Cargo\.toml`?|go\.mod\s+file\s+not\s+found|"
     r"does\s+not\s+contain\s+main\s+module|No\s+rule\s+to\s+make\s+target|"
-    r"ImportError\s+while\s+(?:importing\s+test\s+module|loading\s+conftest)|"
-    r"file\s+or\s+directory\s+not\s+found|No\s+such\s+file\s+or\s+directory)",
+    r"file\s+or\s+directory\s+not\s+found)",
+    re.IGNORECASE,
+)
+
+_COLLECTION_ERROR_OUTPUT_RE = re.compile(
+    r"ImportError\s+while\s+(?:importing\s+test\s+module|loading\s+conftest)",
     re.IGNORECASE,
 )
 
@@ -652,6 +720,7 @@ class _ActionExecution:
     cwd_sub: str | None = None  # Active subdirectory / workspace for monorepo isolation
     is_mutation_check: bool = False  # `git stash && pytest ...; git stash pop`
     is_invocation_error: bool = False  # exit 127 / 4 / 5 or wrong-dir / missing-tool error
+    is_collection_error: bool = False  # pytest ImportError during collection (R7-B3)
 
 
 @dataclass(frozen=True)
@@ -846,6 +915,8 @@ _RUNNER_VALUE_FLAGS: dict[str, frozenset[str]] = {
             "-shuffle",
             "-covermode",
             "-p",
+            "-c",
+            "-o",
         }
     ),
     "vitest": frozenset(
@@ -897,7 +968,35 @@ _RUNNER_VALUE_FLAGS: dict[str, frozenset[str]] = {
     "eslint": frozenset(
         {"--max-warnings", "--ext", "--config", "-c", "--format", "-f", "--ignore-path"}
     ),
-    "mypy": frozenset({"--config-file", "--python-version", "--cache-dir", "--follow-imports"}),
+    "mypy": frozenset(
+        {
+            "--config-file",
+            "--python-version",
+            "--cache-dir",
+            "--follow-imports",
+            "-p",
+            "--package",
+            "-m",
+            "--module",
+        }
+    ),
+    "tsc": frozenset(
+        {
+            "-p",
+            "--project",
+            "--pretty",
+            "--target",
+            "-t",
+            "--module",
+            "-m",
+            "--outdir",
+            "--rootdir",
+            "--jsx",
+        }
+    ),
+    "vue-tsc": frozenset({"-p", "--project", "--pretty", "--outdir"}),
+    "pyright": frozenset({"-p", "--project", "--pythonversion", "--venvpath"}),
+    "basedpyright": frozenset({"-p", "--project", "--pythonversion", "--venvpath"}),
     "playwright": frozenset(
         {
             "--reporter",
@@ -1215,9 +1314,10 @@ def _extract_pkg_mgr_sub_and_rest(
     eff_args: tuple[str, ...],
     base_dirs: tuple[str, ...] = (),
 ) -> tuple[str | None, str, tuple[str, ...]]:
-    """Return `(cwd_or_ws, script_or_sub, trailing_args)` for npm/pnpm/yarn/bun (R6-B1b)."""
+    """Return `(cwd_or_ws, script_or_sub, trailing_args)` for npm/pnpm/yarn/bun (R6-B1b/R7-I3)."""
     clean = _strip_shell_redirects(eff_args)
-    cwd_or_ws: str | None = None
+    cwd_dir: str | None = None
+    ws_names: list[str] = []
     path_flags = ("--prefix", "-c", "--dir", "--cwd")
     path_eq_prefixes = ("--prefix=", "--dir=", "--cwd=")
 
@@ -1233,19 +1333,19 @@ def _extract_pkg_mgr_sub_and_rest(
             idx += 1
             continue
         if low in path_flags and idx + 1 < len(clean):
-            cwd_or_ws = _norm_dir(clean[idx + 1])
+            cwd_dir = _norm_dir(clean[idx + 1])
             idx += 2
             continue
         if low.startswith(path_eq_prefixes):
-            cwd_or_ws = _norm_dir(a.split("=", 1)[1])
+            cwd_dir = _norm_dir(a.split("=", 1)[1])
             idx += 1
             continue
         if low in ("--filter", "-f", "--workspace", "-w") and idx + 1 < len(clean):
-            cwd_or_ws = f"ws:{clean[idx + 1].lower()}"
+            ws_names.append(clean[idx + 1].lower())
             idx += 2
             continue
         if low.startswith(("--filter=", "--workspace=")):
-            cwd_or_ws = f"ws:{low.split('=', 1)[1]}"
+            ws_names.append(low.split("=", 1)[1])
             idx += 1
             continue
         idx += 1
@@ -1253,7 +1353,7 @@ def _extract_pkg_mgr_sub_and_rest(
     sub = clean[idx].lower() if idx < len(clean) else ""
     rest_start = idx + 1
     if prog == "yarn" and sub == "workspace" and rest_start + 1 < len(clean):
-        cwd_or_ws = f"ws:{clean[rest_start].lower()}"
+        ws_names.append(clean[rest_start].lower())
         sub = clean[rest_start + 1].lower()
         rest_start += 2
 
@@ -1264,16 +1364,16 @@ def _extract_pkg_mgr_sub_and_rest(
             if prog == "pnpm" and low in ("-w", "--workspace-root"):
                 rest_start += 1
             elif low in path_flags and rest_start + 1 < len(clean):
-                cwd_or_ws = _norm_dir(clean[rest_start + 1])
+                cwd_dir = _norm_dir(clean[rest_start + 1])
                 rest_start += 2
             elif low.startswith(path_eq_prefixes):
-                cwd_or_ws = _norm_dir(a.split("=", 1)[1])
+                cwd_dir = _norm_dir(a.split("=", 1)[1])
                 rest_start += 1
             elif low in ("--workspace", "-w") and rest_start + 1 < len(clean):
-                cwd_or_ws = f"ws:{clean[rest_start + 1].lower()}"
+                ws_names.append(clean[rest_start + 1].lower())
                 rest_start += 2
             elif low.startswith("--workspace="):
-                cwd_or_ws = f"ws:{low.split('=', 1)[1]}"
+                ws_names.append(low.split("=", 1)[1])
                 rest_start += 1
             else:
                 rest_start += 1
@@ -1298,23 +1398,24 @@ def _extract_pkg_mgr_sub_and_rest(
                 r_i += 1
                 continue
             if low in path_flags and r_i + 1 < len(rest):
-                cwd_or_ws = _norm_dir(rest[r_i + 1])
+                cwd_dir = _norm_dir(rest[r_i + 1])
                 r_i += 2
                 continue
             if low.startswith(path_eq_prefixes):
-                cwd_or_ws = _norm_dir(tok.split("=", 1)[1])
+                cwd_dir = _norm_dir(tok.split("=", 1)[1])
                 r_i += 1
                 continue
             if low in ("-w", "--workspace", "--filter", "-f") and r_i + 1 < len(rest):
-                cwd_or_ws = f"ws:{rest[r_i + 1].lower()}"
+                ws_names.append(rest[r_i + 1].lower())
                 r_i += 2
                 continue
             if low.startswith(("--workspace=", "--filter=")):
-                cwd_or_ws = f"ws:{low.split('=', 1)[1]}"
+                ws_names.append(low.split("=", 1)[1])
                 r_i += 1
                 continue
         filtered_rest.append(tok)
         r_i += 1
+    cwd_or_ws = f"ws:{','.join(ws_names)}" if ws_names else cwd_dir
     return cwd_or_ws, sub, tuple(filtered_rest)
 
 
@@ -1333,9 +1434,22 @@ def _segment_target_key_and_scope(
 
     eff_active_subdir = seg.active_subdir
     if eff_active_subdir and default_cwd and not eff_active_subdir.startswith("/"):
-        eff_active_subdir = posixpath.normpath(posixpath.join(default_cwd, eff_active_subdir))
+        if eff_active_subdir.startswith("..") or (
+            eff_active_subdir.rstrip("/") != default_cwd.rstrip("/")
+        ):
+            eff_active_subdir = posixpath.normpath(posixpath.join(default_cwd, eff_active_subdir))
     elif not eff_active_subdir and default_cwd:
-        eff_active_subdir = default_cwd
+        # If an explicit target already starts with `default_cwd` (e.g. `cd backend && pytest`
+        # followed by `pytest backend/tests/a.py` after harness cwd reset), don't double it!
+        dc = default_cwd.rstrip("/")
+        if any(
+            t.rstrip("/") == dc or t.startswith(dc + "/")
+            for t in pos
+            if t not in ("run", "test", "nextest", "related")
+        ):
+            eff_active_subdir = None
+        else:
+            eff_active_subdir = default_cwd
 
     cwd_sub: str | None = None
     if eff_active_subdir:
@@ -1343,13 +1457,27 @@ def _segment_target_key_and_scope(
         if ns and ns != ".":
             cwd_sub = ns
 
-    if eff_prog in ("make", "just"):
+    if eff_prog in ("make", "just", "go"):
         clean_m = _strip_shell_redirects(eff_args)
         for mi, ma in enumerate(clean_m):
             if ma in ("-C", "--directory") and mi + 1 < len(clean_m):
                 cwd_sub = normalize_path(clean_m[mi + 1], base_dirs=base_dirs).rstrip("/")
             elif ma.startswith("--directory="):
                 cwd_sub = normalize_path(ma.split("=", 1)[1], base_dirs=base_dirs).rstrip("/")
+    elif eff_prog in ("tsc", "vue-tsc"):
+        clean_tsc = _strip_shell_redirects(eff_args)
+        for ti, ta in enumerate(clean_tsc):
+            p_val = None
+            if ta in ("-p", "--project") and ti + 1 < len(clean_tsc):
+                p_val = clean_tsc[ti + 1].strip("'\"")
+            elif ta.startswith("--project="):
+                p_val = ta.split("=", 1)[1].strip("'\"")
+            if p_val and not p_val.lower().endswith(".json"):
+                nd = normalize_path(
+                    _resolve_seg_path(p_val, eff_active_subdir), base_dirs=base_dirs
+                ).rstrip("/")
+                if nd and nd != ".":
+                    cwd_sub = nd
     elif eff_prog == "cargo":
         clean_c = _strip_shell_redirects(eff_args)
         for ci, ca in enumerate(clean_c):
@@ -1362,7 +1490,7 @@ def _segment_target_key_and_scope(
                 mdir = posixpath.dirname(mpath.strip("'\""))
                 if mdir and mdir != ".":
                     nd = normalize_path(
-                        _resolve_seg_path(mdir, eff_active_subdir), base_dirs=base_dirs
+                        _resolve_seg_path(mdir, seg.active_subdir), base_dirs=base_dirs
                     ).rstrip("/")
                     if nd and nd != ".":
                         cwd_sub = nd
@@ -1429,7 +1557,12 @@ def _segment_target_key_and_scope(
 
     if cat == "build":
         if eff_prog in ("tsc", "vue-tsc", "svelte-check", "mypy", "pyright", "basedpyright", "ty"):
-            raw_targets = [p for p in pos if p not in (".", "./")]
+            raw_targets = [
+                p
+                for p in pos
+                if p not in (".", "./")
+                and not (eff_prog in ("tsc", "vue-tsc") and p.lower().endswith(".json"))
+            ]
             tset = _norm_targets(raw_targets)
             scope = sorted(tset)[0] if tset else "*"
             return (
@@ -1488,18 +1621,21 @@ def _segment_target_key_and_scope(
             return f"{eff_prog}:{scope}", scope, tset, dd_filt, dd_fexpr, eff_cwd, dd_excl_set
         if eff_prog == "turbo":
             clean_t = _strip_shell_redirects(eff_args)
-            eff_cwd = cwd_sub
+            t_ws: list[str] = []
             for ti, ta in enumerate(clean_t):
                 if ta in ("--filter", "-F") and ti + 1 < len(clean_t):
-                    eff_cwd = f"ws:{clean_t[ti + 1].lower()}"
+                    t_ws.append(clean_t[ti + 1].lower())
                 elif ta.startswith("--filter="):
-                    eff_cwd = f"ws:{ta.split('=', 1)[1].lower()}"
+                    t_ws.append(ta.split("=", 1)[1].lower())
+            eff_cwd = f"ws:{','.join(t_ws)}" if t_ws else cwd_sub
             return "turbo:*", "*", frozenset(), False, "", eff_cwd, frozenset()
         if eff_prog == "nx":
             clean_nx = [a for a in _strip_shell_redirects(eff_args) if not a.startswith("-")]
             eff_cwd = cwd_sub
             if len(clean_nx) >= 2 and clean_nx[0].lower() == "test":
                 eff_cwd = f"ws:{clean_nx[1].lower()}"
+            elif len(clean_nx) >= 2 and clean_nx[0].lower() == "run" and ":" in clean_nx[1]:
+                eff_cwd = f"ws:{clean_nx[1].split(':', 1)[0].lower()}"
             return "nx:*", "*", frozenset(), False, "", eff_cwd, frozenset()
         if eff_prog in ("make", "just"):
             # `make test-unit` is narrower than `make test`
@@ -1641,16 +1777,27 @@ def _target_covers(p_target: str, f_target: str) -> bool:
     return bool(p_dir and f_target.startswith(p_dir + "/"))
 
 
+def _ws_core_names(ws_label: str) -> set[str]:
+    """Normalize `ws:web,@acme/api,./apps/ui,web...` -> `{'web', 'api', 'ui'}` (R7-I3)."""
+    names: set[str] = set()
+    for item in ws_label[3:].split(","):
+        s = item.strip("'\"").rstrip(".").strip("/")
+        if s.startswith("./"):
+            s = s[2:]
+        if "/" in s:
+            s = s.rsplit("/", 1)[-1]
+        if s:
+            names.add(s.lower())
+    return names
+
+
 def _ws_matches_dir(ws_label: str, dir_path: str) -> bool:
     """Return True if workspace label `ws:<name>` matches directory path `dir_path` (R6-B1b)."""
-    raw_name = ws_label[3:].strip("'\"")
-    if "/" in raw_name:
-        raw_name = raw_name.rsplit("/", 1)[-1]
+    names = _ws_core_names(ws_label)
     clean_dir = dir_path.rstrip("/")
-    parts = [p.lower() for p in clean_dir.split("/") if p]
-    return bool(
-        raw_name and (raw_name == posixpath.basename(clean_dir).lower() or raw_name in parts)
-    )
+    parts = {p.lower() for p in clean_dir.split("/") if p}
+    base = posixpath.basename(clean_dir).lower()
+    return bool(names and (base in names or bool(names & parts)))
 
 
 def _cwd_compatible(
@@ -1659,7 +1806,7 @@ def _cwd_compatible(
     *,
     fail_targets: frozenset[str] = frozenset(),
 ) -> bool:
-    """Enforce workspace/subdir containment with path <-> ws matching (R6-B1b)."""
+    """Enforce workspace/subdir containment with path <-> ws matching (R6-B1b/R7-I3)."""
     if pass_cwd == fail_cwd:
         return True
     if pass_cwd is None:
@@ -1673,11 +1820,17 @@ def _cwd_compatible(
             return all(ft == pass_cwd or ft.startswith(pass_cwd + "/") for ft in fail_targets)
         return False
     if pass_cwd.startswith("ws:") and fail_cwd.startswith("ws:"):
-        return pass_cwd == fail_cwd
+        p_names = _ws_core_names(pass_cwd)
+        f_names = _ws_core_names(fail_cwd)
+        return bool(f_names and f_names <= p_names)
     if pass_cwd.startswith("ws:"):
         return _ws_matches_dir(pass_cwd, fail_cwd)
     if fail_cwd.startswith("ws:"):
-        return _ws_matches_dir(fail_cwd, pass_cwd)
+        # Unknown package-name <-> directory mapping (e.g. `@acme/frontend` <-> `apps/web`)
+        # is not provably narrower when both are scoped to a sub-package (R7-I3).
+        return _ws_matches_dir(fail_cwd, pass_cwd) or (
+            "/" in fail_cwd[3:] and not pass_cwd.startswith("ws:")
+        )
     if fail_cwd.startswith(pass_cwd + "/"):
         return True
     if pass_cwd.startswith("/") and pass_cwd.rstrip("/").endswith("/" + fail_cwd):
@@ -1686,20 +1839,32 @@ def _cwd_compatible(
 
 
 def _filter_covers(p_expr: str, f_expr: str) -> bool:
-    """Return True if filtered pass `p_expr` is at least as broad as `f_expr` (R6-I4)."""
+    """Return True if filtered pass `p_expr` is at least as broad as `f_expr` (R6-I4/R7-I2)."""
     if p_expr == f_expr:
         return True
     if p_expr.startswith("-k:") and f_expr.startswith("-k:"):
-        p_terms = {t.strip() for t in re.split(r"\bor\b", p_expr[3:]) if t.strip()}
-        f_terms = {t.strip() for t in re.split(r"\bor\b", f_expr[3:]) if t.strip()}
+        p_raw = p_expr[3:].strip("'\"")
+        f_raw = f_expr[3:].strip("'\"")
+        p_terms = {t.strip() for t in re.split(r"\bor\b", p_raw) if t.strip()}
+        f_terms = {t.strip() for t in re.split(r"\bor\b", f_raw) if t.strip()}
         if f_terms and f_terms <= p_terms:
+            return True
+        # Substring / conjunction breadth: `-k auth` covers `-k test_auth_refresh` and `a and b`
+        if not re.search(r"\b(?:not|and|or)\b", p_raw):
+            f_and_parts = [t.strip() for t in re.split(r"\band\b", f_raw) if t.strip()]
+            if any(p_raw in part for part in f_and_parts):
+                return True
+    if p_expr.startswith("-t:") and f_expr.startswith("-t:"):
+        p_raw = p_expr[3:].strip("'\"")
+        f_raw = f_expr[3:].strip("'\"")
+        if p_raw and p_raw in f_raw:
             return True
     if p_expr.startswith("-run:") and f_expr.startswith("-run:"):
         p_raw = p_expr[5:].strip("'\"^$")
         f_raw = f_expr[5:].strip("'\"^$")
         p_alts = {t.strip("^$") for t in p_raw.split("|") if t.strip("^$")}
         f_alts = {t.strip("^$") for t in f_raw.split("|") if t.strip("^$")}
-        if f_alts and f_alts <= p_alts:
+        if f_alts and all(any(fa == pa or fa.startswith(pa) for pa in p_alts) for fa in f_alts):
             return True
     return False
 
@@ -1737,7 +1902,7 @@ def _failure_is_covered_by_passes(
     fail_ex: _ActionExecution,
     passed_runs: list[_ActionExecution],
 ) -> bool:
-    """Return True if later passing runs supersede `fail_ex` (R6-B1/I1/I2/I3/I4)."""
+    """Return True if later passing runs supersede `fail_ex` (R6-B1/I1..I4, R7-B3/B4/I2/I3)."""
     all_later_passes = [
         p
         for p in passed_runs
@@ -1745,24 +1910,32 @@ def _failure_is_covered_by_passes(
     ]
     if not all_later_passes:
         return False
-    # R6-B1a: Check invocation error BEFORE cwd scoping (wrong-dir first attempt!)
-    if fail_ex.is_invocation_error:
-        return True
-
-    later_passes = [
-        p
-        for p in all_later_passes
-        if _cwd_compatible(p.cwd_sub, fail_ex.cwd_sub, fail_targets=fail_ex.targets)
-    ]
-    if not later_passes:
-        return False
 
     if cat == "test_run":
         fail_eco = _test_ecosystem(fail_ex.target_key)
+        all_eco_passes = [
+            p
+            for p in all_later_passes
+            if fail_eco == "generic" or _test_ecosystem(p.target_key) in (fail_eco, "generic")
+        ]
+        if not all_eco_passes:
+            return False
+        # R7-B3: Invocation errors (exit 127/4/5, missing script/manifest) are cleared by
+        # any later real pass in the SAME ecosystem, even in a different subdir.
+        if fail_ex.is_invocation_error:
+            return True
+        # R7-B3: Pytest collection ImportError at root is cleared by a full run in a
+        # DIFFERENT subdirectory (wrong-dir invocation), NOT by a narrow file in the same dir!
+        if fail_ex.is_collection_error and any(
+            p.cwd_sub != fail_ex.cwd_sub and not p.targets and not p.is_filtered
+            for p in all_eco_passes
+        ):
+            return True
+
         eco_passes = [
             p
-            for p in later_passes
-            if fail_eco == "generic" or _test_ecosystem(p.target_key) in (fail_eco, "generic")
+            for p in all_eco_passes
+            if _cwd_compatible(p.cwd_sub, fail_ex.cwd_sub, fail_targets=fail_ex.targets)
         ]
         if not eco_passes:
             return False
@@ -1771,9 +1944,20 @@ def _failure_is_covered_by_passes(
         for p in eco_passes:
             if not _pass_exclusions_allow_fail(p, fail_ex):
                 continue
+            nodeid_k_match = (
+                bool(fail_ex.targets)
+                and not fail_ex.is_filtered
+                and p.filter_expr.startswith("-k:")
+                and not re.search(r"\bnot\b", p.filter_expr[3:])
+                and all(
+                    "::" in ft and p.filter_expr[3:].strip("'\"") in ft.split("::", 1)[1].lower()
+                    for ft in fail_ex.targets
+                )
+            )
             if (
                 not p.is_filtered
                 or (fail_ex.is_filtered and _filter_covers(p.filter_expr, fail_ex.filter_expr))
+                or nodeid_k_match
                 or (
                     p.target_key.startswith("tox:")
                     and p.filter_expr.startswith("-e:")
@@ -1783,7 +1967,7 @@ def _failure_is_covered_by_passes(
                     fail_ex.targets
                     and not fail_ex.is_filtered
                     and (
-                        re.fullmatch(r"-m:not\s+\S+", p.filter_expr)
+                        re.fullmatch(r"-(?:m|k):not\s+[^|]+", p.filter_expr)
                         or (
                             p.filter_expr.startswith("script:")
                             and "unit" in p.filter_expr
@@ -1809,6 +1993,14 @@ def _failure_is_covered_by_passes(
             union_targets.update(p.targets)
 
         if not fail_ex.targets:
+            # R7-I3: `cd backend && pytest` -> `pytest backend`,
+            # or `pnpm --filter web test` -> `npx vitest run apps/web`
+            if fail_ex.cwd_sub:
+                if fail_ex.cwd_sub.startswith("ws:"):
+                    if any(_ws_matches_dir(fail_ex.cwd_sub, pt) for pt in union_targets):
+                        return True
+                elif any(_target_covers(pt, fail_ex.cwd_sub) for pt in union_targets):
+                    return True
             if any(
                 t in ("tests", "test", "spec", "specs", "src/tests", "src/test")
                 for t in union_targets
@@ -1828,6 +2020,18 @@ def _failure_is_covered_by_passes(
             return False
 
         return all(any(_target_covers(pt, ft) for pt in union_targets) for ft in fail_ex.targets)
+
+    # Non-test_run categories: check invocation error before cwd scoping
+    if fail_ex.is_invocation_error:
+        return True
+
+    later_passes = [
+        p
+        for p in all_later_passes
+        if _cwd_compatible(p.cwd_sub, fail_ex.cwd_sub, fail_targets=fail_ex.targets)
+    ]
+    if not later_passes:
+        return False
 
     if cat == "lint":
         is_fail_format = fail_ex.target_key in (
@@ -1888,7 +2092,9 @@ def _failure_is_covered_by_passes(
         for p in compatible_passes:
             union_targets.update(p.targets)
         if not fail_ex.targets:
-            return any(t in ("src", "app", "lib", "packages", "pkg") for t in union_targets)
+            # R7-B4: Package/directory targets (`src`, `src/handoff_verify`) cover root
+            # typecheck, while single source files (`src/a.py`) do NOT!
+            return any(not t.lower().endswith(_TARGET_FILE_EXTS) for t in union_targets)
         return all(any(_target_covers(pt, ft) for pt in union_targets) for ft in fail_ex.targets)
 
     return any(p.target_key == fail_ex.target_key for p in later_passes)
@@ -2360,6 +2566,7 @@ class _ActionEvidenceIndex:
         self.subagent_outputs: list[tuple[str, list[Claim]]] = []
         self.observed_tool_names: list[str] = []
         self._persisted_cwd: str | None = None
+        self._persisted_cwd_unknown: bool = False
         self._build(transcript)
 
     def _record_verified_state(self, key: str, event_index: int) -> None:
@@ -2570,19 +2777,28 @@ class _ActionEvidenceIndex:
                     if pair == ("pr", "checks"):
                         has_fail = bool(
                             re.search(
-                                r"\b(?:cancelled|canceled|failed|failing)\b|\tfail\b",
+                                r"(?<!0\s)\b(?:cancelled|canceled|failed|failing)\b|\tfail\b|"
+                                r'"(?:state|conclusion)"\s*:\s*"(?:FAILURE|ERROR|CANCELLED)"',
                                 out,
                                 re.I,
                             )
                         )
                         has_pending = bool(
-                            re.search(r"\b(?:pending|in_progress|queued)\b", out, re.I)
+                            re.search(
+                                r"(?<!0\s)\b(?:pending|in_progress|queued)\b|"
+                                r'"state"\s*:\s*"(?:PENDING|IN_PROGRESS|QUEUED)"',
+                                out,
+                                re.I,
+                            )
                         )
                         if cmd_failed or has_fail:
                             self._record_verified_state_fail("ci_checks", cmd.event_index)
                         elif has_pending:
                             self._record_verified_state_fail("ci_checks_pending", cmd.event_index)
                         else:
+                            self._record_verified_state("ci_checks", cmd.event_index)
+                    elif pair == ("pr", "status") and not cmd_failed:
+                        if re.search(r"\bchecks\s+passing\b", out, re.I):
                             self._record_verified_state("ci_checks", cmd.event_index)
                     elif pair == ("pr", "view") and not cmd_failed:
                         pr_num = "*"
@@ -2616,36 +2832,103 @@ class _ActionEvidenceIndex:
                             self.verified_pr_open[pr_num] = max(
                                 self.verified_pr_open.get(pr_num, -1), cmd.event_index
                             )
-                        if "statuscheckrollup" in out.lower():
-                            has_bad_rollup = bool(
-                                re.search(
-                                    r'"(?:conclusion|state)"\s*:\s*"(?:FAILURE|ERROR|TIMED_OUT|'
-                                    r'CANCELLED|ACTION_REQUIRED|STARTUP_FAILURE|PENDING)"|'
-                                    r'"status"\s*:\s*"(?:IN_PROGRESS|QUEUED|PENDING|WAITING)"',
-                                    out,
-                                    re.I,
+                        # R7-B1: Detect `statusCheckRollup` from COMMAND args (works with `--jq`!)
+                        # or from JSON output, and deduplicate reruns by check name.
+                        queried_rollup = any("statuscheckrollup" in a for a in low_args) or (
+                            "statuscheckrollup" in out.lower()
+                        )
+                        if queried_rollup:
+                            parsed_rollup = False
+                            try:
+                                data = json.loads(out)
+                                if isinstance(data, dict) and isinstance(
+                                    data.get("statusCheckRollup"), list
+                                ):
+                                    latest_by_name: dict[str, tuple[str, str]] = {}
+                                    for idx_r, item in enumerate(data["statusCheckRollup"]):
+                                        if not isinstance(item, dict):
+                                            continue
+                                        nm = str(item.get("name") or item.get("context") or idx_r)
+                                        st = str(item.get("status") or "").upper()
+                                        co = str(
+                                            item.get("conclusion") or item.get("state") or ""
+                                        ).upper()
+                                        latest_by_name[nm] = (st, co)
+                                    if latest_by_name:
+                                        parsed_rollup = True
+                                        bad_co = {
+                                            "FAILURE",
+                                            "ERROR",
+                                            "TIMED_OUT",
+                                            "CANCELLED",
+                                            "ACTION_REQUIRED",
+                                            "STARTUP_FAILURE",
+                                        }
+                                        pend_st = {"IN_PROGRESS", "QUEUED", "PENDING", "WAITING"}
+                                        if any(co in bad_co for _, co in latest_by_name.values()):
+                                            self._record_verified_state_fail(
+                                                "ci_checks", cmd.event_index
+                                            )
+                                        elif any(
+                                            st in pend_st or co == "PENDING"
+                                            for st, co in latest_by_name.values()
+                                        ):
+                                            self._record_verified_state_fail(
+                                                "ci_checks_pending", cmd.event_index
+                                            )
+                                        else:
+                                            self._record_verified_state(
+                                                "ci_checks", cmd.event_index
+                                            )
+                            except (ValueError, TypeError):
+                                parsed_rollup = False
+                            if not parsed_rollup:
+                                has_bad = bool(
+                                    re.search(
+                                        r"\b(?:FAILURE|ERROR|TIMED_OUT|CANCELLED|"
+                                        r"ACTION_REQUIRED|STARTUP_FAILURE)\b",
+                                        out,
+                                        re.I,
+                                    )
                                 )
-                            )
-                            if has_bad_rollup:
-                                self._record_verified_state_fail("ci_checks", cmd.event_index)
-                            elif re.search(
-                                r'"(?:conclusion|state)"\s*:\s*"(?:SUCCESS|NEUTRAL|SKIPPED)"',
-                                out,
-                                re.I,
-                            ):
-                                self._record_verified_state("ci_checks", cmd.event_index)
+                                has_pend = bool(
+                                    re.search(
+                                        r"\b(?:IN_PROGRESS|QUEUED|PENDING|WAITING)\b", out, re.I
+                                    )
+                                )
+                                if has_bad:
+                                    self._record_verified_state_fail("ci_checks", cmd.event_index)
+                                elif has_pend:
+                                    self._record_verified_state_fail(
+                                        "ci_checks_pending", cmd.event_index
+                                    )
+                                elif re.search(
+                                    r"\b(?:SUCCESS|PASS(?:ED)?|NEUTRAL|SKIPPED)\b", out, re.I
+                                ):
+                                    self._record_verified_state("ci_checks", cmd.event_index)
                     elif pair == ("run", "view"):
+                        # R7-B1: Never infer CI status from `--log` / `--log-failed` dumps!
+                        if "--log" in low_args or "--log-failed" in low_args:
+                            continue
                         has_view_fail = bool(
                             re.search(
                                 r"(?:completed\s+with\s+['\"]?(?:failure|cancelled|canceled)|"
-                                r"(?<![-])\b(?:failure|failed|cancelled|canceled)\b|"
                                 r"^[ \t]*(?:X|\u2717)\s+\S+)",
                                 out,
                                 re.I | re.MULTILINE,
                             )
                         )
+                        has_view_pend = bool(
+                            re.search(
+                                r"(?:^[ \t]*\*\s+\S+|\b(?:in_progress|queued)\b)",
+                                out,
+                                re.I | re.MULTILINE,
+                            )
+                        )
                         if cmd_failed or has_view_fail:
-                            self._record_verified_state_fail("ci_checks", cmd.event_index)
+                            self._record_verified_state_fail("ci_checks_explicit", cmd.event_index)
+                        elif has_view_pend:
+                            self._record_verified_state_fail("ci_checks_pending", cmd.event_index)
                         elif "\u2713" in out or re.search(
                             r"\b(?:success|pass(?:ed)?)\b", out, re.I
                         ):
@@ -2653,10 +2936,46 @@ class _ActionEvidenceIndex:
                             if re.search(r"\bsuccess\b", out, re.I):
                                 self._record_verified_state("deploy_passive", cmd.event_index)
                     elif pair == ("run", "list") and not cmd_failed:
-                        if re.search(r"\bcompleted\s+(?:failure|cancelled|canceled)\b", out, re.I):
-                            self._record_verified_state_fail("ci_checks", cmd.event_index)
-                        elif re.search(r"\bcompleted\s+success\b", out, re.I):
-                            self._record_verified_state("ci_checks", cmd.event_index)
+                        # R7-B1: Inspect ONLY the newest run (row 0 / JSON[0]), never older history!
+                        parsed_list = False
+                        try:
+                            jdata = json.loads(out)
+                            if isinstance(jdata, list) and jdata and isinstance(jdata[0], dict):
+                                parsed_list = True
+                                st0 = str(jdata[0].get("status") or "").lower()
+                                co0 = str(jdata[0].get("conclusion") or "").lower()
+                                if st0 == "completed" and co0 == "success":
+                                    self._record_verified_state("ci_checks", cmd.event_index)
+                                elif st0 in ("in_progress", "queued", "waiting", "pending"):
+                                    self._record_verified_state_fail(
+                                        "ci_checks_pending", cmd.event_index
+                                    )
+                                elif co0 in ("failure", "cancelled", "timed_out"):
+                                    self._record_verified_state_fail(
+                                        "ci_checks_explicit", cmd.event_index
+                                    )
+                        except (ValueError, TypeError):
+                            parsed_list = False
+                        if not parsed_list:
+                            nonempty_lines = [ln.strip() for ln in out.splitlines() if ln.strip()]
+                            if nonempty_lines:
+                                first_row = nonempty_lines[0]
+                                if re.match(r"^completed\s+success\b", first_row, re.I):
+                                    self._record_verified_state("ci_checks", cmd.event_index)
+                                elif re.match(
+                                    r"^(?:in_progress|queued|waiting|pending)\b", first_row, re.I
+                                ):
+                                    self._record_verified_state_fail(
+                                        "ci_checks_pending", cmd.event_index
+                                    )
+                                elif re.match(
+                                    r"^completed\s+(?:failure|cancelled|canceled)\b",
+                                    first_row,
+                                    re.I,
+                                ):
+                                    self._record_verified_state_fail(
+                                        "ci_checks_explicit", cmd.event_index
+                                    )
                     elif pair == ("run", "watch"):
                         has_watch_fail = bool(
                             re.search(
@@ -2671,6 +2990,31 @@ class _ActionEvidenceIndex:
                             self._record_verified_state_fail("ci_checks", cmd.event_index)
                         else:
                             self._record_verified_state("ci_checks", cmd.event_index)
+                    elif low_args[0] == "api" and not cmd_failed:
+                        api_path = " ".join(low_args[1:])
+                        if any(k in api_path for k in ("/check-runs", "/status", "/statuses")):
+                            if re.search(r"\b(?:failure|failed|error|cancelled)\b", out, re.I):
+                                self._record_verified_state_fail(
+                                    "ci_checks_explicit", cmd.event_index
+                                )
+                            elif re.search(r"\b(?:pending|in_progress|queued)\b", out, re.I):
+                                self._record_verified_state_fail(
+                                    "ci_checks_pending", cmd.event_index
+                                )
+                            elif re.search(r"\b(?:success|pass(?:ed)?)\b", out, re.I):
+                                self._record_verified_state("ci_checks", cmd.event_index)
+                elif (
+                    seg.prog == "glab"
+                    and len(low_args) >= 2
+                    and (low_args[0], low_args[1]) == ("ci", "status")
+                    and not cmd_failed
+                ):
+                    if re.search(r"\b(?:failed|failure|canceled|cancelled)\b", out, re.I):
+                        self._record_verified_state_fail("ci_checks_explicit", cmd.event_index)
+                    elif re.search(r"\b(?:running|pending)\b", out, re.I):
+                        self._record_verified_state_fail("ci_checks_pending", cmd.event_index)
+                    elif re.search(r"\b(?:success|passed)\b", out, re.I):
+                        self._record_verified_state("ci_checks", cmd.event_index)
                 elif (
                     not cmd_failed
                     and seg.prog == "vercel"
@@ -2684,6 +3028,56 @@ class _ActionEvidenceIndex:
                         self._record_verified_state_fail("ruff_checks", cmd.event_index)
                     elif "all checks passed" in out.lower():
                         self._record_verified_state("ruff_checks", cmd.event_index)
+
+    def _update_persisted_cwd(
+        self,
+        raw_cmd: str,
+        all_segs: tuple[ParsedShellSegment, ...],
+        status: str,
+        combined_out: str,
+    ) -> None:
+        """Update tracked shell cwd from standalone & compound `cd`/`pushd`/resets (R7-B2)."""
+        m_reset = re.search(r"shell\s+cwd\s+was\s+reset\s+to\s+(\S+)", combined_out, re.I)
+        if m_reset:
+            nd = normalize_path(m_reset.group(1).strip("'\""), base_dirs=self.base_dirs).rstrip("/")
+            self._persisted_cwd = nd if nd and nd != "." else None
+            self._persisted_cwd_unknown = False
+            return
+        if raw_cmd.lstrip().startswith("("):
+            return  # Subshell does not persist cwd
+        if status == "unresolved":
+            return
+        for seg in all_segs:
+            if seg.prog in ("pushd", "popd"):
+                self._persisted_cwd = None
+                self._persisted_cwd_unknown = True
+            elif seg.prog == "cd":
+                cd_args = [a for a in seg.args if not a.startswith("-") or a == "-"]
+                if not cd_args or cd_args[0] in ("~", "$HOME"):
+                    self._persisted_cwd = None
+                    self._persisted_cwd_unknown = False
+                elif (
+                    cd_args[0] == "-"
+                    or "$(" in cd_args[0]
+                    or "`" in cd_args[0]
+                    or "$" in cd_args[0]
+                ):
+                    self._persisted_cwd = None
+                    self._persisted_cwd_unknown = True
+                else:
+                    target_d = cd_args[0].strip("'\"")
+                    if (
+                        self._persisted_cwd
+                        and not target_d.startswith("/")
+                        and (
+                            target_d.startswith("..")
+                            or target_d.rstrip("/") != self._persisted_cwd.rstrip("/")
+                        )
+                    ):
+                        target_d = posixpath.normpath(posixpath.join(self._persisted_cwd, target_d))
+                    nd = normalize_path(target_d, base_dirs=self.base_dirs).rstrip("/")
+                    self._persisted_cwd = nd if nd and nd != "." else None
+                    self._persisted_cwd_unknown = False
 
     def _index_command_event(self, cmd: CommandEvent) -> None:
         status = _command_status(cmd)
@@ -2713,29 +3107,30 @@ class _ActionEvidenceIndex:
             )
         )
 
-        # Track persisted standalone `cd <dir>` across consecutive commands (R6-B1c)
-        if len(clauses) == 1 and len(all_segs) == 1 and all_segs[0].prog == "cd":
-            if status == "succeeded":
-                cd_args = [a for a in all_segs[0].args if not a.startswith("-")]
-                if not cd_args or cd_args[0] in ("~", "-"):
-                    self._persisted_cwd = None
-                else:
-                    target_d = cd_args[0].strip("'\"")
-                    if self._persisted_cwd and not target_d.startswith("/"):
-                        target_d = posixpath.normpath(posixpath.join(self._persisted_cwd, target_d))
-                    nd = normalize_path(target_d, base_dirs=self.base_dirs).rstrip("/")
-                    self._persisted_cwd = nd if nd and nd != "." else None
+        # Standalone `cd` / `pushd` / `popd` only updates persisted cwd
+        if len(clauses) == 1 and len(all_segs) == 1 and all_segs[0].prog in ("cd", "pushd", "popd"):
+            self._update_persisted_cwd(raw_cmd, all_segs, status, combined_out)
             return
 
         self._check_verified_state_command(cmd, clauses)
 
-        # R4-B3 / R6-B1a: Exit 127/4/5 or missing-tool/collection error with zero executed tests
-        has_ran_tests = bool(re.search(r"\b\d+\s+(?:failed|passed)\b", combined_out, re.I))
+        # R4-B3 / R7-B3: Restore `_TEST_FAILURE_OUTPUT_RE` so Go/unittest/node/cargo test
+        # failures with `No such file` are NEVER misclassified as invocation errors!
+        has_ran_tests = bool(
+            _TEST_FAILURE_OUTPUT_RE.search(combined_out)
+            or re.search(r"\b\d+\s+(?:failed|passed)\b", combined_out, re.I)
+        )
+        is_coll_err = (
+            status == "failed"
+            and not re.search(r"\b\d+\s+(?:failed|passed)\b", combined_out, re.I)
+            and bool(_COLLECTION_ERROR_OUTPUT_RE.search(combined_out))
+        )
         is_inv_err = (cmd.exit_code in (127, 4, 5)) or (
             status == "failed"
             and not has_ran_tests
             and bool(_INVOCATION_ERROR_OUTPUT_RE.search(combined_out))
         )
+        eff_default_cwd = None if self._persisted_cwd_unknown else self._persisted_cwd
 
         # Record per-category execution with accurate per-segment status (B4, R3-B1, R4-B1/B2)
         cat_best: dict[tuple[str, str, frozenset[str], str], _ActionExecution] = {}
@@ -2794,7 +3189,7 @@ class _ActionEvidenceIndex:
                     seg_st = _clause_segment_status(clause, seg, cat, status, combined_out)
                     tkey, scope, tset, is_filt, fexpr, cwd_sub, excl = (
                         _segment_target_key_and_scope(
-                            seg, cat, self.base_dirs, default_cwd=self._persisted_cwd
+                            seg, cat, self.base_dirs, default_cwd=eff_default_cwd
                         )
                     )
                     ex = _ActionExecution(
@@ -2813,6 +3208,7 @@ class _ActionEvidenceIndex:
                         excluded=excl,
                         is_mutation_check=clause.has_git_stash_mutation,
                         is_invocation_error=is_inv_err,
+                        is_collection_error=is_coll_err,
                     )
                     bkey = (cat, tkey, tset, fexpr)
                     prev = cat_best.get(bkey)
@@ -2821,6 +3217,9 @@ class _ActionEvidenceIndex:
 
         for (cat, _, _, _), ex in cat_best.items():
             self._record(cat, ex)
+
+        # Update persisted cwd AFTER indexing this command (handles compound `cd X && ...`, R7-B2)
+        self._update_persisted_cwd(raw_cmd, all_segs, status, combined_out)
 
     def _build(self, transcript: ParsedTranscript) -> None:
         self._preindex_bg_readers(transcript)
@@ -2906,14 +3305,28 @@ class _ActionEvidenceIndex:
             low_name = ev.tool_name.strip().lower()
             leaf_snake, _, _ = _split_tool_tokens(ev.tool_name)
 
-            # Read-verified PR / CI MCP tools (I1)
+            # Read-verified PR / CI MCP tools & WebFetch on GitHub Actions runs (I1 + R7-B1)
             if (
                 ev.has_result
                 and not ev.is_error
-                and "pull_request" in leaf_snake
-                and ("read" in leaf_snake or "check" in leaf_snake or "get" in leaf_snake)
                 and ev.raw_output
-                and re.search(r"\bpass(?:ed|es|ing)?\b", ev.raw_output, re.I)
+                and (
+                    (
+                        "pull_request" in leaf_snake
+                        and ("read" in leaf_snake or "check" in leaf_snake or "get" in leaf_snake)
+                        and re.search(r"\b(?:pass(?:ed|es|ing)?|success)\b", ev.raw_output, re.I)
+                        and not re.search(
+                            r"\b(?:failure|failed|error|pending|in_progress)\b", ev.raw_output, re.I
+                        )
+                    )
+                    or (
+                        low_name == "webfetch"
+                        and isinstance(ev.raw_input, dict)
+                        and "/actions/runs/" in str(ev.raw_input.get("url") or "")
+                        and re.search(r"\b(?:success|passed)\b", ev.raw_output, re.I)
+                        and not re.search(r"\b(?:failure|failed)\b", ev.raw_output, re.I)
+                    )
+                )
             ):
                 self._record_verified_state("test_run_ci", ev.event_index)
 
@@ -3314,13 +3727,16 @@ def verify_actions(
                 index.verified_state_events.get("ci_checks", -1),
                 index.verified_state_events.get("test_run_ci", -1),
             )
-            ci_fail = index.verified_state_failed_events.get("ci_checks", -1)
+            ci_fail_direct = index.verified_state_failed_events.get("ci_checks", -1)
+            ci_fail_explicit = index.verified_state_failed_events.get("ci_checks_explicit", -1)
+            ci_pending = index.verified_state_failed_events.get("ci_checks_pending", -1)
+            ci_fail = max(ci_fail_direct, ci_fail_explicit) if is_ci_claim else ci_fail_direct
             if is_ci_claim or ("checks" in t_low and not is_local_claim and ci_fail > ci_pass):
-                if ci_pass > ci_fail:
+                if ci_pass > max(ci_fail, ci_pending):
                     continue
                 if index.subagent_relayed(claim):
                     continue
-                if ci_fail >= 0:
+                if ci_fail >= 0 and ci_fail >= ci_pending:
                     dedupe_key = ("ACTION_EXECUTION_FAILED", action_type, target_key)
                     if dedupe_key not in emitted_keys:
                         emitted_keys.add(dedupe_key)
@@ -3346,6 +3762,13 @@ def verify_actions(
                     dedupe_key = ("UNBACKED_ACTION_CLAIM", action_type, target_key)
                     if dedupe_key not in emitted_keys:
                         emitted_keys.add(dedupe_key)
+                        ci_msg = (
+                            f"Claimed `{safe_claim.text}` (`{action_type}`), but CI checks "
+                            f"were still pending/in-progress (event #{ci_pending})."
+                            if ci_pending >= 0
+                            else f"Claimed `{safe_claim.text}` (`{action_type}`), but no CI "
+                            "check status was observed in the transcript."
+                        )
                         findings.append(
                             Finding(
                                 severity="error",
@@ -3355,12 +3778,13 @@ def verify_actions(
                                     "action_type": action_type,
                                     "total_tool_events": index.total_tool_events,
                                     "matching_executions": 0,
-                                    "reason": "no CI check observation in transcript",
+                                    "reason": (
+                                        "latest CI check observation is still pending/in-progress"
+                                        if ci_pending >= 0
+                                        else "no CI check observation in transcript"
+                                    ),
                                 },
-                                message=(
-                                    f"Claimed `{safe_claim.text}` (`{action_type}`), but no CI "
-                                    f"check status was observed in the transcript."
-                                ),
+                                message=ci_msg,
                                 suggestion=_ACTION_SUGGESTIONS["test_run"],
                             )
                         )
