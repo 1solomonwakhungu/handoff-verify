@@ -153,7 +153,7 @@ _SECRET_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     ),
     (
         re.compile(
-            r"(?i)((?:--?(?:token|password|passwd|api-key|secret))\s+)"
+            r"(?i)((?:--?(?:token|password|passwd|api-key|secret|oauth2-bearer|http-password))\s+)"
             r"(?:'[^'\n]{1,120}'?|\"[^\"\n]{1,120}\"?|[^\s'\"&;,]+)"
         ),
         r"\1[REDACTED]",
@@ -192,12 +192,13 @@ _SECRET_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     ),
 )
 
-_CURL_CONFIG_CMD_RE = re.compile(r"(?i)\bcurl\b[^\n]{0,120}(?:-K|--config)\b")
+_CURL_CONFIG_CMD_RE = re.compile(r"\b(?:curl|CURL)\b[^\n]{0,120}(?:-[A-Za-z]*K\b|(?i:--config)\b)")
 _CURL_CONFIG_USER_RE = re.compile(
-    r'(?i)(?:("\s*\buser\s*=\s*)((?:\\.|[^"\\\r\n]){1,200})"|'
-    r"('\s*\buser\s*=\s*)([^'\r\n]{1,200})'|"
-    r'(\buser\s*=\s*)(?:\\"[^"\r\n]{1,200}\\"|"[^"\r\n]{1,200}"|\'[^\'\r\n]{1,200}\'|[^\s\'"&;)]{1,200})|'
-    r"(^[ \t]*user\s*=\s*)[^\r\n]{1,200})",
+    r'(?i)(?:("\s*\b(?:proxy-)?user(?:\s*[:=]\s*|\s+))((?:\\.|[^"\\\r\n]){1,200})"|'
+    r"('\s*\b(?:proxy-)?user(?:\s*[:=]\s*|\s+))([^'\r\n]{1,200})'|"
+    r'(\b(?:proxy-)?user\s*[:=]\s*)(?:\\"[^"\r\n]{1,200}\\"|"[^"\r\n]{1,200}"|'
+    r"\'[^\'\r\n]{1,200}\'|(?:(?!\\n)[^\s'\"&;)]){1,200})|"
+    r"(^[ \t]*(?:proxy-)?user(?:\s*[:=]\s*|\s+))[^\r\n]{1,200})",
     re.MULTILINE,
 )
 
@@ -205,10 +206,10 @@ _USER_FLAG_TRIGGER_RE = re.compile(
     r"(?:"
     r'(?i:(?:\\)?["\']?--(?:proxy-)?user(?![A-Za-z0-9_-])(?:\\)?["\']?'
     r"(?:=|\s*(?:,\s*)?(?:\\\r?\n\s*)?))|"
-    r'(?i:(?:\\)?["\']?--auth(?![A-Za-z0-9_-])(?:\\)?["\']?'
+    r'(?i:(?:\\)?["\']?--?auth(?![A-Za-z0-9_-])(?:\\)?["\']?'
     r"(?:=|\s*(?:,\s*)?(?:\\\r?\n\s*)?))|"
     r'(?:^|(?<=[\s;&|(\[`"\',]))(?:\\)?["\']?-[A-Za-z]*?[uU]'
-    r'(?:\\)?["\']?(?:\s*(?:,\s*)?(?:\\\r?\n\s*)?)|'
+    r'(?:\\)?["\']?(?:=|\s*(?:,\s*)?(?:\\\r?\n\s*)?)|'
     r'(?i:(?:\b(?:https?|xhs?|httpie)\b)(?:[^\n]|\\\r?\n){0,180}\s(?:\\)?["\']?-a'
     r'(?:\\)?["\']?\s*(?:,\s*)?)'
     r")"
@@ -578,10 +579,10 @@ def _redact_user_flag_secrets(text: str) -> str:
         unquoted = word.replace('\\"', "").replace('"', "").replace("'", "")
         if ":" not in unquoted:
             continue
-        # Reject flag-interior false triggers like `-run=TestU/a:b` or `-Duser.dir=/a:b`
-        if unquoted.startswith("=") or (
-            not trig.endswith((" ", "\t", "\n", "=", '"', "'", ","))
-            and re.match(r"^[A-Za-z0-9_.-]+=", unquoted)
+        # Reject flag-interior false triggers like `-run=TestU/a:b` or `-Duser.dir=/a:b`,
+        # while NEVER skipping `-u=admin:hunter2` or `-u "=admin:hunter2"` (R12-B1)!
+        if not trig.endswith((" ", "\t", "\n", "=", '"', "'", ",")) and re.match(
+            r"^[A-Za-z0-9_.-]+=", unquoted
         ):
             continue
         is_long_user = "--user" in trig.lower() or "--proxy-user" in trig.lower()
@@ -590,12 +591,16 @@ def _redact_user_flag_secrets(text: str) -> str:
             # 1. Value-shape exemptions (safe regardless of launcher!)
             if _DATE_FMT_RE.match(unquoted):
                 continue
-            if (
-                unquoted.startswith(("git+https://", "git+http://", "http://", "https://"))
-                and "@" not in unquoted
-            ):
+            if re.fullmatch(r"(?:git\+)?https?://[^:@/\s]+(?:/[^:@\s]*)?", unquoted):
                 continue
-            if not is_long_user and unquoted.startswith(("src/", "tests/", "test/")):
+            if not is_long_user and (
+                re.match(r"^(?:src|tests?)/[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*::", unquoted)
+                or (
+                    progs_agree
+                    and prog in ("npm", "jest", "vitest")
+                    and re.match(r"^(?:src|tests?)/[A-Za-z0-9_.-]+", unquoted)
+                )
+            ):
                 continue
             # 2. Program-specific exemptions ONLY when dual scans agree!
             if progs_agree:
@@ -620,10 +625,6 @@ def _redact_user_flag_secrets(text: str) -> str:
                 if prog == "git" and not is_long_user and sub in _GIT_SAFE_SUBCMDS:
                     continue
                 if (
-                    not is_long_user
-                    and prog == "uvicorn"
-                    and re.fullmatch(r"[A-Za-z0-9_./-]+:[A-Za-z_][A-Za-z0-9_]*", unquoted)
-                ) or (
                     not is_long_user
                     and (
                         prog in ("python", "python3", "py", "pytest", "py.test")
@@ -3146,7 +3147,11 @@ def _classify_ci_scalar(val: str) -> str:
 
 
 def _classify_ci_json_values(
-    objs: list[Any], *, run_list_mode: bool = False, mcp_strict: bool = False
+    objs: list[Any],
+    *,
+    run_list_mode: bool = False,
+    mcp_strict: bool = False,
+    run_list_newest_only: bool = False,
 ) -> str:
     """Walk decoded JSON objects/lists/strings and return `fail` > `pending` > `ok` > `none`."""
     has_fail = False
@@ -3209,13 +3214,17 @@ def _classify_ci_json_values(
         first = rows[0]
         t_sha = str(first.get("headSha") or "")
         t_br = str(first.get("headBranch") or "")
+        has_any_wf = any(row.get("workflowName") or row.get("name") for row in rows)
         latest_wf: dict[str, dict[str, Any]] = {}
         for idx_r, row in enumerate(rows):
             if t_sha and str(row.get("headSha") or "") not in ("", t_sha):
                 continue
             if not t_sha and t_br and str(row.get("headBranch") or "") not in ("", t_br):
                 continue
-            wf = str(row.get("workflowName") or row.get("name") or f"__row_{idx_r}")
+            if not has_any_wf or run_list_newest_only:
+                wf = "__single__"
+            else:
+                wf = str(row.get("workflowName") or row.get("name") or f"__row_{idx_r}")
             if wf not in latest_wf:
                 latest_wf[wf] = row
         for row in latest_wf.values():
@@ -3223,19 +3232,27 @@ def _classify_ci_json_values(
 
     def _group_run_list_arrays(rows: list[list[Any]]) -> None:
         """Group `[["CI","success"],["CI","failure"]]` keeping newest (first) per workflow."""
+        target_rows = rows[:1] if run_list_newest_only else rows
         latest_wf: dict[str, str] = {}
-        for row in rows:
+        for row in target_rows:
             if not row:
                 continue
             res = "none"
             label_parts: list[str] = []
             for elem in row:
                 if isinstance(elem, str):
-                    r_e = _classify_ci_scalar(elem)
+                    s_el = elem.strip()
+                    r_e = _classify_ci_scalar(s_el)
                     if r_e != "none":
-                        res = r_e
-                    elif elem.strip().lower() != "completed":
-                        label_parts.append(elem.strip().lower())
+                        if res == "none":
+                            res = r_e
+                    elif s_el.lower() != "completed":
+                        # Strip timestamps, SHAs, and numeric IDs from workflow grouping label
+                        if re.fullmatch(
+                            r"(?:\d{4}-\d{2}-\d{2}\S*|[0-9a-f]{7,40}|\d{6,})", s_el, re.I
+                        ):
+                            continue
+                        label_parts.append(s_el.lower())
             if res != "none":
                 lbl = " ".join(label_parts)
                 if lbl not in latest_wf:
@@ -3347,11 +3364,14 @@ def _classify_ci_json_values(
         elif all(isinstance(o, list) for o in objs):
             _group_run_list_arrays(objs)
         elif all(isinstance(o, str) for o in objs):
-            for o in objs:
-                r_o = _classify_ci_scalar(o)
-                if r_o != "none":
-                    _note(r_o)
-                    break
+            if objs[0].strip() == "" and any(_classify_ci_scalar(o) != "none" for o in objs[1:]):
+                _note("pending")
+            else:
+                for o in objs:
+                    r_o = _classify_ci_scalar(o)
+                    if r_o != "none":
+                        _note(r_o)
+                        break
         else:
             for obj in objs:
                 _walk(obj)
@@ -3368,15 +3388,49 @@ def _classify_ci_json_values(
     return "none"
 
 
-def _classify_structured_line(line: str, *, allow_blank_colon_pending: bool = False) -> str:
-    """Classify a single non-JSON CI line with uppercase-enum & position rules (R11-B2)."""
-    s = line.strip()
-    if not s or s.startswith("!"):
+def _is_git_oneline(s: str) -> bool:
+    """Return True for `abc1234 fix: ...` commit lines, never pure-digit run IDs + status."""
+    m = _GIT_ONELINE_RE.match(s)
+    if not m:
+        return False
+    sha = s.split(None, 1)[0]
+    rest = s[len(sha) :].strip()
+    if not rest or _classify_ci_scalar(rest) != "none":
+        return False
+    # Pure-digit 7+ char prefixes are GitHub databaseIds unless followed by commit-prefix prose
+    return not (
+        sha.isdigit()
+        and not re.match(r"^(?:fix|feat|chore|docs|refactor|revert|merge)\b", rest, re.I)
+    )
+
+
+def _field_status(raw_field: str) -> str:
+    """Return CI status if `raw_field` is a whole status field (allowing `COMPLETED/` prefix)."""
+    f = raw_field.strip(" \t\r\n\"'()[]-*`")
+    if not f:
         return "none"
-    if _GIT_ONELINE_RE.match(s):
-        rest_parts = s.split(None, 1)
-        if len(rest_parts) < 2 or _classify_ci_scalar(rest_parts[1].strip()) == "none":
-            return "none"
+    f = re.sub(r"^(?:completed[\s/]+)", "", f, flags=re.I).strip(" \t/-")
+    if not f:
+        return "none"
+    if f.lower() == "error" and f != "ERROR":
+        return "none"
+    res = _classify_ci_scalar(f)
+    if res != "none":
+        return res
+    if "/" in f and len(f) <= 40:
+        sub_res = [_classify_ci_scalar(p.strip()) for p in f.split("/") if p.strip()]
+        sub_res = [r for r in sub_res if r != "none"]
+        if len(sub_res) == 1:
+            return sub_res[0]
+    return "none"
+
+
+def _classify_structured_line(line: str, *, allow_blank_colon_pending: bool = False) -> str:
+    """Classify a single non-JSON CI line via delimiter-first field parsing (R12-B2)."""
+    # Collapse long runs of spaces first so downstream regexes stay strictly O(N)!
+    s = re.sub(r" {2,}", " ", line.strip())
+    if not s or s.startswith("!") or _is_git_oneline(s):
+        return "none"
     if s.startswith("\u2713"):
         return "ok"
     # `Pipeline state: running` / `**Status:** Success` / `- **Status**: Failure`
@@ -3387,48 +3441,71 @@ def _classify_structured_line(line: str, *, allow_blank_colon_pending: bool = Fa
     )
     if m_ps:
         return _classify_ci_scalar(m_ps.group(1).strip(".*`"))
-    # Strip leading markdown bullet `- `
     s_nobul = re.sub(r"^-\s+", "", s)
-    # Blank value after `:` (`Unit tests: `, `test (3.12): `) when sibling `name: STATUS` exists
     if allow_blank_colon_pending and re.fullmatch(r"[^:]{1,80}:", s_nobul):
         return "pending"
-    # Split `;`-separated compact pairs (`build:SUCCESS;lint:SUCCESS`)
     segments = [p.strip() for p in s_nobul.split(";") if p.strip()] if ";" in s_nobul else [s_nobul]
     has_f = has_p = has_o = False
     for seg in segments:
         cleaned = _CI_ZERO_COUNT_RE.sub(" ", seg).strip()
-        # Strip parenthesized/bare URLs, ISO dates, hex SHAs, `null`/`None`, `completed`, events
-        cleaned = re.sub(r"(?:\s*[-–—]\s*)?\(?https?://[^\s)]+\)?", " ", cleaned)
+        # Strip parenthesized/bare URLs (guarded for O(N)), ISO dates, SHAs, null/None, events
+        if "http" in cleaned:
+            cleaned = re.sub(r"(?:[-–—] )?\(?https?://[^\s)]+\)?", " ", cleaned)
         cleaned = re.sub(r"\b\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\S*", " ", cleaned)
+        cleaned = re.sub(r"\b\d{4}-\d{2}-\d{2}\b", " ", cleaned)
+        cleaned = re.sub(r"\b\d{1,2}:\d{2}(?::\d{2})?\b", " ", cleaned)
         cleaned = re.sub(r"\b[0-9a-f]{7,40}\b", " ", cleaned)
         cleaned = re.sub(r"\b(?:null|none)\b", " ", cleaned, flags=re.I)
-        cleaned = re.sub(r"\bcompleted\b", " ", cleaned, flags=re.I)
         cleaned = re.sub(
             r"\b(?:push|pull_request|workflow_dispatch|schedule)\s*$", "", cleaned, flags=re.I
         )
-        cleaned = cleaned.strip(" -|/")
+        cleaned = re.sub(r" {2,}", " ", cleaned).strip(" -|/")
         if not cleaned:
             continue
         if allow_blank_colon_pending and re.fullmatch(r"[^:]{1,80}:", cleaned):
             has_p = True
             continue
-        toks = [t for t in re.split(r'[\s:=/,|"\'\(\)\[\]]+', cleaned) if t]
+
+        # 1. Delimiter-first whole-field extraction (R12-B2):
+        #    When a line uses `\t`, `: `, ` | `, `=`, or `,`, a whole field that IS a status
+        #    wins cleanly and ignores status words embedded inside check names/titles!
+        delim_fields: list[str] | None = None
+        if "\t" in cleaned:
+            delim_fields = [p.strip() for p in cleaned.split("\t") if p.strip()]
+        elif " | " in cleaned:
+            delim_fields = [p.strip() for p in cleaned.split(" | ") if p.strip()]
+        elif ": " in cleaned:
+            # Split on last `: ` if left side looks like `check name: status`, else first `: `
+            head_c, tail_c = cleaned.rsplit(": ", 1)
+            if _field_status(tail_c) != "none":
+                delim_fields = [head_c.strip(), tail_c.strip()]
+            else:
+                h2, t2 = cleaned.split(": ", 1)
+                delim_fields = [h2.strip(), t2.strip()]
+        elif "=" in cleaned:
+            delim_fields = [p.strip() for p in cleaned.split("=") if p.strip()]
+        elif "," in cleaned and len(cleaned.split(",")) <= 4:
+            delim_fields = [p.strip() for p in cleaned.split(",") if p.strip()]
+        elif ":" in cleaned and len(cleaned.split(":")) == 2:
+            delim_fields = [p.strip() for p in cleaned.split(":") if p.strip()]
+
+        if delim_fields:
+            field_statuses = [_field_status(f) for f in delim_fields]
+            non_none_fs = [r for r in field_statuses if r != "none"]
+            if non_none_fs:
+                if "fail" in non_none_fs:
+                    has_f = True
+                elif "pending" in non_none_fs:
+                    has_p = True
+                else:
+                    has_o = True
+                continue
+
+        # 2. Undelimited space-separated lines: strip `completed` and check edge positions
+        cleaned_nd = re.sub(r"\bcompleted\b", " ", cleaned, flags=re.I)
+        toks = [t for t in re.split(r'[\s:=/,|"\'\(\)\[\]]+', cleaned_nd) if t]
         if not toks:
             continue
-        # 1. Uppercase GitHub enums (`FAILURE`, `SUCCESS`, `IN_PROGRESS`, `ERROR`, etc.)
-        #    are unambiguous statuses in ANY position! (R11-B2)
-        upper_f = any(t in _CI_UPPER_ENUM_FAIL for t in toks)
-        upper_p = any(t in _CI_UPPER_ENUM_PEND for t in toks)
-        upper_o = any(t in _CI_UPPER_ENUM_OK for t in toks)
-        if upper_f or upper_p or upper_o:
-            if upper_f:
-                has_f = True
-            elif upper_p:
-                has_p = True
-            else:
-                has_o = True
-            continue
-        # 2. Lowercase statuses: check first & last token (skip prose sentences without delimiters)
         if (
             len(toks) > 6
             and ":" not in seg
@@ -3436,27 +3513,55 @@ def _classify_structured_line(line: str, *, allow_blank_colon_pending: bool = Fa
             and "\t" not in seg
             and not seg.startswith("(")
             and _classify_ci_scalar(toks[0]) == "none"
+            and _classify_ci_scalar(toks[-1]) == "none"
         ):
             continue
         first_res = _classify_ci_scalar(toks[0])
         last_res = _classify_ci_scalar(toks[-1])
-        if toks[0].lower() == "error":
+        if toks[0].lower() == "error" and toks[0] != "ERROR":
             first_res = "none"
-        if toks[-1].lower() == "error":
+        if toks[-1].lower() == "error" and toks[-1] != "ERROR":
             last_res = "none"
-        # Also handle 3-token rows like `CI failure main` where middle token is status
-        mid_res = (
-            _classify_ci_scalar(toks[1])
-            if len(toks) == 3 and toks[1].lower() != "error"
-            else "none"
-        )
-        # Prefer fail > pending > ok when multiple positions match
-        all_r = [r for r in (first_res, last_res, mid_res) if r != "none"]
-        if "fail" in all_r:
+
+        chosen = "none"
+        if first_res != "none" and last_res == "none":
+            chosen = first_res
+        elif last_res != "none" and first_res == "none":
+            chosen = last_res
+        elif first_res != "none" and last_res != "none":
+            # Both edges look like statuses: distinguish `<status> <Title/Name>`
+            # (`success Fix build failure`, `SUCCESS Notify on FAILURE`, `failure Make tests pass`)
+            # from `<Name> <status>` (`SUCCESS gate failed`, `PASS gate failure`).
+            title_preps = {
+                "on",
+                "for",
+                "of",
+                "in",
+                "to",
+                "build",
+                "lint",
+                "tests",
+                "test",
+                "fix",
+                "handle",
+                "revert",
+                "check",
+                "all",
+                "jobs",
+            }
+            if len(toks) >= 3 and (toks[1][0].isupper() or toks[-2].lower() in title_preps):
+                chosen = first_res
+            else:
+                chosen = last_res
+        elif len(toks) == 3 and toks[1].lower() != "error":
+            # 3-token rows like `CI failure main` / `main failure Deploy` (never ERROR titles)
+            chosen = _classify_ci_scalar(toks[1])
+
+        if chosen == "fail":
             has_f = True
-        elif "pending" in all_r:
+        elif chosen == "pending":
             has_p = True
-        elif "ok" in all_r:
+        elif chosen == "ok":
             has_o = True
     if has_f:
         return "fail"
@@ -3468,9 +3573,14 @@ def _classify_structured_line(line: str, *, allow_blank_colon_pending: bool = Fa
 
 
 def _classify_ci_output(
-    out: str, *, mode: str = "generic", is_watch: bool = False, raw_cmd: str = ""
+    out: str,
+    *,
+    mode: str = "generic",
+    is_watch: bool = False,
+    is_loop: bool = False,
+    raw_cmd: str = "",
 ) -> str:
-    """Unified CI output classifier returning `fail`, `pending`, `ok`, or `none` (R9/R10/R11)."""
+    """Unified CI output classifier returning `fail`, `pending`, `ok`, or `none`."""
     if not out or not out.strip():
         return "none"
 
@@ -3493,10 +3603,23 @@ def _classify_ci_output(
             return "none"
         return _classify_ci_json_values(objs, run_list_mode=False, mcp_strict=True)
 
+    cmd_low = raw_cmd.lower()
+    wf_selected = any(k in cmd_low for k in ("workflowname", ".name", "name,")) or bool(
+        re.search(r"--json\s+[^\s]*\bname\b", cmd_low)
+    )
+    non_wf_selected = any(
+        k in cmd_low for k in ("displaytitle", ".title", "headbranch", ".number", "databaseid")
+    )
+    run_list_newest_only = mode == "run_list" and non_wf_selected and not wf_selected
+
     # 1. Line-anchored JSON stream decode (R11-B1: never tripped by mid-line `"x"` or `[1]`!)
     objs, has_ci_container = _decode_json_stream(out)
     if objs:
-        j_res = _classify_ci_json_values(objs, run_list_mode=(mode == "run_list"))
+        j_res = _classify_ci_json_values(
+            objs,
+            run_list_mode=(mode == "run_list"),
+            run_list_newest_only=run_list_newest_only,
+        )
         # Skip text scanning ONLY if JSON gave a verdict OR is a recognized CI container
         # (like `{"statusCheckRollup":[],"title":"fix: failed login"}`)!
         if j_res != "none" or has_ci_container:
@@ -3507,26 +3630,54 @@ def _classify_ci_output(
     if not nonempty_lines:
         return "none"
 
-    # 2. `gh run list` TSV, TTY table, or `--jq` lines (R11-B3)
+    # 2. `gh run list` TSV, TTY table, or `--jq` lines (R11-B3 / R12-B3)
     if mode == "run_list":
-        # TTY table (`STATUS  TITLE  WORKFLOW  BRANCH  ...`)
+        # Blank newest conclusion line (`\nsuccess` / `\nfailure` -> newest run still pending!)
+        if (
+            raw_lines
+            and raw_lines[0].strip() == ""
+            and any(_classify_ci_scalar(ln) != "none" for ln in nonempty_lines)
+        ):
+            return "pending"
+        # TTY table (`STATUS  TITLE  WORKFLOW  BRANCH  ...`) — group newest per workflow!
         if re.match(r"^STATUS\s+TITLE\s+WORKFLOW\b", nonempty_lines[0]):
             data_rows = nonempty_lines[1:]
             if data_rows:
-                first_d = data_rows[0]
-                if first_d.startswith(("X", "\u2717")):
+                latest_tty_wf: dict[str, str] = {}
+                target_br = ""
+                for idx_d, d_row in enumerate(data_rows):
+                    cols_d = re.split(r"\s{2,}", d_row)
+                    if len(cols_d) < 4:
+                        cols_d = d_row.split()
+                    sym = cols_d[0] if cols_d else ""
+                    wf_d = cols_d[2] if len(cols_d) >= 4 else f"__r{idx_d}"
+                    br_d = cols_d[3] if len(cols_d) >= 4 else ""
+                    if idx_d == 0:
+                        target_br = br_d
+                    elif target_br and br_d and br_d != target_br:
+                        continue
+                    if wf_d not in latest_tty_wf:
+                        if sym.startswith(("X", "\u2717")):
+                            latest_tty_wf[wf_d] = "fail"
+                        elif sym.startswith("*"):
+                            latest_tty_wf[wf_d] = "pending"
+                        elif sym.startswith("\u2713"):
+                            latest_tty_wf[wf_d] = "ok"
+                t_vals = list(latest_tty_wf.values())
+                if "fail" in t_vals:
                     return "fail"
-                if first_d.startswith("*"):
+                if "pending" in t_vals:
                     return "pending"
-                if first_d.startswith("\u2713"):
+                if "ok" in t_vals:
                     return "ok"
             return "none"
         tsv_rows = [ln.split("\t") for ln in nonempty_lines if "\t" in ln]
-        if tsv_rows and len(tsv_rows[0]) >= 5:
-            target_branch = tsv_rows[0][4].strip()
+        full_tsv_rows = [r for r in tsv_rows if len(r) >= 5]
+        if full_tsv_rows:
+            target_branch = full_tsv_rows[0][4].strip()
             latest_wf: dict[str, tuple[str, str]] = {}
-            for row in tsv_rows:
-                if len(row) < 5 or row[4].strip() != target_branch:
+            for row in full_tsv_rows:
+                if row[4].strip() != target_branch:
                     continue
                 wf_name = row[3].strip()
                 if wf_name not in latest_wf:
@@ -3538,20 +3689,14 @@ def _classify_ci_output(
             if any(co in _CI_OK_TOKENS for _, co in latest_wf.values()):
                 return "ok"
             return "none"
-        # R11-B3: Only group by workflow label if `--json`/`--jq` does NOT select title/branch/
-        # number/id AND lines don't look like commit titles, run numbers, or branches!
-        cmd_low = raw_cmd.lower()
-        non_wf_selected = any(
-            k in cmd_low for k in ("displaytitle", ".title", "headbranch", ".number", "databaseid")
-        )
+        # R12-B3: Keep per-workflow grouping whenever `workflowName` / `.name` is selected!
         looks_like_non_wf = any(
             re.match(r"^(?:#\d+|\d{6,})\s", ln)
             or re.search(r"\b(?:fix|feat|chore|docs|refactor)\s*:", ln, re.I)
             or re.match(r"^(?:main|master|feat/|fix/|chore/|release/)", ln, re.I)
             for ln in nonempty_lines
         )
-        if non_wf_selected or looks_like_non_wf:
-            # Newest (first) non-none row ONLY!
+        if not wf_selected and (non_wf_selected or looks_like_non_wf):
             for raw_ln in nonempty_lines:
                 res = _classify_structured_line(raw_ln)
                 if res != "none":
@@ -3560,7 +3705,7 @@ def _classify_ci_output(
         # Group newest per workflow label
         latest_by_label: dict[str, str] = {}
         for raw_ln in nonempty_lines:
-            if raw_ln.startswith("!") or _GIT_ONELINE_RE.match(raw_ln):
+            if raw_ln.startswith("!") or _is_git_oneline(raw_ln):
                 continue
             res = _classify_structured_line(raw_ln)
             if res == "none":
@@ -3570,7 +3715,9 @@ def _classify_ci_output(
             lbl = _CI_OK_TOKEN_RE.sub(" ", lbl)
             lbl = re.sub(r"\bcompleted\b", " ", lbl, flags=re.I)
             lbl = re.sub(r"\b[0-9a-f]{7,40}\b", " ", lbl)
+            lbl = re.sub(r"\b\d{6,}\b", " ", lbl)
             lbl = re.sub(r"\d{4}-\d{2}-\d{2}\S*", " ", lbl)
+            lbl = re.sub(r"\b\d{1,2}:\d{2}(?::\d{2})?\b", " ", lbl)
             lbl = re.sub(r"[\s:=/,;\t]+", " ", lbl).strip().lower()
             if lbl not in latest_by_label:
                 latest_by_label[lbl] = res
@@ -3583,7 +3730,7 @@ def _classify_ci_output(
             return "ok"
         return "none"
 
-    # 3. TSV tables (`gh pr checks` deduplicated by `(name, url)` keeping LAST row -> R11-I1/I2!)
+    # 3. TSV tables (`gh pr checks` deduplicated by `(name, url)` or `name` in loop -> R11/R12!)
     tsv_lines = [ln for ln in raw_lines if "\t" in ln and ln.strip()]
     if tsv_lines and mode in ("pr_checks", "rollup", "run_view", "generic"):
         if mode == "pr_checks":
@@ -3597,9 +3744,13 @@ def _classify_ci_output(
                 ):
                     continue
                 if len(cols) >= 2 and cols[1].strip().lower() in _PR_CHECKS_COL2_STATES:
-                    url_col = next(
-                        (c.strip() for c in cols[2:] if c.strip().startswith("http")),
-                        f"__row_{idx_t}" if not is_watch else "",
+                    url_col = (
+                        "__loop__"
+                        if is_loop
+                        else next(
+                            (c.strip() for c in cols[2:] if c.strip().startswith("http")),
+                            f"__row_{idx_t}" if not is_watch else "",
+                        )
                     )
                     latest_by_key[(cols[0].strip(), url_col)] = cols[1].strip()
             vals = [_classify_ci_scalar(v) for v in latest_by_key.values()]
@@ -3646,9 +3797,9 @@ def _classify_ci_output(
                 return "ok"
 
     # 4. TTY summary counts, TTY status icons, and structured-position line classification
-    if re.search(r"\b[1-9]\d*\s+(?:cancelled|canceled|failed|failing)\b", out, re.I):
+    if re.search(r"(?<![/.-])\b[1-9]\d*[ \t]+(?:cancelled|canceled|failed|failing)\b", out, re.I):
         return "fail"
-    if re.search(r"\b[1-9]\d*\s+(?:pending|in_progress|queued)\b", out, re.I):
+    if re.search(r"(?<![/.-])\b[1-9]\d*[ \t]+(?:pending|in_progress|queued)\b", out, re.I):
         return "pending"
     if re.search(r"^[ \t]*(?:X|\u2717)\s+\S+", out, re.MULTILINE):
         return "fail"
@@ -3656,6 +3807,8 @@ def _classify_ci_output(
         return "pending"
 
     # Detect bare blank line between single-word conclusion lines (`SUCCESS\n\nSUCCESS` -> pending)
+    # ONLY when the command did not explicitly `echo` a separator between multiple queries!
+    has_echo_sep = bool(re.search(r"[;&]\s*echo\b", raw_cmd))
     stripped_raw = [ln.strip() for ln in raw_lines]
     while stripped_raw and not stripped_raw[0]:
         stripped_raw.pop(0)
@@ -3663,14 +3816,15 @@ def _classify_ci_output(
         stripped_raw.pop()
     if (
         mode == "rollup"
+        and not has_echo_sep
         and "" in stripped_raw
         and all((ln == "" or _classify_ci_scalar(ln) != "none") for ln in stripped_raw)
         and any(ln != "" for ln in stripped_raw)
     ):
         return "pending"
 
-    # Allow blank `name:` lines when NOT a bare header word and a sibling has `name: STATUS`:
-    # on line 0, require trailing whitespace (`test: `) from `--jq` so `Checks:` stays clean!
+    # Blank `name: ` lines (with trailing space from `--jq`) -> pending, while bare headers
+    # (`Checks:`, `Reviews:`, `Status:`) without trailing space stay clean!
     _header_words = frozenset(
         {
             "checks",
@@ -3683,6 +3837,7 @@ def _classify_ci_output(
             "ci",
             "mergeable",
             "annotations",
+            "reviews",
         }
     )
     nonempty_raw_lines = [ln for ln in raw_lines if ln.strip()]
@@ -3692,15 +3847,19 @@ def _classify_ci_output(
         and _classify_structured_line(ln.strip()) != "none"
         for ln in nonempty_raw_lines
     )
+    all_trailing_blank_colon = bool(nonempty_raw_lines) and all(
+        bool(re.search(r":\s+$", ln)) and ln.strip()[:-1].strip().lower() not in _header_words
+        for ln in nonempty_raw_lines
+    )
+    if mode == "rollup" and all_trailing_blank_colon:
+        return "pending"
 
     has_f = has_p = has_o = False
-    for ln_i, raw_ln in enumerate(nonempty_raw_lines):
+    for raw_ln in nonempty_raw_lines:
         st_ln = raw_ln.strip()
         is_header_colon = st_ln.endswith(":") and st_ln[:-1].strip().lower() in _header_words
         allow_blank = (
-            has_colon_status_sibling
-            and not is_header_colon
-            and (ln_i > 0 or bool(re.search(r":\s+$", raw_ln)))
+            has_colon_status_sibling and not is_header_colon and bool(re.search(r":\s+$", raw_ln))
         )
         res = _classify_structured_line(st_ln, allow_blank_colon_pending=allow_blank)
         if res == "fail":
@@ -3957,13 +4116,9 @@ class _ActionEvidenceIndex:
         """Recognize read-only state verification via unified `_classify_ci_output` (R9-B1..B5)."""
         out = f"{cmd.stdout}\n{cmd.stderr}"
         cmd_failed = cmd.is_error or (cmd.exit_code is not None and cmd.exit_code != 0)
-        has_pr_checks_seg = any(
-            s.prog == "gh"
-            and len(s.args) >= 2
-            and (s.args[0].lower(), s.args[1].lower()) == ("pr", "checks")
-            for cl in clauses
-            for s in cl.segments
-        )
+        raw_cmd_str = cmd.command or ""
+        is_loop_cmd = bool(re.match(r"^\s*(?:until|while)\b", raw_cmd_str))
+        pr_checks_verdict = "none"
         for cl in clauses:
             for seg in cl.segments:
                 low_args = [a.lower() for a in seg.args]
@@ -3973,7 +4128,14 @@ class _ActionEvidenceIndex:
                         is_watch = ("--watch" in low_args) or (
                             "refreshing checks status" in out.lower()
                         )
-                        res = _classify_ci_output(out, mode="pr_checks", is_watch=is_watch)
+                        res = _classify_ci_output(
+                            out,
+                            mode="pr_checks",
+                            is_watch=is_watch,
+                            is_loop=is_loop_cmd,
+                            raw_cmd=raw_cmd_str,
+                        )
+                        pr_checks_verdict = res
                         if cmd_failed or res == "fail":
                             self._record_verified_state_fail("ci_checks", cmd.event_index)
                         elif res == "pending":
@@ -4024,7 +4186,7 @@ class _ActionEvidenceIndex:
                             "statuscheckrollup" in out.lower()
                         )
                         if queried_rollup:
-                            res = _classify_ci_output(out, mode="rollup")
+                            res = _classify_ci_output(out, mode="rollup", raw_cmd=raw_cmd_str)
                             if res == "fail":
                                 self._record_verified_state_fail("ci_checks", cmd.event_index)
                             elif res == "pending":
@@ -4036,7 +4198,7 @@ class _ActionEvidenceIndex:
                     elif pair == ("run", "view"):
                         if "--log" in low_args or "--log-failed" in low_args:
                             continue
-                        res = _classify_ci_output(out, mode="run_view")
+                        res = _classify_ci_output(out, mode="run_view", raw_cmd=raw_cmd_str)
                         if cmd_failed or res == "fail":
                             self._record_verified_state_fail("ci_checks", cmd.event_index)
                         elif res == "pending":
@@ -4045,8 +4207,8 @@ class _ActionEvidenceIndex:
                             self._record_verified_state("ci_checks", cmd.event_index)
                             if re.search(r"\bsuccess\b", out, re.I):
                                 self._record_verified_state("deploy_passive", cmd.event_index)
-                    elif pair == ("run", "list") and not cmd_failed and not has_pr_checks_seg:
-                        res = _classify_ci_output(out, mode="run_list", raw_cmd=cmd.command or "")
+                    elif pair == ("run", "list") and not cmd_failed and pr_checks_verdict == "none":
+                        res = _classify_ci_output(out, mode="run_list", raw_cmd=raw_cmd_str)
                         if res == "fail":
                             self._record_verified_state_fail("ci_checks_explicit", cmd.event_index)
                         elif res == "pending":
@@ -4488,19 +4650,34 @@ class _ActionEvidenceIndex:
                 ):
                     wf_res = _classify_ci_output(ev.raw_output, mode="generic")
                     if wf_res == "none":
+                        m_wf_ok = re.search(
+                            r"\b(?:completed\s+successfully|all\s+(?:\d+\s+)?jobs?\s+passed)\b",
+                            ev.raw_output,
+                            re.I,
+                        )
+                        ok_negated = bool(
+                            m_wf_ok
+                            and re.search(
+                                r"\b(?:not|never|no|hasn't|haven't|didn't|failed\s+to)\b",
+                                ev.raw_output[max(0, m_wf_ok.start() - 28) : m_wf_ok.start()],
+                                re.I,
+                            )
+                        )
                         if re.search(
                             r"\b(?:workflow\s+run\s+(?:\*\*)?fail(?:ed)?|status\s*:?\s*failure|"
-                            r"job\s+`?\w+`?\s+failed)\b",
+                            r"not\s+all\s+(?:\d+\s+)?jobs?\s+passed)\b",
                             ev.raw_output,
                             re.I,
                         ):
                             wf_res = "fail"
+                        elif m_wf_ok and not ok_negated:
+                            wf_res = "ok"
                         elif re.search(
-                            r"\b(?:completed\s+successfully|all\s+(?:\d+\s+)?jobs?\s+passed)\b",
+                            r"(?<!\bno\s)\bjob\s+`?\w+`?\s+failed\b",
                             ev.raw_output,
                             re.I,
                         ):
-                            wf_res = "ok"
+                            wf_res = "fail"
                     if wf_res == "fail":
                         self._record_verified_state_fail("ci_checks", ev.event_index)
                     elif wf_res == "pending":

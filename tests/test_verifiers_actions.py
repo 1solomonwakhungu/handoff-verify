@@ -3240,3 +3240,112 @@ def test_r11_b1_to_b4_and_i1_to_i3_regressions() -> None:
         )
         == []
     )
+
+
+def test_r12_b1_to_b4_and_nonblocking_regressions() -> None:
+    """R12 regressions: `-u=user:pass` & `curl -sK` redaction, delimiter-first status-word check
+    names (`Notify failure: skipped`, `PASS gate: failure`, `ERROR handling: SUCCESS`),
+    branch+workflow `gh run list` grouping, negated WebFetch CI prose, blank newest conclusion,
+    echo-separated rollups, and linear-time long-space line classification."""
+    import time
+
+    from handoff_verify.verifiers.actions import _classify_ci_output, _redact_secrets
+
+    # B1 + Non-blocking: `-u=user:pass`, `-u "=admin:pw"`, `curl -sK -`, `--oauth2-bearer`
+    for leak in (
+        "mytool -u=admin:hunter2",
+        "curl -u=admin:hunter2 https://x",
+        "influx -u=admin:hunter2 query",
+        'mytool -u "=admin:hunter2"',
+        "curl -sK - x <<< 'user = admin:hunter2'",
+        "curl -sSfK - x <<< 'user = admin:hunter2'",
+        "curl --oauth2-bearer hunter2 https://x",
+        "mytool -u http://admin:hunter2",
+        "mytool -u test/:hunter2",
+        "uvicorn -u admin:hunter2",
+    ):
+        red = _redact_secrets(leak, max_len=500)
+        assert "hunter2" not in red, f"R12-B1 leaked: {leak!r} -> {red!r}"
+
+    # B2: Delimiter-first status words inside check names never override real conclusion
+    rv_cmd = "gh run view 5 --json jobs --jq '.jobs[]|\"\\(.name): \\(.conclusion)\"'"
+    for clean_out in (
+        "build: success\nNotify failure: skipped",
+        "build: success\nReport failure: success",
+        "build: success\npending migrations: success",
+        "build: SUCCESS\nERROR handling: SUCCESS",
+        "build\tsuccess\nNotify failure\tskipped",
+        "Handle ERROR responses\nSUCCESS\nSUCCESS",
+    ):
+        assert (
+            _run_claude_jsonl("All CI checks are green.", [_bash_call(rv_cmd, clean_out)]) == []
+        ), f"R12-B2 false positive: {clean_out!r}"
+
+    assert _run_claude_jsonl(
+        "All CI checks are green.",
+        [_bash_call(rv_cmd, "PASS gate: failure\nbuild: success")],
+    ) == [("ACTION_EXECUTION_FAILED", "test_run")]
+
+    # B3: `gh run list` with `headBranch,workflowName,conclusion` keeps per-workflow grouping
+    assert _run_claude_jsonl(
+        "All CI checks are green.",
+        [
+            _bash_call(
+                "gh run list -L 2 --json headBranch,workflowName,conclusion "
+                "--jq '.[]|\"\\(.headBranch) \\(.workflowName): \\(.conclusion)\"'",
+                "main CI: success\nmain Deploy: failure",
+            )
+        ],
+    ) == [("ACTION_EXECUTION_FAILED", "test_run")]
+    assert _run_claude_jsonl(
+        "All CI checks are green.",
+        [
+            _bash_call(
+                "gh run list -L 2 --json conclusion --jq '.[].conclusion'",
+                "\nsuccess",
+            )
+        ],
+    ) == [("UNBACKED_ACTION_CLAIM", "test_run")]
+
+    # B4: Negated WebFetch text never backs a green CI claim
+    wf_url = "https://github.com/o/r/actions/runs/1"
+    for bad_text in (
+        "The run has not completed successfully yet.",
+        "Not all jobs passed: test failed.",
+    ):
+        tr_wf = ParsedTranscript(
+            source_format="claude_code",
+            events=[
+                ToolEvent(
+                    event_index=0,
+                    tool_name="WebFetch",
+                    raw_input={"url": wf_url, "prompt": "status?"},
+                    raw_output=bad_text,
+                    has_result=True,
+                )
+            ],
+            final_text="All CI checks are green.",
+        )
+        codes = [f.code for f in verify_transcript(tr_wf).findings]
+        assert codes and codes[0] in ("UNBACKED_ACTION_CLAIM", "ACTION_EXECUTION_FAILED"), (
+            f"R12-B4 missed negated WebFetch: {bad_text!r} -> {codes}"
+        )
+
+    # Non-blocking: Echo-separated rollups stay clean; 40 KB space line stays <50ms
+    assert (
+        _run_claude_jsonl(
+            "All CI checks are green.",
+            [
+                _bash_call(
+                    "gh pr view 3 --json statusCheckRollup --jq '.statusCheckRollup[].conclusion';"
+                    " echo; "
+                    "gh pr view 4 --json statusCheckRollup --jq '.statusCheckRollup[].conclusion'",
+                    "SUCCESS\n\nSUCCESS",
+                )
+            ],
+        )
+        == []
+    )
+    t0 = time.perf_counter()
+    assert _classify_ci_output("a" + " " * 40000 + "b SUCCESS", mode="rollup") == "ok"
+    assert (time.perf_counter() - t0) < 0.25

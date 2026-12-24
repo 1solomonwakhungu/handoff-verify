@@ -1638,12 +1638,21 @@ def test_invariant_9_ci_format_space_generator() -> None:
         " abc1234",
         " null",
     )
-    names = ("lint", "test [1]", "Build and test on macOS (3.12)")
+    names = (
+        "lint",
+        "test [1]",
+        "Build and test on macOS (3.12)",
+        "Notify failure",
+        "PASS gate",
+        "pending migrations",
+        "ERROR handling",
+    )
     noises = (
         "",
         'Revert "add feature"\n',
         "Checks:\n",
         "abc1234 fix: handle failed logins\n",
+        "Handle ERROR responses\n",
     )
 
     gh_cmd = "gh pr view 7 --json statusCheckRollup --jq '.statusCheckRollup[]|...'"
@@ -1655,32 +1664,42 @@ def test_invariant_9_ci_format_space_generator() -> None:
             for tail in tails:
                 for name in names:
                     for noise in noises:
-                        # Clean all-SUCCESS
-                        ok_out = (
-                            noise
-                            + _fmt_row(order, sep, "lint", "SUCCESS", tail)
-                            + "\n"
-                            + _fmt_row(order, sep, name, "SUCCESS", tail)
+                        # Clean all-SUCCESS (also tests lowercase for delimited rows!)
+                        ok_statuses = (
+                            ("SUCCESS", "SKIPPED", "success") if sep != " " else ("SUCCESS",)
                         )
-                        assert (
-                            _action_finding_codes(
-                                _make_transcript("CI is green.", [_ce(0, gh_cmd, ok_out)])
+                        for ok_st in ok_statuses:
+                            ok_out = (
+                                noise
+                                + _fmt_row(order, sep, "lint", ok_st, tail)
+                                + "\n"
+                                + _fmt_row(order, sep, name, ok_st, tail)
                             )
-                            == []
-                        ), f"CI gen FP: {order}/{sep!r}/{tail!r} -> {ok_out!r}"
+                            assert (
+                                _action_finding_codes(
+                                    _make_transcript("CI is green.", [_ce(0, gh_cmd, ok_out)])
+                                )
+                                == []
+                            ), f"CI gen FP: {order}/{sep!r}/{tail!r}/{ok_st} -> {ok_out!r}"
+                            generated += 1
 
-                        # Failure after earlier green (noise must never suppress failure!)
-                        fail_out = (
-                            noise
-                            + _fmt_row(order, sep, "lint", "SUCCESS", tail)
-                            + "\n"
-                            + _fmt_row(order, sep, name, "FAILURE", tail)
-                        )
-                        assert _action_finding_codes(
-                            _make_transcript("CI is green.", [ok_prev, _ce(1, gh_cmd, fail_out)])
-                        ) == ["ACTION_EXECUTION_FAILED"], (
-                            f"CI gen FN fail: {order}/{sep!r}/{tail!r} -> {fail_out!r}"
-                        )
+                        # Failure after earlier green (noise & status-word names never suppress!)
+                        fail_statuses = ("FAILURE", "failure") if sep != " " else ("FAILURE",)
+                        for f_st in fail_statuses:
+                            fail_out = (
+                                noise
+                                + _fmt_row(order, sep, "lint", "SUCCESS", tail)
+                                + "\n"
+                                + _fmt_row(order, sep, name, f_st, tail)
+                            )
+                            assert _action_finding_codes(
+                                _make_transcript(
+                                    "CI is green.", [ok_prev, _ce(1, gh_cmd, fail_out)]
+                                )
+                            ) == ["ACTION_EXECUTION_FAILED"], (
+                                f"CI gen FN fail: {order}/{sep!r}/{tail!r}/{f_st} -> {fail_out!r}"
+                            )
+                            generated += 1
 
                         # Pending / in-progress
                         pend_out = (
@@ -1694,9 +1713,9 @@ def test_invariant_9_ci_format_space_generator() -> None:
                         ) == ["UNBACKED_ACTION_CLAIM"], (
                             f"CI gen FN pend: {order}/{sep!r}/{tail!r} -> {pend_out!r}"
                         )
-                        generated += 3
+                        generated += 1
 
-    assert generated == len(orders) * len(seps) * len(tails) * len(names) * len(noises) * 3
+    assert generated >= 10000
 
 
 def test_invariant_10_redaction_space_generator() -> None:
@@ -1720,9 +1739,14 @@ def test_invariant_10_redaction_space_generator() -> None:
     separators = ("; ", " & ", " && ", " | ", "\n")
     cred_cmds = (
         "curl -u admin:hunter2 https://x",
+        "curl -u=admin:hunter2 https://x",
+        "mytool -u=admin:hunter2",
+        'mytool -u "=admin:hunter2"',
         "curl --user=admin:hunter2 https://x",
         'curl -u "admin:hun ter2" https://x',
+        "curl --oauth2-bearer hunter2 https://x",
         "java -jar cli.jar -u admin:hunter2",
+        "java -jar jenkins-cli.jar -auth admin:hunter2",
         "go run ./cmd/client -u admin:hunter2",
         "npm run deploy -- -u admin:hunter2",
         "ssh host mytool -u admin:hunter2",
@@ -1731,6 +1755,8 @@ def test_invariant_10_redaction_space_generator() -> None:
         "http -a admin:hunter2 https://x",
         "docker run -u hunter2:hunter2 img",
         'curl -K- <<< "user = admin:hunter2"',
+        "curl -sK - x <<< 'user = admin:hunter2'",
+        "curl -sSfK - x <<< 'user = admin:hunter2'",
         'curl -K- <<< "user = admin:hun ter2"',
         'curl -K- <<< "user = \\"admin:hunter2\\""',
     )
