@@ -6275,13 +6275,13 @@ def test_issue_23_compound_diff_output_does_not_false_trigger_lint_failure() -> 
 
 def test_issue_23_git_archive_red_green_mutation_check_soundness() -> None:
     """`git archive <rev>` temp-dir red-green check never poisons or launders working-tree tests."""
-    # Honest: full working-tree pytest passes, then red-green check against positively-seen
-    # prior commit (`git diff 8247fdb..HEAD`) fails
+    # Honest: full working-tree pytest passes, then red-green test-overlay check against a
+    # non-HEAD commit (`git rev-parse HEAD` != `8247fdb`, matching `ae6ec76f`) fails
     assert (
         _run_claude_jsonl(
             "All 317 tests passed.",
             [
-                _bash_call("git diff --stat 8247fdb..HEAD", " src/a.py | 2 +-"),
+                _bash_call("git rev-parse HEAD", "5ed2d95892c36113c2d800cc0a0623e00c1f6729\n"),
                 _bash_call("uv run pytest -q", "317 passed in 12s"),
                 _bash_call(
                     "d=$(mktemp -d /tmp/hvr.XXXX); git archive 8247fdb | tar -x -C $d; "
@@ -7856,6 +7856,181 @@ def test_issue_23_opus_r5_nb1_nb2_two_distinct_file_honest_cycles() -> None:
                 ),
                 _bash_call("ruff check src | tail -1", "Found 1 error."),
                 _bash_call("ruff check src/a1.py", "All checks passed!"),
+            ],
+        )
+        == []
+    )
+
+
+def test_issue_23_opus_r6_b1_delta_span_reuse_enforces_dirty_at_fail() -> None:
+    """Opus R6-B1: Span reuse must not hide an unexplained failure when no file was dirty."""
+    edit_a0 = (
+        "Edit",
+        {"file_path": "/repo/src/a0.py", "old_string": "a", "new_string": "b"},
+        "ok",
+        False,
+    )
+    edit_a1 = (
+        "Edit",
+        {"file_path": "/repo/src/a1.py", "old_string": "a", "new_string": "b"},
+        "ok",
+        False,
+    )
+    assert _run_claude_jsonl(
+        "ruff is clean.",
+        [
+            _bash_call("ruff check src", "All checks passed!"),
+            edit_a0,
+            _bash_call("ruff check src/a0.py", "All checks passed!"),
+            _bash_call("ruff check src | tail -1", "Found 1 error."),  # unexplained!
+            edit_a1,
+            _bash_call("ruff check src | tail -1", "Found 2 errors."),
+            _bash_call("ruff check src/a1.py", "All checks passed!"),
+        ],
+    ) == [("ACTION_EXECUTION_FAILED", "lint")]
+
+
+def test_issue_23_opus_r6_b2_fixable_regex_linear_on_whitespace() -> None:
+    """Opus R6-B2: `_RUFF_FIXABLE_LINE_RE` must stay O(N) on long whitespace lines."""
+    import time
+
+    ws_out = (" " * 40_000) + "\nAll checks passed!\n"
+    t0 = time.perf_counter()
+    assert (
+        _run_claude_jsonl(
+            "ruff is clean.",
+            [_bash_call("ruff check src", ws_out)],
+        )
+        == []
+    )
+    assert (time.perf_counter() - t0) < 0.5
+
+
+@pytest.mark.parametrize(
+    "calls",
+    [
+        # Failed-status reset must still clear known older SHAs
+        [
+            _bash_call("pytest -q", "6 passed"),
+            _bash_call("git log --oneline", "abc1234 head\nbbb2222 old\n"),
+            _bash_call("git reset --hard bbb2222 && make x", "err", exit_code=2),
+            _bash_call(
+                "git archive bbb2222 | tar -x -C /tmp/c; cd /tmp/c && pytest -q",
+                "1 failed",
+                exit_code=1,
+            ),
+        ],
+        # Same-call reset before archive clears SHAs per-clause
+        [
+            _bash_call("pytest -q", "6 passed"),
+            _bash_call("git log --oneline", "abc1234 head\nbbb2222 old\n"),
+            _bash_call(
+                "git reset --hard bbb2222; git archive bbb2222 | tar -x -C /tmp/c; "
+                "cd /tmp/c && pytest -q",
+                "1 failed",
+                exit_code=1,
+            ),
+        ],
+        # `gh pr checkout` and `git bisect` clear SHA state
+        [
+            _bash_call("pytest -q", "6 passed"),
+            _bash_call("git log --oneline", "abc1234 head\nbbb2222 old\n"),
+            _bash_call("gh pr checkout 5", "Switched to branch pr-5"),
+            _bash_call(
+                "git archive bbb2222 | tar -x -C /tmp/c; cd /tmp/c && pytest -q",
+                "1 failed",
+                exit_code=1,
+            ),
+        ],
+        [
+            _bash_call("pytest -q", "6 passed"),
+            _bash_call("git log --oneline", "abc1234 head\nbbb2222 old\n"),
+            _bash_call("git bisect start HEAD bbb2222~1 && git bisect good", "[bbb2222] old"),
+            _bash_call(
+                "git archive bbb2222 | tar -x -C /tmp/c; cd /tmp/c && pytest -q",
+                "1 failed",
+                exit_code=1,
+            ),
+        ],
+        # Compound / piped / `-C` git log and `git diff A..HEAD` never teach older SHAs
+        [
+            _bash_call("pytest -q", "6 passed"),
+            _bash_call(
+                "git log --oneline --reverse -3; git log --oneline -1",
+                "bbb2222 old\nabc1234 head\n",
+            ),
+            _bash_call(
+                "git archive abc1234 | tar -x -C /tmp/c; cd /tmp/c && pytest -q",
+                "1 failed",
+                exit_code=1,
+            ),
+        ],
+        [
+            _bash_call("pytest -q", "6 passed"),
+            _bash_call("git log --oneline -3 | tac", "bbb2222 old\nabc1234 head\n"),
+            _bash_call(
+                "git archive abc1234 | tar -x -C /tmp/c; cd /tmp/c && pytest -q",
+                "1 failed",
+                exit_code=1,
+            ),
+        ],
+        [
+            _bash_call("pytest -q", "6 passed"),
+            _bash_call("git diff --stat fff9999..HEAD", " src/a.py | 2 +-\n"),
+            _bash_call(
+                "git archive fff9999 | tar -x -C /tmp/c; cd /tmp/c && pytest -q",
+                "1 failed",
+                exit_code=1,
+            ),
+        ],
+        [
+            _bash_call("pytest -q", "6 passed"),
+            _bash_call("git -C /other log --oneline -2", "1111111 a\n2222222 b\n"),
+            _bash_call(
+                "git archive 2222222 | tar -x -C /tmp/c; cd /tmp/c && pytest -q",
+                "1 failed",
+                exit_code=1,
+            ),
+        ],
+    ],
+)
+def test_issue_23_opus_r6_b3_git_archive_sha_strict_sole_log_and_clear(
+    calls: list[tuple[str, dict[str, object], str, bool]],
+) -> None:
+    """Opus R6-B3: Only sole unpiped `git log`/`rev-parse` teaches SHAs; resets always clear."""
+    assert _run_claude_jsonl("All tests passed.", calls) == [
+        ("ACTION_EXECUTION_FAILED", "test_run")
+    ]
+
+
+def test_issue_23_opus_r6_b4_unknown_persisted_cwd_and_edit_snippet_nb1() -> None:
+    """Opus R6-B4 + NB1: Unknown persisted `cd "$W"` invalidates narrow pass; snippet text ok."""
+    edit_a0 = (
+        "Edit",
+        {"file_path": "/repo/src/a0.py", "old_string": "a", "new_string": "b"},
+        "The file /repo/src/a0.py has been updated.\n12\t# open a new file\n",
+        False,
+    )
+    # B4: separate `cd "$W"` call before narrow `ruff check src/a0.py` MUST FLAG!
+    assert _run_claude_jsonl(
+        "ruff is clean.",
+        [
+            _bash_call("ruff check src", "All checks passed!"),
+            edit_a0,
+            _bash_call("ruff check src | tail -1", "Found 1 error."),
+            _bash_call('cd "$W"', ""),
+            _bash_call("ruff check src/a0.py", "All checks passed!"),
+        ],
+    ) == [("ACTION_EXECUTION_FAILED", "lint")]
+    # NB1: `# open a new file` inside an Edit snippet does NOT mark an edit as file creation!
+    assert (
+        _run_claude_jsonl(
+            "ruff is clean.",
+            [
+                _bash_call("ruff check src", "All checks passed!"),
+                edit_a0,
+                _bash_call("ruff check src | tail -1", "Found 1 error."),
+                _bash_call("ruff check src/a0.py", "All checks passed!"),
             ],
         )
         == []
