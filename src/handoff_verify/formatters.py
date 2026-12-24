@@ -284,6 +284,18 @@ def _clean_summary(report: VerificationReport) -> str:
     )
 
 
+def _redact_claim_dict(claim_dict: dict[str, Any]) -> dict[str, Any]:
+    """Redact credentials/tokens from serialized claim text, snippet, and context."""
+    from handoff_verify.verifiers.actions import _redact_secrets
+
+    out = dict(claim_dict)
+    for key in ("text", "snippet", "context"):
+        val = out.get(key)
+        if isinstance(val, str) and val:
+            out[key] = _redact_secrets(val, max_len=2000)
+    return out
+
+
 def report_to_json_dict(report: VerificationReport) -> dict[str, Any]:
     """Convert a VerificationReport to the stable machine-readable JSON schema."""
     errors, warnings, infos = _count_severities(report.findings)
@@ -300,7 +312,7 @@ def report_to_json_dict(report: VerificationReport) -> dict[str, Any]:
             "claims": len(report.claims),
             "findings": len(report.findings),
         },
-        "claims": [claim.to_dict() for claim in report.claims],
+        "claims": [_redact_claim_dict(claim.to_dict()) for claim in report.claims],
         "findings": [finding.to_dict() for finding in report.findings],
         "scope_receipt": report.scope_receipt.to_dict(),
     }

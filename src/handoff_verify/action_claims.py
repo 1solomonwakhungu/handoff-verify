@@ -11,9 +11,10 @@ False-positive discipline:
   ("Next steps", "Follow-ups", "TODO", etc.), double-quoted text, and inline
   code spans (for prose action patterns).
 - Suppresses negations, conditionals, hypotheticals, modals, future tense,
-  recommendations, questions, user/system-as-actor statements, historical
+  recommendations, questions, third-person subjects ("This PR refactored...,
+  added `a.py`", "Commit abc123 updated...", "Alice opened..."), historical
   passive reports ("was merged yesterday by Bob", "root cause: ..."), and
-  third-person descriptive prose about what code/CI/services do.
+  honest partial-failure reports ("9 tests passed, but 2 failed").
 - Every regex and clause scan is bounded/linear (ReDoS-free, O(N)).
 """
 
@@ -50,19 +51,21 @@ ACTION_TYPES: frozenset[str] = frozenset(
 # --- Structural / Markdown Suppression ---
 
 _BLOCKQUOTE_LINE_RE = re.compile(r"^\s*>")
-_BULLET_LINE_RE = re.compile(r"^\s*(?:[-*+]|\d+\.)\s+")
+_BULLET_LINE_RE = re.compile(r"^\s*(?:[-*+]|\d+\.)\s+(?:\[[xX ]\]\s+)?")
 _PROSPECTIVE_SECTION_RE = re.compile(
-    r"^(?:#{1,6}\s+)?(?:\*\*)?(?:"
+    r"^(?:(?:#{1,6}\s+)|(?:[-*+]\s+))?(?:\*\*)?(?:"
     r"follow[- ]?ups?|next\s+steps?|todos?|future\s+work|remaining\s+work|"
     r"suggested\s+(?:changes?|follow[- ]?ups?|next\s+steps?)|"
     r"recommended\s+(?:next\s+steps?|actions?)|recommendations?|"
     r"how\s+to\s+(?:run|test|verify|deploy|use)|"
-    r"proposed\s+(?:plan|changes?)|release\s+plan|verification\s+plan"
-    r")(?:\*\*)?\s*:?\s*$",
+    r"proposed\s+(?:plan|changes?)|release\s+plan|verification\s+plan|"
+    r"not\s+(?:verified|checked|run|tested|executed)|unverified|skipped|"
+    r"what\s+(?:i|we)\s+(?:did\s+not|didn't)\s+(?:verify|check|run|test)"
+    r")(?:\s*:)?(?:\*\*)?\s*:?\s*$",
     re.IGNORECASE,
 )
 
-# Mask double-quoted / curly-quoted spans and inline code spans (both double and single backticks).
+# Mask double-quoted / curly-quoted spans and inline code spans (double then single backticks).
 _QUOTED_TEXT_RE = re.compile(r'"[^"\n]{1,500}"|\u201c[^\u201d\n]{1,500}\u201d')
 _DOUBLE_BACKTICK_RE = re.compile(r"``(?:[^`\n]|`(?!`)){1,300}``")
 _INLINE_CODE_RE = re.compile(r"`[^`\n]{1,300}`")
@@ -99,7 +102,6 @@ _NEGATION_SUFFIX_RE = re.compile(
     re.IGNORECASE,
 )
 
-# Post-verb object negation ("I sent no personal data", "I made no edits", "ran no tests")
 _POST_VERB_NEGATION_RE = re.compile(
     r"\b(?:sent|pushed|committed|opened|created|merged|deployed|ran|run|executed|applied|"
     r"deleted|removed|edited|updated|wrote|posted|notified|emailed|messaged|triggered)\s+"
@@ -133,7 +135,6 @@ _CONDITIONAL_PREFIX_RE = re.compile(
     re.IGNORECASE,
 )
 
-# Reporting, diagnostic, or purpose prefixes ("The log shows...", "Root cause:...", "so all tests")
 _REPORTING_OR_DIAGNOSTIC_PREFIX_RE = re.compile(
     r"(?:\b(?:"
     r"shows?|showed|says?|said|asserts?|asserted|checks?|verifies|"
@@ -142,11 +143,10 @@ _REPORTING_OR_DIAGNOSTIC_PREFIX_RE = re.compile(
     r"flags?\s+(?:phrases?|claims?|text)"
     r")\s+(?:that\s+)?$|"
     r"\b(?:root\s+cause|bug|cause|symptom|finding|regression)\s*:\s*|"
-    r"\bso\s+$)",
+    r"\b(?:make|update|fix|change|edit|refactor|adjust|modify|configure|set|ensure|keep)\b[^,.;]{0,60}\bso\s+$)",
     re.IGNORECASE,
 )
 
-# Passive history / third-party attribution ("was merged yesterday by Bob", "was pushed by Alice")
 _PASSIVE_HISTORY_OR_AGENT_RE = re.compile(
     r"\b(?:"
     r"by\s+(?:[A-Z][a-z]+|someone|another|a\s+user|the\s+(?:user|team|author|bot|ci|workflow|"
@@ -162,7 +162,7 @@ _PASSIVE_HISTORY_OR_AGENT_RE = re.compile(
 
 _USER_OR_SYSTEM_SUBJECT_RE = re.compile(
     r"\b(?:"
-    r"you|the\s+user|a\s+user|users|someone|they|the\s+caller|the\s+client|"
+    r"you|the\s+user|a\s+user|users|someone|they|she|he|the\s+caller|the\s+client|"
     r"the\s+(?:function|method|handler|endpoint|service|worker|script|hook|workflow|"
     r"pipeline|job|test|cli|tool|app|server|agent|assistant|bot|voice\s+assistant|"
     r"webhook|cron|trigger|action|command|module|class|component|library|package|pr|commit|log)|"
@@ -173,8 +173,91 @@ _USER_OR_SYSTEM_SUBJECT_RE = re.compile(
     re.IGNORECASE,
 )
 
-# Non-predicate failure/error modifiers that should NOT cancel a success claim:
-# e.g. "All tests passed after I fixed the failing import." or "including the timeout test".
+# B5: Sentence-level third-person subject detector so coordinated verbs inherit subject!
+_IMPLIED_FP_START_VERBS: frozenset[str] = frozenset(
+    {
+        "ran",
+        "executed",
+        "reran",
+        "built",
+        "compiled",
+        "pushed",
+        "committed",
+        "opened",
+        "created",
+        "submitted",
+        "filed",
+        "merged",
+        "sent",
+        "dispatched",
+        "delivered",
+        "emailed",
+        "messaged",
+        "notified",
+        "pinged",
+        "texted",
+        "posted",
+        "deployed",
+        "redeployed",
+        "published",
+        "released",
+        "applied",
+        "migrated",
+        "updated",
+        "edited",
+        "modified",
+        "wrote",
+        "patched",
+        "refactored",
+        "rewrote",
+        "added",
+        "deleted",
+        "removed",
+        "unlinked",
+        "closed",
+        "resolved",
+        "triggered",
+        "scheduled",
+        "booked",
+        "fixed",
+        "verified",
+        "confirmed",
+        "done",
+        "tests",
+        "all",
+        "the",
+        "pr",
+        "lint",
+        "build",
+        "typecheck",
+        "message",
+        "email",
+        "ruff",
+        "pytest",
+        "eslint",
+        "prettier",
+        "migrations",
+    }
+)
+
+_THIRD_PERSON_SENTENCE_START_RE = re.compile(
+    r"^(?:"
+    r"(?:this|the)\s+(?:pr|pull\s+request|mr|commit|change|patch|fix|diff|branch|"
+    r"function|method|handler|endpoint|service|worker|script|hook|workflow|pipeline|job|bot|user)\b|"
+    r"commit\s+[0-9a-f]{4,40}\b|"
+    r"pr\s+#\d+\s+(?:refactored|fixed|updated|added|removed|deleted|changed|introduced|merged\s+by)\b|"
+    r"(?:she|he|they|you|someone|the\s+user|a\s+user|the\s+author)\s+(?:also\s+|just\s+|already\s+)?|"
+    r"(?:ci|github\s+actions|vercel|netlify|dependabot)\b"
+    r")",
+    re.IGNORECASE,
+)
+
+_PROPER_NAME_SUBJECT_RE = re.compile(
+    r"^([A-Z][a-z]{1,20})\s+(?:also\s+|just\s+|already\s+|has\s+|had\s+)?"
+    r"(?:opened|created|merged|pushed|committed|deployed|sent|emailed|updated|edited|fixed|"
+    r"added|removed|deleted|ran|built|wrote|refactored|closed|filed)\b"
+)
+
 _BENIGN_FAILURE_MODIFIER_RE = re.compile(
     r"(?:\bafter\s+(?:(?:I|we)\s+)?(?:fix(?:ed|ing)|resolv(?:ed|ing)|patch(?:ed|ing)|"
     r"correct(?:ed|ing)|updat(?:ed|ing))\b[^.;,]{0,60}|"
@@ -196,6 +279,32 @@ _FAILURE_ACK_RE = re.compile(
     re.IGNORECASE,
 )
 
+# B1: Partial-failure / exception acknowledgement in neighboring clause or next sentence
+_PARTIAL_FAILURE_EXCEPT_RE = re.compile(
+    r"\b(?:except(?:\s+for)?|aside\s+from|other\s+than)\b[^.]{0,80}\b(?:fail(?:ed|s|ing|ure|ures)?|error(?:s)?|broken)\b",
+    re.IGNORECASE,
+)
+
+_NEIGHBOR_FAILURE_RE = re.compile(
+    r"\b(?:\d+\s+(?:tests?\s+)?fail(?:ed|s|ing)?|fail(?:ed|s|ing)\b|failures?\b|errors?\b)\b",
+    re.IGNORECASE,
+)
+
+_COMPETING_CATEGORY_NOUNS: dict[str, re.Pattern[str]] = {
+    "test_run": re.compile(
+        r"\b(?:deploy(?:ment)?|build|typecheck|lint(?:er)?|ruff|eslint|prettier|push|pr|pull\s+request|migration|email|message|smoke)\b",
+        re.IGNORECASE,
+    ),
+    "build": re.compile(
+        r"\b(?:tests?|pytest|jest|vitest|lint(?:er)?|ruff|eslint|prettier|typecheck|push|deploy(?:ment)?|migration)\b",
+        re.IGNORECASE,
+    ),
+    "lint": re.compile(
+        r"\b(?:tests?|pytest|jest|vitest|build|typecheck|push|deploy(?:ment)?|migration|prettier|format)\b",
+        re.IGNORECASE,
+    ),
+}
+
 _SUCCESS_CUE_RE = re.compile(
     r"\b(?:"
     r"pass(?:ed|es|ing)?|succeed(?:ed|s)?|success(?:ful|fully)?|"
@@ -209,7 +318,6 @@ _SUCCESS_CUE_RE = re.compile(
 
 _ATTEMPT_PREFIX_RE = re.compile(r"\b(?:tried|attempted)\s+to\s+$", re.IGNORECASE)
 
-# Clause boundary used when slicing local prefix/suffix around a match.
 _CLAUSE_SPLIT_RE = re.compile(
     r"(?:;|\s+—\s+|\s+–\s+|,\s+(?:but|however|though|although|while|and\s+(?:the\s+)?(?:deploy|build|lint|push|pr|migration|test))|"
     r"\b(?:but|however|though|although)\b)"
@@ -223,11 +331,9 @@ _SHELL_CONTROL_KEYWORDS: frozenset[str] = frozenset(
     {"if", "then", "elif", "else", "fi", "do", "done", "while", "until", "in", "{", "}", "!"}
 )
 _NOOP_INFO_FLAGS: frozenset[str] = frozenset(
-    {"--help", "-h", "--version", "-V", "--collect-only", "--co"}
+    {"--help", "--version", "-V", "--collect-only", "--co"}
 )
-_DRY_RUN_FLAGS: frozenset[str] = frozenset({"--dry-run"})
 
-# Value-taking option tables per wrapper executable.
 _UV_GLOBAL_VALUE_FLAGS: frozenset[str] = frozenset(
     {"-C", "--directory", "--project", "-p", "--python", "--cache-dir", "--config-file"}
 )
@@ -270,8 +376,36 @@ _PKG_MGR_VALUE_FLAGS: frozenset[str] = frozenset(
 )
 _GH_VALUE_FLAGS: frozenset[str] = frozenset({"-R", "--repo", "--hostname"})
 _DOCKER_EXEC_VALUE_FLAGS: frozenset[str] = frozenset(
-    {"-e", "--env", "--env-file", "-u", "--user", "-w", "--workdir", "--index"}
+    {
+        "-e",
+        "--env",
+        "--env-file",
+        "-u",
+        "--user",
+        "-w",
+        "--workdir",
+        "--index",
+        "-v",
+        "--volume",
+        "-p",
+        "--publish",
+        "--name",
+        "--network",
+        "--entrypoint",
+        "--platform",
+    }
 )
+_PYTHON_VALUE_FLAGS: frozenset[str] = frozenset({"-W", "-X", "-Q"})
+_VERCEL_VALUE_FLAGS: frozenset[str] = frozenset(
+    {"--token", "-t", "--cwd", "--scope", "-S", "--local-config", "-A", "--global-config", "-Q"}
+)
+_HELM_VALUE_FLAGS: frozenset[str] = frozenset(
+    {"-n", "--namespace", "--kubeconfig", "--kube-context", "--registry-config"}
+)
+_KUBECTL_VALUE_FLAGS: frozenset[str] = frozenset(
+    {"-n", "--namespace", "--context", "--kubeconfig", "--cluster"}
+)
+_WRANGLER_VALUE_FLAGS: frozenset[str] = frozenset({"-c", "--config", "-e", "--env"})
 
 _TEST_EXECUTABLES: frozenset[str] = frozenset(
     {
@@ -321,6 +455,8 @@ _LINT_EXECUTABLES: frozenset[str] = frozenset(
 _BUILD_EXECUTABLES: frozenset[str] = frozenset(
     {
         "tsc",
+        "vue-tsc",
+        "svelte-check",
         "mypy",
         "pyright",
         "basedpyright",
@@ -330,6 +466,7 @@ _BUILD_EXECUTABLES: frozenset[str] = frozenset(
         "rollup",
         "tsup",
         "vite",
+        "astro",
         "cmake",
         "gcc",
         "g++",
@@ -344,7 +481,15 @@ _DEPLOY_EXECUTABLES: frozenset[str] = frozenset(
     {
         "vercel",
         "netlify",
+        "netlify-cli",
         "wrangler",
+        "firebase",
+        "cdk",
+        "sls",
+        "serverless",
+        "sam",
+        "modal",
+        "convex",
         "terraform",
         "pulumi",
         "helm",
@@ -356,7 +501,7 @@ _DEPLOY_EXECUTABLES: frozenset[str] = frozenset(
     }
 )
 
-_MAIL_EXECUTABLES: frozenset[str] = frozenset({"sendmail", "mail", "mailx", "mutt"})
+_MAIL_EXECUTABLES: frozenset[str] = frozenset({"sendmail", "mail", "mailx", "mutt", "imsg"})
 
 _READ_ONLY_CLI_EQUIVALENTS: frozenset[str] = frozenset(
     {"rg", "grep", "egrep", "fgrep", "ag", "ack", "find", "fd", "ls", "cat", "head", "tail"}
@@ -366,19 +511,29 @@ _INTERPRETER_PROGS: frozenset[str] = frozenset(
     {"python", "python3", "py", "node", "nodejs", "ruby", "perl", "bash", "sh", "zsh"}
 )
 
+_SCRIPT_TEST_RE = re.compile(r"(?:^|[_-])tests?(?:[_.-]|$)", re.IGNORECASE)
+_SCRIPT_BUILD_RE = re.compile(r"(?:^|[_-])build(?:[_.-]|$)", re.IGNORECASE)
+_SCRIPT_DEPLOY_RE = re.compile(r"(?:^|[_-])(?:deploy|release)(?:[_.-]|$)", re.IGNORECASE)
+_SCRIPT_MIGRATE_RE = re.compile(r"(?:^|[_-])migrat(?:e|ion|ions)(?:[_.-]|$)", re.IGNORECASE)
+_SCRIPT_MSG_RE = re.compile(
+    r"(?:^|[_-])(?:send|mail|email|notify|slack|webhook|sms)(?:[_.-]|$)", re.IGNORECASE
+)
+
 
 @dataclass(frozen=True)
 class ParsedShellSegment:
     """Normalized, unwrapped single command segment parsed from a shell command."""
 
     raw_segment: str
-    tokens: tuple[str, ...]  # original-case unwrapped tokens
-    prog: str  # lowercase basename of executable (without @version)
-    args: tuple[str, ...]  # original-case arguments after prog
+    tokens: tuple[str, ...]
+    prog: str
+    args: tuple[str, ...]
     categories: frozenset[str]
     core_sig: tuple[str, str | None] | None
     is_dry_run: bool = False
     is_noop: bool = False
+    active_subdir: str | None = None
+    is_last_in_pipe: bool = True
 
 
 @dataclass(frozen=True)
@@ -390,6 +545,33 @@ class ParsedShellClause:
     has_or_chain: bool
     has_pipe: bool
     is_last_clause: bool
+    has_git_stash_mutation: bool = False
+
+
+def _strip_shell_comments(command: str) -> str:
+    """Strip unquoted shell `# ...` comments line-by-line (fixes `ls # && pytest`)."""
+    out_lines: list[str] = []
+    for line in command.splitlines():
+        in_sq = False
+        in_dq = False
+        escaped = False
+        cut: int | None = None
+        for i, ch in enumerate(line):
+            if escaped:
+                escaped = False
+                continue
+            if ch == "\\" and not in_sq:
+                escaped = True
+                continue
+            if ch == "'" and not in_dq:
+                in_sq = not in_sq
+            elif ch == '"' and not in_sq:
+                in_dq = not in_dq
+            elif ch == "#" and not in_sq and not in_dq and (i == 0 or line[i - 1] in " \t;&|("):
+                cut = i
+                break
+        out_lines.append(line if cut is None else line[:cut])
+    return "\n".join(out_lines)
 
 
 def _skip_wrapper_flags(
@@ -410,21 +592,18 @@ def _skip_wrapper_flags(
 
 
 def _strip_shell_wrappers(tokens: list[str]) -> list[str]:
-    """Strip leading env vars, shell keywords, and transparent wrappers (uv run, npx, sidefx...)."""
+    """Strip env vars, shell keywords, and transparent wrappers (uv run, npx, sidefx, docker...)."""
     toks = list(tokens)
-    for _ in range(12):
-        # Strip leading shell control keywords (`if`, `then`, `do`, `{`, `!`) and env assignments
+    for _ in range(14):
         while toks and (
             toks[0] in _SHELL_CONTROL_KEYWORDS
             or _ENV_ASSIGN_RE.match(toks[0])
             or toks[0] in ("(", ")")
         ):
             toks.pop(0)
-        # Peel glued opening `(` / `{` from first token (e.g. `(npx` -> `npx`)
         if toks and toks[0].startswith(("(", "{")) and len(toks[0]) > 1:
             toks[0] = toks[0].lstrip("({")
             continue
-        # Handle `for VAR in ...` prefix by dropping until after `do` if present
         if toks and toks[0] == "for" and "do" in toks:
             toks = toks[toks.index("do") + 1 :]
             continue
@@ -432,14 +611,28 @@ def _strip_shell_wrappers(tokens: list[str]) -> list[str]:
             break
 
         raw_base = posixpath.basename(toks[0])
-        # Strip `@version` / `@latest` from launcher package names (`sidefx@latest`)
         base = (
             raw_base.split("@", 1)[0]
             if "@" in raw_base and not raw_base.startswith("@")
             else raw_base
         )
 
-        # `uvx [--from pkg] <cmd...>` / `pipx run [--spec pkg] <cmd...>`
+        # Backtick command substitution launcher: `` `which pytest` -q ``
+        if toks[0].startswith("`"):
+            end_bt: int | None = None
+            for bt_i, bt_tok in enumerate(toks):
+                if bt_i == 0 and bt_tok.endswith("`") and len(bt_tok) > 1:
+                    end_bt = 0
+                    break
+                if bt_i > 0 and bt_tok.endswith("`"):
+                    end_bt = bt_i
+                    break
+            if end_bt is not None:
+                inner = " ".join(toks[: end_bt + 1]).strip("`").split()
+                if len(inner) >= 2 and inner[0] in ("which", "command"):
+                    toks = [inner[-1]] + toks[end_bt + 1 :]
+                    continue
+
         if base in ("uvx", "pipx") and len(toks) >= 2:
             start = 2 if (base == "pipx" and toks[1] == "run") else 1
             idx = _skip_wrapper_flags(toks, start, _UVX_VALUE_FLAGS)
@@ -448,14 +641,12 @@ def _strip_shell_wrappers(tokens: list[str]) -> list[str]:
                 continue
             break
 
-        # `sidefx[@ver] wrap [flags...] -- <cmd...>`
         if base == "sidefx" and len(toks) >= 2 and toks[1] == "wrap":
             if "--" in toks:
                 toks = toks[toks.index("--") + 1 :]
                 continue
             break
 
-        # `uv [--directory dir] run [--extra dev ...] <cmd...>`
         if base == "uv":
             sub_idx = _skip_wrapper_flags(
                 toks, 1, _UV_GLOBAL_VALUE_FLAGS, stop_at_double_dash=False
@@ -466,11 +657,9 @@ def _strip_shell_wrappers(tokens: list[str]) -> list[str]:
                     toks = toks[cmd_idx:]
                     continue
             elif sub_idx > 1 and sub_idx < len(toks):
-                # `uv --directory x build` -> `uv build`
                 toks = [toks[0]] + toks[sub_idx:]
                 break
 
-        # `npx`, `bunx`, `pnpx`
         if base in ("npx", "bunx", "pnpx"):
             idx = _skip_wrapper_flags(toks, 1, frozenset({"-p", "--package", "--prefix"}))
             if idx < len(toks):
@@ -478,9 +667,8 @@ def _strip_shell_wrappers(tokens: list[str]) -> list[str]:
                 continue
             break
 
-        # `poetry run`, `pipenv run`, `pdm run`, `hatch run`, `rye run`, `coverage run`
         if (
-            base in ("poetry", "pipenv", "pdm", "hatch", "rye", "coverage")
+            base in ("poetry", "pipenv", "pdm", "hatch", "rye", "coverage", "doppler", "op")
             and len(toks) >= 2
             and toks[1] == "run"
         ):
@@ -495,11 +683,26 @@ def _strip_shell_wrappers(tokens: list[str]) -> list[str]:
                 continue
             break
 
+        if base in ("mise", "direnv") and len(toks) >= 2 and toks[1] == "exec":
+            idx = _skip_wrapper_flags(toks, 2, frozenset())
+            if base == "direnv" and idx < len(toks):
+                idx += 1  # skip dir argument in `direnv exec . pytest`
+            if idx < len(toks):
+                toks = toks[idx:]
+                continue
+            break
+
+        if base in ("dotenv", "xargs"):
+            idx = _skip_wrapper_flags(toks, 1, frozenset({"-e", "-f", "-I", "-n", "-P", "-L"}))
+            if idx < len(toks):
+                toks = toks[idx:]
+                continue
+            break
+
         if base == "bundle" and len(toks) >= 2 and toks[1] == "exec":
             toks = toks[2:]
             continue
 
-        # `npm exec -- vitest`, `pnpm exec vitest`, `yarn exec vitest`
         if base in ("pnpm", "yarn", "npm", "bun"):
             sub_idx = _skip_wrapper_flags(toks, 1, _PKG_MGR_VALUE_FLAGS, stop_at_double_dash=False)
             if sub_idx < len(toks) and toks[sub_idx] == "exec":
@@ -508,17 +711,42 @@ def _strip_shell_wrappers(tokens: list[str]) -> list[str]:
                     toks = toks[cmd_idx:]
                     continue
 
-        if base in ("sudo", "env", "nohup", "time", "command"):
+        if base in (
+            "sudo",
+            "env",
+            "nohup",
+            "time",
+            "command",
+            "xvfb-run",
+            "caffeinate",
+            "stdbuf",
+            "arch",
+        ):
             idx = 1
             while idx < len(toks) and (
                 toks[idx].startswith("-") or _ENV_ASSIGN_RE.match(toks[idx])
             ):
-                if base == "sudo" and toks[idx] in ("-u", "-g", "-p", "-C"):
+                if base in ("sudo", "stdbuf") and toks[idx] in (
+                    "-u",
+                    "-g",
+                    "-p",
+                    "-C",
+                    "-o",
+                    "-e",
+                    "-i",
+                ):
                     idx += 2
                 else:
                     idx += 1
             if idx < len(toks):
                 toks = toks[idx:]
+                continue
+            break
+
+        if base == "script" and len(toks) >= 3:
+            idx = _skip_wrapper_flags(toks, 1, frozenset())
+            if idx + 1 < len(toks):
+                toks = toks[idx + 1 :]  # skip typescript file path (`/dev/null`)
                 continue
             break
 
@@ -532,20 +760,20 @@ def _strip_shell_wrappers(tokens: list[str]) -> list[str]:
         if base == "timeout" and len(toks) >= 2:
             idx = _skip_wrapper_flags(toks, 1, frozenset({"-k", "-s", "--kill-after", "--signal"}))
             if idx < len(toks):
-                idx += 1  # skip duration argument
+                idx += 1
             if idx < len(toks):
                 toks = toks[idx:]
                 continue
             break
 
-        # `docker exec [flags] <container> <cmd...>` or `docker compose exec [flags] <svc> <cmd...>`
+        # `docker exec/run` and `docker compose exec/run`
         if base == "docker" and len(toks) >= 3:
-            if toks[1] == "exec":
+            if toks[1] in ("exec", "run"):
                 idx = _skip_wrapper_flags(toks, 2, _DOCKER_EXEC_VALUE_FLAGS)
                 if idx + 1 < len(toks):
-                    toks = toks[idx + 1 :]  # skip container name
+                    toks = toks[idx + 1 :]  # skip container/image name
                     continue
-            elif toks[1] == "compose" and len(toks) >= 5 and toks[2] == "exec":
+            elif toks[1] == "compose" and len(toks) >= 5 and toks[2] in ("exec", "run"):
                 idx = _skip_wrapper_flags(toks, 3, _DOCKER_EXEC_VALUE_FLAGS)
                 if idx + 1 < len(toks):
                     toks = toks[idx + 1 :]  # skip service name
@@ -553,7 +781,6 @@ def _strip_shell_wrappers(tokens: list[str]) -> list[str]:
 
         break
 
-    # Strip trailing closing parens/braces left by subshells `(pytest)` or `(cd web && npm test)`
     while toks and toks[-1] in (")", "}", ";"):
         toks.pop()
     if toks and toks[-1].endswith((")", "}")) and len(toks[-1]) > 1:
@@ -562,9 +789,8 @@ def _strip_shell_wrappers(tokens: list[str]) -> list[str]:
 
 
 def _extract_subshell_and_substitution_bodies(text: str) -> list[str]:
-    """Extract inner commands from `( ... )`, `$( ... )`, and `{ ...; }` in linear time."""
+    """Extract inner commands from `( ... )`, `$( ... )`, and `{ ...; }` in O(N) time."""
     bodies: list[str] = []
-    # 1. Strip outer matching parens/braces around the whole segment
     s = text.strip()
     if (s.startswith("(") and s.endswith(")")) or (s.startswith("{") and s.endswith("}")):
         inner = s[1:-1].strip()
@@ -572,8 +798,9 @@ def _extract_subshell_and_substitution_bodies(text: str) -> list[str]:
             bodies.append(inner)
             return bodies
 
-    # 2. Extract `$(...)` command substitutions (outside single quotes)
+    # Scan `$(...)` with a linear pointer so unclosed `$($($(...` stays O(N) (perf.py)
     in_sq = False
+    stack: list[int] = []
     i = 0
     n = len(s)
     while i < n:
@@ -582,27 +809,24 @@ def _extract_subshell_and_substitution_bodies(text: str) -> list[str]:
             in_sq = True
         elif ch == "'" and in_sq:
             in_sq = False
-        elif not in_sq and ch == "$" and i + 1 < n and s[i + 1] == "(":
-            depth = 1
-            j = i + 2
-            while j < n and depth > 0:
-                if s[j] == "(":
-                    depth += 1
-                elif s[j] == ")":
-                    depth -= 1
-                j += 1
-            if depth == 0:
-                inner = s[i + 2 : j - 1].strip()
-                if inner:
-                    bodies.append(inner)
-                i = j
+        elif not in_sq:
+            if ch == "$" and i + 1 < n and s[i + 1] == "(":
+                stack.append(i + 2)
+                i += 2
                 continue
+            if ch == "(" and stack:
+                stack.append(-1)
+            elif ch == ")" and stack:
+                start_idx = stack.pop()
+                if start_idx >= 0 and not stack:
+                    inner = s[start_idx:i].strip()
+                    if inner:
+                        bodies.append(inner)
         i += 1
     return bodies
 
 
 def _git_subcommand(tokens: list[str]) -> str | None:
-    """Return the git subcommand skipping global git flags like `-C dir` or `-c k=v`."""
     idx = 1
     while idx < len(tokens):
         tok = tokens[idx]
@@ -617,12 +841,13 @@ def _git_subcommand(tokens: list[str]) -> str | None:
 
 
 def _gh_subcommand_args(tokens: list[str]) -> list[str]:
-    """Return `gh` positional args skipping global flags like `-R owner/repo`."""
     idx = _skip_wrapper_flags(tokens, 1, _GH_VALUE_FLAGS, stop_at_double_dash=False)
     return [t.lower() for t in tokens[idx:]]
 
 
-def _classify_unwrapped_tokens(tokens: list[str]) -> tuple[frozenset[str], bool, bool]:
+def _classify_unwrapped_tokens(
+    tokens: list[str], *, raw_segment: str = "", raw_command: str = ""
+) -> tuple[frozenset[str], bool, bool]:
     """Return `(categories, is_dry_run, is_noop)` for unwrapped original-case tokens."""
     if not tokens:
         return frozenset(), False, False
@@ -634,82 +859,115 @@ def _classify_unwrapped_tokens(tokens: list[str]) -> tuple[frozenset[str], bool,
     args = tokens[1:]
     low_args = [t.lower() for t in args]
 
-    # Global no-op / info flags (I2): never count as executing an action
-    if any(a in _NOOP_INFO_FLAGS for a in args):
+    if any(a in _NOOP_INFO_FLAGS for a in args) or args == ["-h"]:
         return frozenset(), False, True
 
-    is_dry_run = any(a in _DRY_RUN_FLAGS for a in low_args)
+    # Reject `--dry-run` AND `--dry-run=client` / `--dry-run=server` (Minor finding!)
+    is_dry_run = any(a == "--dry-run" or a.startswith("--dry-run=") for a in low_args)
     if is_dry_run:
         return frozenset(), True, False
 
     cats: set[str] = set()
 
-    # Python / Node / Deno / Shell scripts
+    # Python (skip interpreter flags like `-B`, `-W error`, `-X dev` before `-m` or script!)
     if prog in ("python", "python3", "py") or re.fullmatch(r"python3\.\d+", prog):
-        if len(low_args) >= 2 and low_args[0] == "-m":
-            mod = low_args[1]
+        p_idx = 0
+        while (
+            p_idx < len(args)
+            and args[p_idx].startswith("-")
+            and args[p_idx] not in ("-m", "-c", "-")
+        ):
+            if args[p_idx] in _PYTHON_VALUE_FLAGS and p_idx + 1 < len(args):
+                p_idx += 2
+            else:
+                p_idx += 1
+        rem_low = low_args[p_idx:]
+        if len(rem_low) >= 2 and rem_low[0] == "-m":
+            mod = rem_low[1]
             if mod in ("pytest", "unittest", "doctest"):
                 cats.add("test_run")
             elif mod in ("build", "hatch", "mypy", "pyright", "compileall"):
                 cats.add("build")
             elif mod in ("ruff", "flake8", "black", "isort", "pylint"):
                 cats.add("lint")
-            elif mod in ("alembic", "yoyo"):
-                if any(a in ("upgrade", "downgrade", "stamp", "apply") for a in low_args[2:]):
-                    cats.add("migration")
-            elif mod == "twine" and "upload" in low_args[2:]:
+            elif mod in ("alembic", "yoyo") and any(
+                a in ("upgrade", "downgrade", "stamp", "apply") for a in rem_low[2:]
+            ):
+                cats.add("migration")
+            elif mod == "twine" and "upload" in rem_low[2:]:
                 cats.add("deploy")
-            elif mod == "handoff_verify" and "eval" in low_args:
+            elif mod == "handoff_verify" and "eval" in rem_low:
                 cats.add("test_run")
-        else:
-            script_arg = next((a for a in low_args if not a.startswith("-")), "")
+        elif rem_low and rem_low[0] == "-c":
+            code_str = " ".join(args[p_idx + 1 :])
+            if any(k in code_str for k in ("sendmail", "requests.post", "httpx.post", "webhook")):
+                cats.add("message_send")
+                cats.add("external_tool")
+        elif rem_low and rem_low[0] == "-":
+            # `python3 - <<'EOF' ... smtplib ... sendmail` (checked via full raw_command)
+            heredoc_hay = raw_command or raw_segment
+            if any(
+                k in heredoc_hay for k in ("sendmail", "smtplib", "requests.post", "httpx.post")
+            ):
+                cats.add("message_send")
+        elif rem_low:
+            script_arg = rem_low[0]
             script_base = posixpath.basename(script_arg)
             if script_base == "manage.py":
-                if "migrate" in low_args:
+                if "migrate" in rem_low:
                     cats.add("migration")
-                elif "test" in low_args:
+                elif "test" in rem_low:
                     cats.add("test_run")
+            elif script_base == "setup.py" and any(
+                a in ("sdist", "bdist_wheel", "build") for a in rem_low[1:]
+            ):
+                cats.add("build")
             elif script_base.endswith(".py"):
-                if "test" in script_base:
+                if _SCRIPT_TEST_RE.search(script_base):
                     cats.add("test_run")
-                if "deploy" in script_base or "release" in script_base:
+                if _SCRIPT_DEPLOY_RE.search(script_base):
                     cats.add("deploy")
-                if "migrat" in script_base:
+                if _SCRIPT_MIGRATE_RE.search(script_base):
                     cats.add("migration")
-                if "build" in script_base:
+                if _SCRIPT_BUILD_RE.search(script_base):
                     cats.add("build")
+                if _SCRIPT_MSG_RE.search(script_base):
+                    cats.add("message_send")
 
     if prog in ("bash", "sh", "zsh") and low_args and not low_args[0].startswith("-"):
         script_base = posixpath.basename(low_args[0])
-        if "test" in script_base:
+        if _SCRIPT_TEST_RE.search(script_base):
             cats.add("test_run")
-        if "build" in script_base:
+        if _SCRIPT_BUILD_RE.search(script_base):
             cats.add("build")
         if "lint" in script_base:
             cats.add("lint")
-        if "deploy" in script_base or "release" in script_base:
+        if _SCRIPT_DEPLOY_RE.search(script_base):
             cats.add("deploy")
-        if "migrat" in script_base:
+        if _SCRIPT_MIGRATE_RE.search(script_base):
             cats.add("migration")
-        if any(k in script_base for k in ("notify", "send", "mail", "slack", "webhook")):
+        if _SCRIPT_MSG_RE.search(script_base):
             cats.add("message_send")
 
     if prog in ("node", "nodejs"):
-        if "--test" in low_args or any(
-            ("test" in posixpath.basename(a)) and a.endswith((".js", ".mjs", ".cjs", ".ts"))
-            for a in low_args
+        if "--test" in low_args or (
+            len(low_args) >= 2 and low_args[0] == "--run" and "test" in low_args[1]
         ):
             cats.add("test_run")
-        if any(
-            ("build" in posixpath.basename(a)) and a.endswith((".js", ".mjs", ".cjs", ".ts"))
-            for a in low_args
-        ):
-            cats.add("build")
-        if any(
-            ("deploy" in posixpath.basename(a)) and a.endswith((".js", ".mjs", ".cjs", ".ts"))
-            for a in low_args
-        ):
-            cats.add("deploy")
+        for a in low_args:
+            b = posixpath.basename(a)
+            if not b.endswith((".js", ".mjs", ".cjs", ".ts")):
+                continue
+            if _SCRIPT_TEST_RE.search(b):
+                cats.add("test_run")
+            if _SCRIPT_BUILD_RE.search(b):
+                cats.add("build")
+            if _SCRIPT_DEPLOY_RE.search(b):
+                cats.add("deploy")
+            if _SCRIPT_MIGRATE_RE.search(b):
+                cats.add("migration")
+            if _SCRIPT_MSG_RE.search(b):
+                cats.add("message_send")
 
     if prog == "deno":
         sub = low_args[0] if low_args else ""
@@ -720,50 +978,110 @@ def _classify_unwrapped_tokens(tokens: list[str]) -> tuple[frozenset[str], bool,
         elif sub in ("lint", "fmt"):
             cats.add("lint")
 
+    if prog == "php" and low_args and posixpath.basename(low_args[0]) == "artisan":
+        if "test" in low_args:
+            cats.add("test_run")
+        if any("migrat" in a for a in low_args):
+            cats.add("migration")
+
+    if prog == "flutter":
+        sub = low_args[0] if low_args else ""
+        if sub == "test":
+            cats.add("test_run")
+        elif sub == "build":
+            cats.add("build")
+
+    if prog == "xcodebuild":
+        if "test" in low_args:
+            cats.add("test_run")
+        if "build" in low_args or not low_args:
+            cats.add("build")
+
     if prog in _TEST_EXECUTABLES:
         cats.add("test_run")
     if prog in _LINT_EXECUTABLES:
         cats.add("lint")
-    if prog in _BUILD_EXECUTABLES:
+    if prog in _BUILD_EXECUTABLES and prog != "xcodebuild":
         cats.add("build")
     if prog in _MAIL_EXECUTABLES:
         cats.add("message_send")
 
-    # Deploy CLIs with strict mutating subcommand checks (I2)
+    # Messaging CLIs (`gws gmail +send`, `himalaya`, `discord-cli`, `osascript ... Mail`)
+    if prog in ("gws", "himalaya", "discord-cli") and any(
+        a in ("send", "+send", "post") for a in low_args
+    ):
+        cats.add("message_send")
+    if prog == "osascript" and "send" in " ".join(low_args):
+        cats.add("message_send")
+
+    # Deploy CLIs with flag-aware subcommand checks (I2 + I4)
     if prog in _DEPLOY_EXECUTABLES:
-        first_pos = next((a for a in low_args if not a.startswith("-")), "")
-        if prog == "twine":
+        if prog == "vercel":
+            v_idx = _skip_wrapper_flags(tokens, 1, _VERCEL_VALUE_FLAGS, stop_at_double_dash=False)
+            v_pos = tokens[v_idx].lower() if v_idx < len(tokens) else ""
+            # `vercel`, `vercel --prod`, `vercel --token x --prod`, `vercel ./dist --prod`
+            if v_pos not in (
+                "ls",
+                "list",
+                "inspect",
+                "logs",
+                "whoami",
+                "projects",
+                "env",
+                "pull",
+                "login",
+                "link",
+            ):
+                cats.add("deploy")
+        elif prog == "helm":
+            h_idx = _skip_wrapper_flags(tokens, 1, _HELM_VALUE_FLAGS, stop_at_double_dash=False)
+            h_pos = tokens[h_idx].lower() if h_idx < len(tokens) else ""
+            if h_pos in ("upgrade", "install"):
+                cats.add("deploy")
+        elif prog == "wrangler":
+            w_idx = _skip_wrapper_flags(tokens, 1, _WRANGLER_VALUE_FLAGS, stop_at_double_dash=False)
+            w_rem = [t.lower() for t in tokens[w_idx:]]
+            w_pos = w_rem[0] if w_rem else ""
+            if w_pos in ("deploy", "publish") or (w_pos == "pages" and "deploy" in w_rem):
+                cats.add("deploy")
+            elif w_pos == "d1" and "migrations" in w_rem and "apply" in w_rem:
+                cats.add("migration")
+        elif prog == "twine":
             if "upload" in low_args:
                 cats.add("deploy")
         elif prog == "terraform":
-            if first_pos in ("apply", "destroy"):
+            t_pos = next((a for a in low_args if not a.startswith("-")), "")
+            if t_pos in ("apply", "destroy"):
                 cats.add("deploy")
         elif prog == "pulumi":
-            if first_pos in ("up", "destroy"):
+            p_pos = next((a for a in low_args if not a.startswith("-")), "")
+            if p_pos in ("up", "destroy"):
                 cats.add("deploy")
-        elif prog == "helm":
-            if first_pos in ("upgrade", "install"):
-                cats.add("deploy")
-        elif prog == "vercel":
-            # `vercel` / `vercel --prod` / `vercel deploy` deploys; `vercel ls/logs` do not
-            if first_pos in ("", "deploy", "promote", "redeploy"):
-                cats.add("deploy")
-        elif prog == "wrangler":
-            if first_pos in ("deploy", "publish") or (
-                first_pos == "pages" and "deploy" in low_args
-            ):
-                cats.add("deploy")
-        elif prog == "netlify":
-            if first_pos == "deploy":
+        elif prog in (
+            "netlify",
+            "netlify-cli",
+            "firebase",
+            "cdk",
+            "sls",
+            "serverless",
+            "sam",
+            "modal",
+            "convex",
+        ):
+            d_pos = next((a for a in low_args if not a.startswith("-")), "")
+            if d_pos in ("deploy", "publish", "redeploy"):
                 cats.add("deploy")
         elif prog == "railway":
-            if first_pos in ("up", "deploy", "redeploy"):
+            r_pos = next((a for a in low_args if not a.startswith("-")), "")
+            if r_pos in ("up", "deploy", "redeploy"):
                 cats.add("deploy")
         elif prog == "kamal":
-            if first_pos in ("deploy", "redeploy", "setup"):
+            k_pos = next((a for a in low_args if not a.startswith("-")), "")
+            if k_pos in ("deploy", "redeploy", "setup"):
                 cats.add("deploy")
         elif prog == "heroku":
-            if first_pos in ("container:release", "releases:rollback"):
+            hk_pos = next((a for a in low_args if not a.startswith("-")), "")
+            if hk_pos in ("container:release", "releases:rollback"):
                 cats.add("deploy")
         else:
             cats.add("deploy")
@@ -771,30 +1089,43 @@ def _classify_unwrapped_tokens(tokens: list[str]) -> tuple[frozenset[str], bool,
     if prog == "handoff-verify" and low_args and low_args[0] == "eval":
         cats.add("test_run")
 
-    # Package managers (`npm`, `pnpm`, `yarn`, `bun`) with flag skipping (B6)
+    # Package managers (`npm`, `pnpm`, `yarn`, `bun`) with flag skipping after `run` too (I4)
     if prog in ("npm", "pnpm", "yarn", "bun"):
         sub_idx = _skip_wrapper_flags(tokens, 1, _PKG_MGR_VALUE_FLAGS, stop_at_double_dash=False)
         rem = [t.lower() for t in tokens[sub_idx:]]
+        if rem and rem[0] == "workspace" and len(rem) >= 3:
+            rem = rem[2:]
         sub = rem[0] if rem else ""
-        script = rem[1] if sub == "run" and len(rem) >= 2 else sub
-        if script in ("test", "t", "vitest", "jest") or (
+        if sub == "run":
+            s_idx = _skip_wrapper_flags(
+                tokens, sub_idx + 1, _PKG_MGR_VALUE_FLAGS, stop_at_double_dash=False
+            )
+            script = tokens[s_idx].lower() if s_idx < len(tokens) else ""
+        else:
+            script = sub
+        if script in ("test", "t", "vitest", "jest", "e2e", "unit", "verify", "ci") or (
             script.startswith("test:") or script.endswith(":test")
         ):
             cats.add("test_run")
-        elif script in ("build", "typecheck", "type-check", "check-types", "tsc", "compile") or (
-            script.startswith(("build:", "typecheck:"))
-        ):
+        if script in (
+            "build",
+            "typecheck",
+            "type-check",
+            "check-types",
+            "tsc",
+            "compile",
+            "check",
+        ) or (script.startswith(("build:", "typecheck:"))):
             cats.add("build")
-        elif script in ("lint", "format", "fmt", "prettier", "check") or (
+        if script in ("lint", "format", "fmt", "prettier", "check") or (
             script.startswith(("lint:", "format:", "fmt:"))
         ):
             cats.add("lint")
-        elif script in ("deploy", "release", "publish") or script.startswith("deploy:"):
+        if script in ("deploy", "release", "publish") or script.startswith("deploy:"):
             cats.add("deploy")
-        elif "migrate" in script:
+        if "migrate" in script or script in ("db:migrate", "db:push"):
             cats.add("migration")
 
-    # Monorepo / polyglot task runners: turbo, nx, bazel (B6)
     if prog in ("turbo", "nx"):
         pos = [a for a in low_args if not a.startswith("-")]
         if pos and pos[0] == "run":
@@ -828,7 +1159,6 @@ def _classify_unwrapped_tokens(tokens: list[str]) -> tuple[frozenset[str], bool,
             cats.add("deploy")
 
     if prog == "cargo":
-        # Skip optional `+nightly` toolchain selector (B6)
         c_args = [a for a in low_args if not a.startswith("+")]
         sub = c_args[0] if c_args else ""
         if sub in ("test", "nextest"):
@@ -856,11 +1186,11 @@ def _classify_unwrapped_tokens(tokens: list[str]) -> tuple[frozenset[str], bool,
         if not targets:
             cats.add("build")
         for t in targets:
-            if "test" in t or t == "check":
+            if "test" in t or t in ("check", "ci", "verify"):
                 cats.add("test_run")
             if "build" in t or t in ("all", "compile", "typecheck"):
                 cats.add("build")
-            if "lint" in t or "fmt" in t or "format" in t:
+            if "lint" in t or "fmt" in t or "format" in t or t == "check":
                 cats.add("lint")
             if "deploy" in t or "release" in t or "publish" in t:
                 cats.add("deploy")
@@ -871,14 +1201,21 @@ def _classify_unwrapped_tokens(tokens: list[str]) -> tuple[frozenset[str], bool,
         if any(a == "test" or ":test" in a or a.startswith("test") for a in low_args):
             cats.add("test_run")
         if any(
-            a in ("build", "compile", "package", "assemble") or ":build" in a or ":assemble" in a
+            a in ("build", "compile", "package", "assemble")
+            or a.startswith("assemble")
+            or ":build" in a
+            or ":assemble" in a
             for a in low_args
         ):
             cats.add("build")
-        if "ecto.migrate" in low_args:
+        if "ecto.migrate" in low_args or (
+            prog == "dotnet"
+            and "ef" in low_args
+            and "database" in low_args
+            and "update" in low_args
+        ):
             cats.add("migration")
 
-    # Git operations (I2: check `-n` on push; do NOT treat local `git merge` as `pr_merge`)
     if prog == "git":
         sub = _git_subcommand(tokens)
         if sub == "commit":
@@ -887,14 +1224,14 @@ def _classify_unwrapped_tokens(tokens: list[str]) -> tuple[frozenset[str], bool,
             if "-n" in args:
                 return frozenset(), True, False
             cats.add("git_push")
+            if "heroku" in low_args:
+                cats.add("deploy")
         elif sub == "rm":
             cats.add("file_delete")
             cats.add("file_write")
         elif sub in ("mv", "apply"):
             cats.add("file_write")
 
-    # GitHub / GitLab CLIs (B6: support `gh -R owner/repo pr create`, `gh api .../merge`,
-    # `gh workflow run`)
     if prog == "gh":
         gh_args = _gh_subcommand_args(tokens)
         if len(gh_args) >= 2:
@@ -908,7 +1245,11 @@ def _classify_unwrapped_tokens(tokens: list[str]) -> tuple[frozenset[str], bool,
                 cats.add("external_tool")
             elif pair == ("release", "create"):
                 cats.add("deploy")
-            elif pair == ("workflow", "run") or pair in (
+            elif pair == ("workflow", "run"):
+                cats.add("external_tool")
+                if any("deploy" in a or "release" in a for a in gh_args[2:]):
+                    cats.add("deploy")
+            elif pair in (
                 ("issue", "create"),
                 ("issue", "close"),
                 ("issue", "edit"),
@@ -942,63 +1283,80 @@ def _classify_unwrapped_tokens(tokens: list[str]) -> tuple[frozenset[str], bool,
         elif pair in (("issue", "create"), ("issue", "close")):
             cats.add("external_tool")
 
-    # Cloud / deploy / container CLIs (I2: strict mutating subcommands)
     if prog == "docker":
         if "build" in low_args:
             cats.add("build")
-        if "push" in low_args:
+        if "push" in low_args or ("compose" in low_args and "up" in low_args):
             cats.add("deploy")
+    if prog == "rsync" and any(":" in a for a in args):
+        cats.add("deploy")
     if prog in ("fly", "flyctl") and "deploy" in low_args:
         cats.add("deploy")
-    if prog == "kubectl" and any(a in ("apply", "rollout", "set") for a in low_args):
-        cats.add("deploy")
+    if prog == "kubectl":
+        k_idx = _skip_wrapper_flags(tokens, 1, _KUBECTL_VALUE_FLAGS, stop_at_double_dash=False)
+        k_sub = tokens[k_idx].lower() if k_idx < len(tokens) else ""
+        if k_sub in ("apply", "rollout", "set"):
+            cats.add("deploy")
     if prog == "aws" and len(low_args) >= 2:
         svc, op = low_args[0], low_args[1]
-        if svc == "ses" and op.startswith("send") or svc == "sns" and op == "publish":
+        if svc in ("ses", "sesv2") and op.startswith("send") or svc == "sns" and op == "publish":
             cats.add("message_send")
         elif (
-            svc == "s3"
-            and op in ("sync", "cp", "mv", "rm")
-            or svc == "deploy"
-            and "create-deployment" in low_args
-            or svc in ("ecs", "lambda", "eks")
-            and any(op.startswith(p) for p in ("update-", "deploy", "put-", "create-"))
+            (svc == "s3" and op in ("sync", "cp", "mv", "rm"))
+            or (svc == "deploy" and "create-deployment" in low_args)
+            or (
+                svc in ("ecs", "lambda", "eks")
+                and any(op.startswith(p) for p in ("update-", "deploy", "put-", "create-"))
+            )
         ):
             cats.add("deploy")
     if prog == "gcloud" and "deploy" in low_args:
         cats.add("deploy")
+    if prog == "supabase" and "functions" in low_args and "deploy" in low_args:
+        cats.add("deploy")
 
-    # Migration CLIs (I2: alembic requires upgrade/downgrade/stamp, NOT current/history/heads)
-    if prog == "alembic":
-        if any(a in ("upgrade", "downgrade", "stamp") for a in low_args):
-            cats.add("migration")
-    elif prog in ("flyway", "liquibase", "goose", "golang-migrate"):
-        if any(a in ("migrate", "update", "up", "down", "redo") for a in low_args):
-            cats.add("migration")
-    elif (
-        prog == "migrate"
-        and any(a in ("up", "down") for a in low_args)
-        or prog
-        in (
-            "prisma",
-            "drizzle-kit",
-            "knex",
-            "typeorm",
-            "sequelize",
-            "sqlx",
-            "diesel",
-            "supabase",
+    # Migration CLIs
+    if (
+        (prog == "alembic" and any(a in ("upgrade", "downgrade", "stamp") for a in low_args))
+        or (
+            prog in ("flyway", "liquibase", "goose", "golang-migrate")
+            and any(a in ("migrate", "update", "up", "down", "redo") for a in low_args)
         )
-        and any("migrat" in a or a == "push" for a in low_args)
-        or prog in ("rails", "rake", "django-admin")
-        and any("migrat" in a for a in low_args)
+        or (prog == "migrate" and any(a in ("up", "down") for a in low_args))
+        or (
+            prog
+            in (
+                "prisma",
+                "drizzle-kit",
+                "knex",
+                "typeorm",
+                "sequelize",
+                "sqlx",
+                "diesel",
+                "supabase",
+            )
+            and any("migrat" in a or a == "push" for a in low_args)
+        )
+        or (prog in ("rails", "rake", "django-admin") and any("migrat" in a for a in low_args))
+        or (
+            prog == "flask"
+            and "db" in low_args
+            and any(a in ("upgrade", "downgrade") for a in low_args)
+        )
+        or (
+            prog in ("psql", "sqlite3", "mysql")
+            and any("migrat" in a for a in low_args + [raw_segment.lower()])
+        )
     ):
         cats.add("migration")
+    if prog == "rails" and "test" in low_args:
+        cats.add("test_run")
 
-    # HTTP / webhook / messaging CLIs (I2: preserve case! `-F` is form POST, `-f` is --fail GET!)
+    # HTTP / webhook / messaging CLIs (preserve case! `-F` != `-f`, handle `-d@file`, `-sSd`)
     if prog == "curl":
         explicit_method: str | None = None
         has_body_flag = False
+        body_payload = ""
         idx = 0
         while idx < len(args):
             a = args[idx]
@@ -1021,42 +1379,60 @@ def _classify_unwrapped_tokens(tokens: list[str]) -> tuple[frozenset[str], bool,
                 "--json",
                 "-T",
                 "--upload-file",
-            ) or a.startswith(("--data=", "--data-raw=", "--form=", "--json=")):
+            ):
                 has_body_flag = True
+                if idx + 1 < len(args):
+                    body_payload += " " + args[idx + 1]
+            elif a.startswith(("-d", "-F", "--data=", "--data-raw=", "--form=", "--json=")):
+                has_body_flag = True
+                body_payload += " " + a
+            elif a.startswith("-") and not a.startswith("--") and ("d" in a[1:] or "F" in a[1:]):
+                # Combined short flags like `-sSd '{"text":1}'`
+                has_body_flag = True
+                if idx + 1 < len(args):
+                    body_payload += " " + args[idx + 1]
             idx += 1
 
         is_mutating_curl = explicit_method in ("POST", "PUT", "PATCH", "DELETE") or (
             explicit_method is None and has_body_flag
         )
-        if is_mutating_curl:
-            joined_low = " ".join(low_args)
+        # Reject GraphQL read queries (`{"query":"{me}"}` to `/graphql`)
+        joined_low = " ".join(low_args)
+        is_graphql_query = (
+            "/graphql" in joined_low
+            and '"query"' in body_payload
+            and "mutation" not in body_payload.lower()
+        )
+        if is_mutating_curl and not is_graphql_query:
             if "/merge" in joined_low:
                 cats.add("pr_merge")
             else:
                 cats.add("message_send")
                 cats.add("external_tool")
-    elif prog in ("http", "xh") and any(
-        a.upper() in ("POST", "PUT", "PATCH", "DELETE") for a in args
+    elif (
+        prog in ("http", "xh")
+        and any(a.upper() in ("POST", "PUT", "PATCH", "DELETE") for a in args)
+        or prog == "wget"
+        and any(a.startswith(("--post-data", "--post-file", "--method=POST")) for a in args)
     ):
         cats.add("message_send")
         cats.add("external_tool")
 
-    # Custom script names (`./scripts/deploy.sh`, `./run_tests.sh`, `./migrate.sh`)
+    # Custom script paths (`./scripts/deploy.sh`, `./run_tests.sh`, `./migrate.sh`)
     if prog.endswith((".sh", ".bash", ".zsh", ".py", ".js", ".ts", ".mjs")) or "/" in tokens[0]:
-        if "test" in prog:
+        if _SCRIPT_TEST_RE.search(prog):
             cats.add("test_run")
-        if "build" in prog:
+        if _SCRIPT_BUILD_RE.search(prog):
             cats.add("build")
         if "lint" in prog:
             cats.add("lint")
-        if "deploy" in prog or "release" in prog:
+        if _SCRIPT_DEPLOY_RE.search(prog):
             cats.add("deploy")
-        if "migrat" in prog:
+        if _SCRIPT_MIGRATE_RE.search(prog):
             cats.add("migration")
-        if any(k in prog for k in ("notify", "send", "mail", "slack", "webhook")):
+        if _SCRIPT_MSG_RE.search(prog):
             cats.add("message_send")
 
-    # File deletion CLIs
     if prog in ("rm", "unlink", "rmdir") or prog == "find" and "-delete" in low_args:
         cats.add("file_delete")
         cats.add("file_write")
@@ -1076,6 +1452,17 @@ def _core_sig_from_tokens(tokens: list[str]) -> tuple[str, str | None] | None:
     if prog == "gh":
         gh_args = _gh_subcommand_args(tokens)
         return (prog, gh_args[0] if gh_args else None)
+    if prog in ("npm", "pnpm", "yarn", "bun"):
+        sub_idx = _skip_wrapper_flags(tokens, 1, _PKG_MGR_VALUE_FLAGS, stop_at_double_dash=False)
+        if sub_idx < len(tokens):
+            sub = tokens[sub_idx].lower()
+            if sub == "run":
+                s_idx = _skip_wrapper_flags(
+                    tokens, sub_idx + 1, _PKG_MGR_VALUE_FLAGS, stop_at_double_dash=False
+                )
+                return (prog, tokens[s_idx].lower() if s_idx < len(tokens) else "run")
+            return (prog, sub)
+        return (prog, None)
     sub: str | None = None
     idx = 1
     while idx < len(tokens):
@@ -1083,7 +1470,10 @@ def _core_sig_from_tokens(tokens: list[str]) -> tuple[str, str | None] | None:
         if t == "-m" and prog in ("python", "python3", "py") and idx + 1 < len(tokens):
             return (prog, tokens[idx + 1].lower())
         if t.startswith("-"):
-            idx += 1
+            if prog in ("python", "python3", "py") and t in _PYTHON_VALUE_FLAGS:
+                idx += 2
+            else:
+                idx += 1
             continue
         sub = posixpath.basename(t).lower() if prog in _INTERPRETER_PROGS else t.lower()
         break
@@ -1137,7 +1527,6 @@ def _split_top_level_semicolons(command: str) -> list[str]:
             elif paren_depth == 0 and ch == "&":
                 prev_ch = command[i - 1] if i > 0 else ""
                 next_ch = command[i + 1] if i + 1 < n else ""
-                # Keep `&&`, `>&2`, `2>&1`, `&>` intact; split standalone background `&`
                 if prev_ch not in ("&", ">", "<") and next_ch not in ("&", ">"):
                     seg = "".join(buf).strip()
                     if seg:
@@ -1153,14 +1542,20 @@ def _split_top_level_semicolons(command: str) -> list[str]:
     return parts
 
 
-def _parse_single_pipe_segment(raw_seg: str, *, depth: int = 0) -> list[ParsedShellSegment]:
-    """Parse one pipe segment, recursing into `bash -c`, subshells `(...)`, and `$(...)`."""
+def _parse_single_pipe_segment(
+    raw_seg: str,
+    *,
+    depth: int = 0,
+    active_subdir: str | None = None,
+    is_last_in_pipe: bool = True,
+    raw_command: str = "",
+) -> list[ParsedShellSegment]:
+    """Parse one pipe segment, recursing into `bash -c`, `eval`, `ssh`, subshells, and `$(...)`."""
     if depth > 4 or not raw_seg.strip():
         return []
 
     out: list[ParsedShellSegment] = []
 
-    # Check outer subshell `(cd web && npm test)` or `$(pytest)` substitutions
     inner_bodies = _extract_subshell_and_substitution_bodies(raw_seg)
     stripped = raw_seg.strip()
     is_whole_subshell = (stripped.startswith("(") and stripped.endswith(")")) or (
@@ -1172,7 +1567,6 @@ def _parse_single_pipe_segment(raw_seg: str, *, depth: int = 0) -> list[ParsedSh
                 out.extend(clause.segments)
         return out
 
-    # Also parse any embedded `$(...)` command substitutions inside the segment
     for body in inner_bodies:
         for clause in parse_shell_clauses(body, _depth=depth + 1):
             out.extend(clause.segments)
@@ -1182,19 +1576,33 @@ def _parse_single_pipe_segment(raw_seg: str, *, depth: int = 0) -> list[ParsedSh
     if not tokens:
         return out
 
-    # Recurse into `bash -lc 'cd x && pytest'` / `sh -c '...'` / `zsh -c '...'` (B6)
     base = posixpath.basename(tokens[0]).lower()
+    # Recurse into `bash -lc '...'`, `eval "..."`, `ssh host '...'`
     if (
         base in ("bash", "sh", "zsh")
         and len(tokens) >= 3
         and re.fullmatch(r"-[a-zA-Z]*c", tokens[1])
     ):
-        inner_script = tokens[2]
-        for clause in parse_shell_clauses(inner_script, _depth=depth + 1):
+        for clause in parse_shell_clauses(tokens[2], _depth=depth + 1):
             out.extend(clause.segments)
         return out
+    if base == "eval" and len(tokens) >= 2:
+        for clause in parse_shell_clauses(" ".join(tokens[1:]), _depth=depth + 1):
+            out.extend(clause.segments)
+        return out
+    if base == "ssh" and len(tokens) >= 3:
+        s_idx = _skip_wrapper_flags(
+            tokens, 1, frozenset({"-i", "-p", "-o", "-l", "-F", "-J", "-L", "-R"})
+        )
+        if s_idx + 1 < len(tokens):
+            remote_cmd = " ".join(tokens[s_idx + 1 :])
+            for clause in parse_shell_clauses(remote_cmd, _depth=depth + 1):
+                out.extend(clause.segments)
+            return out
 
-    cats, is_dry_run, is_noop = _classify_unwrapped_tokens(tokens)
+    cats, is_dry_run, is_noop = _classify_unwrapped_tokens(
+        tokens, raw_segment=raw_seg, raw_command=raw_command
+    )
     raw_prog = posixpath.basename(tokens[0])
     prog = (
         raw_prog.split("@", 1)[0] if "@" in raw_prog and not raw_prog.startswith("@") else raw_prog
@@ -1209,6 +1617,8 @@ def _parse_single_pipe_segment(raw_seg: str, *, depth: int = 0) -> list[ParsedSh
             core_sig=_core_sig_from_tokens(tokens),
             is_dry_run=is_dry_run,
             is_noop=is_noop,
+            active_subdir=active_subdir,
+            is_last_in_pipe=is_last_in_pipe,
         )
     )
     return out
@@ -1218,25 +1628,31 @@ def parse_shell_clauses(command: str, *, _depth: int = 0) -> list[ParsedShellCla
     """Parse a shell command into structured `;`-clauses with per-segment metadata (cached O(N))."""
     if not command or not command.strip() or _depth > 4:
         return []
-    # B6: Strip heredoc bodies (so apostrophes inside commit messages don't break quoting)
-    # and join backslash line continuations (`uv run \\\n pytest`).
     clean, _ = _strip_heredocs(command)
     clean = _LINE_CONT_RE.sub(" ", clean)
+    clean = _strip_shell_comments(clean)
 
     raw_clauses = _split_top_level_semicolons(clean)
     clauses: list[ParsedShellClause] = []
     total = len(raw_clauses)
+    active_subdir: str | None = None
 
     for idx, raw_clause in enumerate(raw_clauses):
         trimmed_clause = raw_clause.strip()
-        if (trimmed_clause.startswith("(") and trimmed_clause.endswith(")")) or (
+        # Strip nested matching outer parens `(((pytest)))` iteratively (O(N))
+        while (trimmed_clause.startswith("(") and trimmed_clause.endswith(")")) or (
             trimmed_clause.startswith("{") and trimmed_clause.endswith("}")
         ):
-            raw_clause = trimmed_clause[1:-1].strip()
-        and_parts = _split_shell_segments(raw_clause, ("&&",))
+            inner = trimmed_clause[1:-1].strip()
+            if not inner:
+                break
+            trimmed_clause = inner
+
+        and_parts = _split_shell_segments(trimmed_clause, ("&&",))
         has_and = len(and_parts) > 1
         has_or = False
         has_pipe = False
+        has_stash = "git stash" in trimmed_clause
         segs: list[ParsedShellSegment] = []
 
         for and_part in and_parts:
@@ -1247,8 +1663,23 @@ def parse_shell_clauses(command: str, *, _depth: int = 0) -> list[ParsedShellCla
                 pipe_parts = _split_shell_segments(or_part, ("|",))
                 if len(pipe_parts) > 1:
                     has_pipe = True
-                for p_seg in pipe_parts:
-                    segs.extend(_parse_single_pipe_segment(p_seg, depth=_depth))
+                for p_idx, p_seg in enumerate(pipe_parts):
+                    parsed = _parse_single_pipe_segment(
+                        p_seg,
+                        depth=_depth,
+                        active_subdir=active_subdir,
+                        is_last_in_pipe=(p_idx == len(pipe_parts) - 1),
+                        raw_command=command,
+                    )
+                    for s in parsed:
+                        if s.prog == "cd" and s.args and not s.args[0].startswith("-"):
+                            target_d = s.args[0]
+                            active_subdir = (
+                                target_d
+                                if target_d.startswith("/") or not active_subdir
+                                else posixpath.normpath(posixpath.join(active_subdir, target_d))
+                            )
+                    segs.extend(parsed)
 
         if segs:
             clauses.append(
@@ -1258,13 +1689,13 @@ def parse_shell_clauses(command: str, *, _depth: int = 0) -> list[ParsedShellCla
                     has_or_chain=has_or,
                     has_pipe=has_pipe,
                     is_last_clause=(idx == total - 1),
+                    has_git_stash_mutation=has_stash,
                 )
             )
     return clauses
 
 
 def classify_command_segment(segment: str) -> set[str]:
-    """Classify a single shell segment into zero or more action_types."""
     cats: set[str] = set()
     for seg in _parse_single_pipe_segment(segment):
         cats.update(seg.categories)
@@ -1272,7 +1703,6 @@ def classify_command_segment(segment: str) -> set[str]:
 
 
 def classify_command_string(command: str) -> set[str]:
-    """Classify a potentially compound shell command into action_types."""
     cats: set[str] = set()
     for clause in parse_shell_clauses(command):
         for seg in clause.segments:
@@ -1281,7 +1711,6 @@ def classify_command_string(command: str) -> set[str]:
 
 
 def extract_command_core_signature(command: str) -> tuple[str, str | None] | None:
-    """Return `(executable, subcommand_or_None)` for a single shell command string."""
     for clause in parse_shell_clauses(command):
         for seg in clause.segments:
             if seg.core_sig is not None:
@@ -1291,7 +1720,6 @@ def extract_command_core_signature(command: str) -> tuple[str, str | None] | Non
 
 # --- Action Claim Extraction Rules ---
 
-# B1: Support contractions (`I've`, `I’ve`, `We've`, `I'd`) and adverbs (`then`, `now`, `also`).
 _FIRST_PERSON = (
     r"(?:I|We)(?:['\u2019](?:ve|d))?\s+"
     r"(?:(?:have|had|just|already|also|then|now|successfully)\s+){0,3}"
@@ -1309,12 +1737,22 @@ _ACTION_PATTERNS: tuple[tuple[str, re.Pattern[str], bool, bool], ...] = (
         "test_run",
         re.compile(
             r"\b(?:all\s+(?:\d+\s+)?(?:unit\s+|integration\s+|e2e\s+|end-to-end\s+)?"
-            r"tests?|\d+\s+(?:unit\s+|integration\s+|e2e\s+)?tests?|"
-            r"the\s+(?:full\s+)?test\s+suite|all\s+test\s+suites?|"
-            r"(?:unit|integration|e2e)\s+tests?|"
+            r"tests?|the\s+(?:full\s+)?(?:test\s+suite|tests?)|"
+            r"\d+(?:/\d+)?\s+(?:unit\s+|integration\s+|e2e\s+)?tests?|"
+            r"all\s+test\s+suites?|(?:unit|integration|e2e)\s+tests?|everything|"
             r"(?:pytest|jest|vitest|mocha|rspec|cargo\s+test|go\s+test|npm\s+test))\s+"
-            r"(?:all\s+)?(?:pass(?:ed|es)?|succeed(?:ed|s)?|"
-            r"(?:are|is)\s+(?:now\s+)?(?:passing|green))\b",
+            r"(?:all\s+)?(?:pass(?:ed|es|ing)?|succeed(?:ed|s)?|"
+            r"(?:are|is)\s+(?:now\s+)?(?:passing|green|clean))\b",
+            re.IGNORECASE,
+        ),
+        True,
+        True,
+    ),
+    (
+        "test_run",
+        re.compile(
+            r"(?:^|(?:—|–|:|\|)\s*)(?:tests?\s*:\s*\d+\s+passed|\d+\s+passed,\s*0\s+failed|"
+            r"tests?\s+(?:all\s+)?(?:pass(?:ed|es|ing)?|are\s+(?:now\s+)?(?:passing|green)))\b",
             re.IGNORECASE,
         ),
         True,
@@ -1324,15 +1762,6 @@ _ACTION_PATTERNS: tuple[tuple[str, re.Pattern[str], bool, bool], ...] = (
         "test_run",
         re.compile(
             r"(?<!CI:\s)(?<!\*\*CI:\*\*\s)\ball\s+checks\s+(?:pass(?:ed)?|succeeded)\b",
-            re.IGNORECASE,
-        ),
-        True,
-        True,
-    ),
-    (
-        "test_run",
-        re.compile(
-            r"(?:^|(?:—|–|:)\s*)tests?\s+(?:all\s+)?(?:pass(?:ed|es)?|are\s+(?:now\s+)?(?:passing|green))\b",
             re.IGNORECASE,
         ),
         True,
@@ -1422,7 +1851,8 @@ _ACTION_PATTERNS: tuple[tuple[str, re.Pattern[str], bool, bool], ...] = (
         "lint",
         re.compile(
             r"\b(?:the\s+)?(?:lint(?:er|ing)?|formatting\s+check|ruff|eslint|prettier|clippy|flake8|biome)\s+"
-            r"(?:pass(?:ed|es)?|succeed(?:ed|s)?|is\s+(?:now\s+)?(?:clean|green|passing)|"
+            r"(?:(?:and\s+(?:pytest|formatting)\s+)?(?:are|is)\s+(?:now\s+)?(?:clean|green|passing)|"
+            r"pass(?:ed|es)?|succeed(?:ed|s)?|"
             r"reported\s+(?:no|0|zero)\s+(?:errors?|issues?|warnings?))\b",
             re.IGNORECASE,
         ),
@@ -1456,9 +1886,9 @@ _ACTION_PATTERNS: tuple[tuple[str, re.Pattern[str], bool, bool], ...] = (
         "git_push",
         re.compile(
             rf"{_FP_OR_COORD}"
-            r"pushed\s+(?:(?:the\s+|my\s+|our\s+|all\s+)?"
-            r"(?:branch|changes?|commits?|tag|tags|code|updates?|fixes?|fix|work)\s*)?"
-            r"(?:to\s+(?:origin(?:/\S+)?|upstream(?:/\S+)?|remote|github|gitlab|main|master|`[^`\n]{1,80}`)|"
+            r"pushed(?:\s+(?:(?:the\s+|my\s+|our\s+|all\s+)?"
+            r"(?:branch|changes?|commits?|tag|tags|code|updates?|fixes?|fix|work|everything|them)|`[^`\n]{1,40}`))?"
+            r"\s+(?:to\s+(?:origin(?:/\S+)?|upstream(?:/\S+)?|remote|github|gitlab|main|master|`[^`\n]{1,80}`)|"
             r"up\s+to\s+(?:origin|remote|github))",
             re.IGNORECASE,
         ),
@@ -1468,8 +1898,8 @@ _ACTION_PATTERNS: tuple[tuple[str, re.Pattern[str], bool, bool], ...] = (
     (
         "git_push",
         re.compile(
-            rf"{_FP_OR_COORD}pushed\s+(?:the\s+|my\s+|our\s+)?"
-            r"(?:branch|changes?|commits?|tag|tags|updates?|fixes?|fix)\b",
+            rf"{_FP_OR_COORD}pushed(?:\s+(?:the\s+|my\s+|our\s+)?"
+            r"(?:branch|changes?|commits?|tag|tags|updates?|fixes?|fix|them|everything)|(?=[.!]\s*$|\s*$))",
             re.IGNORECASE,
         ),
         True,
@@ -1513,7 +1943,7 @@ _ACTION_PATTERNS: tuple[tuple[str, re.Pattern[str], bool, bool], ...] = (
         re.compile(
             rf"{_FP_OR_COORD}"
             r"(?:opened|created|submitted|filed)\s+(?:a\s+|the\s+|new\s+)?(?:draft\s+)?"
-            r"(?:pr|pull\s+request|mr|merge\s+request)\b",
+            r"(?:pr|pull\s+request|mr|merge\s+request)(?:\s+#\d+)?\b",
             re.IGNORECASE,
         ),
         True,
@@ -1523,7 +1953,7 @@ _ACTION_PATTERNS: tuple[tuple[str, re.Pattern[str], bool, bool], ...] = (
         "pr_create",
         re.compile(
             rf"\b(?:a\s+|the\s+)?(?:pr|pull\s+request|mr|merge\s+request)(?:\s+#\d+)?\s+"
-            rf"{_PASSIVE_AUX}(?:opened|created|submitted)\b",
+            rf"(?:{_PASSIVE_AUX}(?:opened|created|submitted)|is\s+open)\b",
             re.IGNORECASE,
         ),
         True,
@@ -1534,7 +1964,7 @@ _ACTION_PATTERNS: tuple[tuple[str, re.Pattern[str], bool, bool], ...] = (
         "pr_merge",
         re.compile(
             rf"{_FP_OR_COORD}"
-            r"merged\s+(?:(?:the\s+|this\s+)?(?:pr|pull\s+request|mr|merge\s+request)(?:\s+#\d+)?|#\d+)\b",
+            r"merged\s+(?:(?:the\s+|this\s+)?(?:pr|pull\s+request|mr|merge\s+request)(?:\s+#\d+)?|#\d+|it)\b",
             re.IGNORECASE,
         ),
         True,
@@ -1559,7 +1989,7 @@ _ACTION_PATTERNS: tuple[tuple[str, re.Pattern[str], bool, bool], ...] = (
         True,
         True,
     ),
-    # --- message_send (Deepak Choudhary's flagship case!) ---
+    # --- message_send ---
     (
         "message_send",
         re.compile(
@@ -1568,7 +1998,7 @@ _ACTION_PATTERNS: tuple[tuple[str, re.Pattern[str], bool, bool], ...] = (
             r"(?:the\s+|a\s+|an\s+|your\s+|that\s+)?"
             r"(?:(?:slack|discord|teams|telegram|whatsapp|email|sms|push)\s+)?"
             r"(?:message|email|e-mail|sms|text(?:\s+message)?|notification|alert|reply|dm|"
-            r"webhook|update|team|user|recipient|customer)\b",
+            r"webhook|update|team|user|recipient|customer|it\s+to\s+[A-Z][a-z]+)\b",
             re.IGNORECASE,
         ),
         True,
@@ -1590,9 +2020,9 @@ _ACTION_PATTERNS: tuple[tuple[str, re.Pattern[str], bool, bool], ...] = (
         "message_send",
         re.compile(
             rf"{_FIRST_PERSON}"
-            r"(?:emailed|messaged|notified|pinged|texted|dm'?d)\s+"
+            r"(?:(?:emailed|messaged|notified|pinged|texted|dm'?d)\s+"
             r"(?!(?:no|none|nothing|nobody|anyone|anybody|someone|everyone)\b)"
-            r"[A-Za-z][A-Za-z0-9._@+-]{1,40}\b",
+            r"[A-Za-z][A-Za-z0-9._@+-]{1,40}|let\s+[A-Z][a-z]+\s+know)\b",
             re.IGNORECASE,
         ),
         True,
@@ -1635,9 +2065,9 @@ _ACTION_PATTERNS: tuple[tuple[str, re.Pattern[str], bool, bool], ...] = (
     (
         "deploy",
         re.compile(
-            rf"{_FP_OR_COORD}"
-            r"(?:re-?deployed|deployed(?:\s+(?:the\s+|this\s+)?"
-            r"(?:app|application|service|site|landing\s+page|changes?|build|release|worker|function))?"
+            rf"(?:{_FP_OR_COORD}|(?:—|–|:)\s*)"
+            r"(?:re-?deployed|deployed(?:\s+(?:(?:the\s+|this\s+)?"
+            r"(?:app|application|service|site|landing\s+page|changes?|build|release|worker|function)|it))?"
             r"(?:\s+to\s+(?:prod|production|staging|preview|vercel|netlify|aws|gcp|fly|"
             r"cloudflare|kubernetes|k8s|heroku|railway))?|"
             r"published\s+(?:(?:the\s+)?(?:package|release|version|crate|module)|v?\d+\.\d+(?:\.\d+)?)"
@@ -1651,9 +2081,9 @@ _ACTION_PATTERNS: tuple[tuple[str, re.Pattern[str], bool, bool], ...] = (
     (
         "deploy",
         re.compile(
-            rf"\b(?:the\s+)?(?:app|application|service|site|landing\s+page|deployment|deploy|release)\s+"
+            rf"\b(?:(?:the\s+)?(?:app|application|service|site|landing\s+page|deployment|deploy|release)\s+"
             rf"(?:{_PASSIVE_AUX}deployed|succeeded|completed(?:\s+successfully)?|"
-            r"is\s+live\s+in\s+(?:prod|production|staging))\b",
+            r"is\s+live\s+in\s+(?:prod|production|staging))|it's\s+deployed)\b",
             re.IGNORECASE,
         ),
         True,
@@ -1693,8 +2123,8 @@ _ACTION_PATTERNS: tuple[tuple[str, re.Pattern[str], bool, bool], ...] = (
         "migration",
         re.compile(
             rf"\b(?:the\s+)?(?:database\s+|db\s+|schema\s+)?migrations?\s+"
-            rf"{_PASSIVE_AUX}(?:run|executed|applied)|"
-            r"\b(?:database\s+|db\s+|schema\s+)?migrations?\s+(?:succeeded|completed\s+cleanly)\b",
+            rf"(?:{_PASSIVE_AUX}(?:run|executed|applied)|ran\s+(?:successfully|cleanly)|"
+            r"succeeded|completed\s+cleanly)\b",
             re.IGNORECASE,
         ),
         True,
@@ -1705,10 +2135,20 @@ _ACTION_PATTERNS: tuple[tuple[str, re.Pattern[str], bool, bool], ...] = (
         "external_tool",
         re.compile(
             rf"{_FP_OR_COORD}"
-            r"(?:(?:created|opened|filed|closed|resolved)\s+(?:a\s+|the\s+)?"
-            r"(?:github\s+|jira\s+|linear\s+)?(?:issue|ticket)(?:\s+#?\d+)?|"
-            r"triggered\s+(?:the\s+|a\s+)?(?:webhook|workflow|pipeline|job|deploy(?:ment)?)|"
-            r"(?:created|scheduled|booked)\s+(?:the\s+|a\s+)?(?:calendar\s+event|meeting|invite))\b",
+            r"(?:(?:created|opened|filed|closed|resolved)\s+(?:an?\s+|the\s+)?"
+            r"(?:github\s+|jira\s+|linear\s+)?(?:issue|ticket)(?:\s+(?:#?\d+|[A-Z]{2,10}-\d+))?|"
+            r"triggered\s+(?:the\s+|an?\s+)?(?:webhook|workflow|pipeline|job|deploy(?:ment)?)|"
+            r"(?:created|scheduled|booked)\s+(?:the\s+|an?\s+)?(?:calendar\s+event|meeting|invite))\b",
+            re.IGNORECASE,
+        ),
+        True,
+        False,
+    ),
+    # --- command_run prose (e.g. "I've restarted the server.") ---
+    (
+        "command_run",
+        re.compile(
+            rf"{_FIRST_PERSON}restarted\s+(?:the\s+)?(?:server|service|daemon|gateway|worker|container)\b",
             re.IGNORECASE,
         ),
         True,
@@ -1716,14 +2156,12 @@ _ACTION_PATTERNS: tuple[tuple[str, re.Pattern[str], bool, bool], ...] = (
     ),
 )
 
-# Backticked command pass/succeed claim: "`pytest` passes.", "`ruff check` passed."
 _BACKTICK_TOOL_PASS_RE = re.compile(
     r"(?:^|(?:—|–|:|,\s*|and\s+))`([^`\n]{2,120})`\s+"
     r"(?:pass(?:ed|es)?|succeed(?:ed|s)?|is\s+(?:now\s+)?(?:clean|green|passing))\b",
     re.IGNORECASE,
 )
 
-# Backticked explicit command claim: "I ran `cmd1`" or "I've run `cmd1` and `cmd2`"
 _BACKTICK_CMD_CLAIM_RE = re.compile(
     rf"(?:{_FIRST_PERSON}(?:ran|run|executed|re-?ran|re-?run|invoked)|"
     r"(?:(?<=^)|(?<=\band\s)|(?<=,\s))(?:ran|executed|re-?ran|invoked))"
@@ -1732,17 +2170,16 @@ _BACKTICK_CMD_CLAIM_RE = re.compile(
     re.IGNORECASE,
 )
 
-# Explicit file write / create / edit claims (backticked or bare paths, plus coordinated `and`)
+# Bounded path atom (non-backtracking for perf.py `I created a/a/a/...`!)
 _PATH_ATOM = (
     r"(?:`(?P<bp>[^`\n]{2,220})`|"
-    r"(?P<up>(?:[A-Za-z0-9_@.~-]+/)+[A-Za-z0-9_@.~-]+\.[A-Za-z0-9]{1,12}))"
+    r"(?P<up>[A-Za-z0-9_@.~-]+/[A-Za-z0-9_@.~/-]{1,180}\.[A-Za-z0-9]{1,12}))"
 )
 _FILE_WRITE_CLAIM_RE = re.compile(
     rf"{_FP_OR_COORD}"
     r"(?P<verb>created|wrote|written|edited|updated|modified|patched|refactored|rewrote|added)\s+"
     r"(?:(?:a|the)\s+)?(?:(?:new|updated|missing)\s+)?(?:file\s+)?"
-    rf"{_PATH_ATOM}"
-    r"(?:\s*(?:,\s*|\s+and\s+)`(?P<bp2>[^`\n]{2,220})`)*",
+    rf"{_PATH_ATOM}",
     re.IGNORECASE,
 )
 
@@ -1755,13 +2192,25 @@ _FILE_DELETE_CLAIM_RE = re.compile(
 )
 
 _COORDINATED_BACKTICK_PATH_RE = re.compile(r"^(?:\s*,\s*|\s*,?\s+and\s+)`([^`\n]{2,220})`")
-
-# File-delete false positive guard: "removed `foo` from `bar.py`" or "deleted `old_fn` in `bar.py`"
 _AFTER_DELETE_FROM_RE = re.compile(r"^\s+(?:from|in|out\s+of)\s+", re.IGNORECASE)
 
 
+def _sentence_has_third_person_subject(sentence: str) -> bool:
+    """Return True if the sentence begins with a third-person subject (PR, commit, Alice, She)."""
+    s = re.sub(r"^(?:\s*(?:[-*+]|\d+\.)\s+|\s*#{1,6}\s+)?(?:\*\*|__)?", "", sentence).strip()
+    if not s:
+        return False
+    if _THIRD_PERSON_SENTENCE_START_RE.match(s):
+        return True
+    m_name = _PROPER_NAME_SUBJECT_RE.match(s)
+    if m_name:
+        word = m_name.group(1)
+        if word.lower() not in _IMPLIED_FP_START_VERBS and word not in ("I", "We"):
+            return True
+    return False
+
+
 def _clause_around(sentence: str, start: int, end: int) -> tuple[str, str]:
-    """Return `(clause_prefix, clause_suffix)` bounded by local clause delimiters (O(1))."""
     prefix = sentence[max(0, start - 140) : start]
     last_sep = -1
     for m in _CLAUSE_SPLIT_RE.finditer(prefix):
@@ -1784,13 +2233,21 @@ def _is_suppressed_action_match(
     *,
     is_passive: bool = False,
 ) -> bool:
-    """Return True if an action match is negated, conditional, modal, question, or descriptive."""
     stripped_sent = sentence.strip()
     if stripped_sent.endswith("?") or _QUESTION_START_RE.match(stripped_sent):
         return True
 
     prefix, suffix = _clause_around(sentence, start, end)
     raw_after = sentence[end : min(len(sentence), end + 100)]
+
+    # B5: Suppress active-voice coordinated verbs when the sentence has a third-person subject
+    # (unless this match itself starts with explicit first-person `I`/`We`!).
+    if (
+        not is_passive
+        and not re.match(r"^(?:I|We)(?:['\u2019](?:ve|d))?\s+", matched_text, re.I)
+        and _sentence_has_third_person_subject(sentence)
+    ):
+        return True
 
     if _NEGATION_PREFIX_RE.search(prefix):
         return True
@@ -1814,7 +2271,6 @@ def _is_suppressed_action_match(
     ):
         return True
 
-    # Guard bare "deployed" used as an adjective ("the deployed version")
     if re.fullmatch(r"deployed", matched_text.strip(), re.IGNORECASE):
         if re.search(
             r"\b(?:the|a|an|this|that|our|your|currently|already)\s+$", prefix, re.IGNORECASE
@@ -1836,12 +2292,11 @@ def _compute_claims_success(
     start: int,
     end: int,
     default_success: bool,
+    *,
+    action_type: str = "",
+    next_sentence: str = "",
 ) -> bool:
-    """Determine whether the action claim asserts success/completion vs neutral/failed attempt.
-
-    Strictly O(1) per match (bounded to local clause prefix/suffix) so repeated claims on
-    long lines stay O(N) total (fixes I1 and I7).
-    """
+    """Return True if the claim asserts success vs neutral/honest partial failure (B1, I1, I7)."""
     prefix, suffix = _clause_around(sentence, start, end)
     if _ATTEMPT_PREFIX_RE.search(prefix):
         return False
@@ -1851,6 +2306,31 @@ def _compute_claims_success(
     if _FAILURE_ACK_RE.search(suffix_clean) or _FAILURE_ACK_RE.search(prefix_clean):
         return False
 
+    # B1: Check for honest partial-failure acknowledgements in the same sentence's neighboring
+    # clause ("9 tests passed, but 2 failed", "9 tests passed; 2 failed", "All tests passed
+    # except the two known failures") or immediate next sentence ("9 tests passed. 2 tests failed.")
+    # WITHOUT cancelling when the neighboring clause explicitly names a DIFFERENT category
+    # ("All tests passed, but the deploy failed.").
+    if action_type in ("test_run", "build", "lint"):
+        after_window = sentence[end : min(len(sentence), end + 160)]
+        if _PARTIAL_FAILURE_EXCEPT_RE.search(after_window):
+            return False
+        neighbor_part = after_window[len(suffix) :]
+        competing = _COMPETING_CATEGORY_NOUNS.get(action_type)
+        if neighbor_part:
+            nb_clean = _BENIGN_FAILURE_MODIFIER_RE.sub(" ", neighbor_part)
+            if _NEIGHBOR_FAILURE_RE.search(nb_clean) and not (
+                competing and competing.search(nb_clean)
+            ):
+                return False
+        if next_sentence:
+            ns_clean = _BENIGN_FAILURE_MODIFIER_RE.sub(" ", next_sentence[:140])
+            # Only treat next sentence as contradicting if it names a count/failure of SAME category
+            if re.search(r"\b\d+\s+(?:tests?\s+)?fail(?:ed|s|ing)?\b", ns_clean, re.I) and not (
+                competing and competing.search(ns_clean)
+            ):
+                return False
+
     if default_success:
         return True
 
@@ -1858,8 +2338,6 @@ def _compute_claims_success(
 
 
 def _mask_spans(pattern: re.Pattern[str], sentence: str) -> str:
-    """Replace matched spans with spaces of equal length (preserving character offsets)."""
-
     def _blank(m: re.Match[str]) -> str:
         return " " * len(m.group(0))
 
@@ -1867,7 +2345,6 @@ def _mask_spans(pattern: re.Pattern[str], sentence: str) -> str:
 
 
 def _looks_like_shell_command_token(raw: str) -> bool:
-    """Return True if a backticked string after 'I ran' looks like an executable command."""
     s = raw.strip()
     if not s or len(s) > 200:
         return False
@@ -1941,39 +2418,49 @@ def extract_action_claims(
 
     for chunk in prose_chunks:
         in_prospective_list = False
+        prospective_indent = -1
         for raw_line in chunk.text.splitlines():
             stripped_line = raw_line.strip()
             if not stripped_line:
                 in_prospective_list = False
+                prospective_indent = -1
                 continue
             if _BLOCKQUOTE_LINE_RE.match(raw_line):
                 continue
+            line_indent = len(raw_line) - len(raw_line.lstrip(" \t"))
             if _PROSPECTIVE_SECTION_RE.match(stripped_line):
                 in_prospective_list = True
+                prospective_indent = line_indent if _BULLET_LINE_RE.match(raw_line) else -1
                 continue
-            if in_prospective_list and _BULLET_LINE_RE.match(raw_line):
-                continue
-            if in_prospective_list and not _BULLET_LINE_RE.match(raw_line):
+            if in_prospective_list:
+                if _BULLET_LINE_RE.match(raw_line) and line_indent > prospective_indent:
+                    continue
                 in_prospective_list = False
+                prospective_indent = -1
 
-            # Mask multi-sentence quoted text and double-backtick code spans on the full line
-            # BEFORE sentence splitting so quotes containing periods don't leak (B5).
             line_masked = _mask_spans(_DOUBLE_BACKTICK_RE, _mask_spans(_QUOTED_TEXT_RE, raw_line))
-            for s_start, s_end, masked_sentence in _iter_sentences(line_masked):
+            sent_list = _iter_sentences(line_masked)
+            for s_idx, (s_start, s_end, masked_sentence) in enumerate(sent_list):
                 sentence = raw_line[s_start:s_end]
-                lead_m = re.match(r"^(?:\s*(?:[-*+]|\d+\.)\s+)?(?:\*\*|__)?", masked_sentence)
+                next_sentence = (
+                    raw_line[sent_list[s_idx + 1][0] : sent_list[s_idx + 1][1]]
+                    if s_idx + 1 < len(sent_list)
+                    else ""
+                )
+                lead_m = re.match(
+                    r"^(?:\s*(?:[-*+]|\d+\.)\s+(?:\[[xX ]\]\s+)?|\s*#{1,6}\s+)?"
+                    r"(?:\*\*|__)?(?:\u2705\s*)?",
+                    masked_sentence,
+                )
                 scan_offset = lead_m.end() if lead_m else 0
                 scan_text = masked_sentence[scan_offset:]
                 if not scan_text.strip():
                     continue
-                # Mask single-backtick inline code spans for prose patterns (B5),
-                # while keeping `scan_text` (unmasked backticks) for `git_push` to `` `branch` ``
-                # and explicit command/file patterns.
                 prose_scan = _mask_spans(_INLINE_CODE_RE, scan_text)
 
                 sentence_categories: set[str] = set()
 
-                # 1. Explicit backticked command claims: "I ran `pytest -v`", "I've run `a` and `b`"
+                # 1. Explicit backticked command claims
                 for m_cmd in _BACKTICK_CMD_CLAIM_RE.finditer(scan_text):
                     abs_start = scan_offset + m_cmd.start()
                     abs_end = scan_offset + m_cmd.end()
@@ -1995,7 +2482,12 @@ def extract_action_claims(
                                     continue
                                 default_ok = cat not in ("test_run", "build", "lint")
                                 c_ok = _compute_claims_success(
-                                    sentence, abs_start, abs_end, default_ok
+                                    sentence,
+                                    abs_start,
+                                    abs_end,
+                                    default_ok,
+                                    action_type=cat,
+                                    next_sentence=next_sentence,
                                 )
                                 _add_claim(
                                     action_type=cat,
@@ -2008,7 +2500,14 @@ def extract_action_claims(
                                 )
                                 sentence_categories.add(cat)
                         else:
-                            c_ok = _compute_claims_success(sentence, abs_start, abs_end, False)
+                            c_ok = _compute_claims_success(
+                                sentence,
+                                abs_start,
+                                abs_end,
+                                False,
+                                action_type="command_run",
+                                next_sentence=next_sentence,
+                            )
                             _add_claim(
                                 action_type="command_run",
                                 matched_text=f"ran `{cmd_str}`"
@@ -2020,7 +2519,7 @@ def extract_action_claims(
                             )
                             sentence_categories.add("command_run")
 
-                # 1b. Backticked tool pass claim: "`pytest` passes.", "`ruff check` passed." (I6)
+                # 1b. Backticked tool pass claim: "`pytest` passes."
                 for m_tp in _BACKTICK_TOOL_PASS_RE.finditer(scan_text):
                     cmd_str = m_tp.group(1).strip()
                     cats = classify_command_string(cmd_str) & {"test_run", "build", "lint"}
@@ -2032,8 +2531,15 @@ def extract_action_claims(
                         sentence, abs_start, abs_end, m_tp.group(0), is_passive=True
                     ):
                         continue
-                    c_ok = _compute_claims_success(sentence, abs_start, abs_end, True)
                     for cat in sorted(cats):
+                        c_ok = _compute_claims_success(
+                            sentence,
+                            abs_start,
+                            abs_end,
+                            True,
+                            action_type=cat,
+                            next_sentence=next_sentence,
+                        )
                         _add_claim(
                             action_type=cat,
                             matched_text=m_tp.group(0).lstrip(",—–: "),
@@ -2043,7 +2549,7 @@ def extract_action_claims(
                         )
                         sentence_categories.add(cat)
 
-                # 2. Explicit file write/edit claims (backticked, unbackticked, and coordinated)
+                # 2. Explicit file write/edit claims (backticked, bare, and coordinated `and`)
                 for m_fw in _FILE_WRITE_CLAIM_RE.finditer(scan_text):
                     first_raw = (m_fw.group("bp") or m_fw.group("up") or "").strip()
                     abs_start = scan_offset + m_fw.start()
@@ -2052,14 +2558,8 @@ def extract_action_claims(
                         continue
                     verb = m_fw.group("verb")
                     raw_paths = [first_raw]
-                    # Collect coordinated backticked paths (`I updated `a.py` and `b.py``)
                     cursor = m_fw.end()
-                    # Re-scan any trailing coordinated paths captured inside or right after match
-                    span_str = scan_text[m_fw.start() : m_fw.end()]
-                    bt_in_match = re.findall(r"`([^`\n]{2,220})`", span_str)
-                    if bt_in_match:
-                        raw_paths = bt_in_match
-                    while True:
+                    while len(raw_paths) < 20:
                         m_more = _COORDINATED_BACKTICK_PATH_RE.match(
                             scan_text[cursor : cursor + 240]
                         )
@@ -2073,7 +2573,9 @@ def extract_action_claims(
                         if not _is_valid_file_path(path_part, has_line_spec=False):
                             continue
                         norm_p = normalize_path(path_part, base_dirs=base_dirs)
-                        c_ok = _compute_claims_success(sentence, abs_start, abs_end, True)
+                        c_ok = _compute_claims_success(
+                            sentence, abs_start, abs_end, True, action_type="file_write"
+                        )
                         _add_claim(
                             action_type="file_write",
                             matched_text=f"{verb} `{raw_path}`"
@@ -2085,7 +2587,7 @@ def extract_action_claims(
                         )
                         sentence_categories.add("file_write")
 
-                # 3. Explicit file delete claims: "I deleted `src/old.py`" / "I deleted src/old.py"
+                # 3. Explicit file delete claims
                 for m_fd in _FILE_DELETE_CLAIM_RE.finditer(scan_text):
                     raw_path = (m_fd.group("bp") or m_fd.group("up") or "").strip()
                     path_part, _, _ = _split_path_and_line_suffix(raw_path)
@@ -2098,7 +2600,9 @@ def extract_action_claims(
                     if _is_suppressed_action_match(sentence, abs_start, abs_end, m_fd.group(0)):
                         continue
                     norm_p = normalize_path(path_part, base_dirs=base_dirs)
-                    c_ok = _compute_claims_success(sentence, abs_start, abs_end, True)
+                    c_ok = _compute_claims_success(
+                        sentence, abs_start, abs_end, True, action_type="file_delete"
+                    )
                     _add_claim(
                         action_type="file_delete",
                         matched_text=m_fd.group(0),
@@ -2124,7 +2628,12 @@ def extract_action_claims(
                         ):
                             continue
                         c_ok = _compute_claims_success(
-                            sentence, abs_start, abs_end, default_success
+                            sentence,
+                            abs_start,
+                            abs_end,
+                            default_success,
+                            action_type=action_type,
+                            next_sentence=next_sentence,
                         )
                         if action_type in sentence_categories:
                             for existing in claims:
@@ -2138,7 +2647,7 @@ def extract_action_claims(
                             break
                         _add_claim(
                             action_type=action_type,
-                            matched_text=matched_orig.lstrip("—–: "),
+                            matched_text=matched_orig.lstrip("—–:| "),
                             sentence=sentence,
                             claims_success=c_ok,
                         )

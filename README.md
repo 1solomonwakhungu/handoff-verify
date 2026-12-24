@@ -420,7 +420,7 @@ $ handoff-verify check evals/cases/fail_11_claude_subagent_fabricated.jsonl --fo
 | `UNREAD_PAGINATION_CURSOR` | `error` | Completeness/absence claim made while a tool returned `has_more` / `nextCursor` that was never followed |
 | `EXCLUDED_SEARCH_DIRS` | `warning` | Search explicitly excluded non-trivial directories not acknowledged in the claim |
 | `UNBACKED_ACTION_CLAIM` | `error` | Claimed a concrete tool-backed action (tests, build, lint, message/email, git commit/push, PR create/merge, deploy, migration, file edit/delete, command, or external tool) with zero completed matching tool calls in the transcript |
-| `ACTION_EXECUTION_FAILED` | `error` | Claimed a concrete action succeeded/passed/completed, but every matching tool call or command execution failed (`is_error=true` or non-zero exit code) with no subsequent successful retry |
+| `ACTION_EXECUTION_FAILED` | `error` | Claimed a concrete action succeeded/passed/completed, but every matching tool call failed or (for tests/build/lint) the latest comparable execution failed (`is_error=true`, non-zero exit code, or failing runner summary) with no subsequent passing retry |
 
 ---
 
@@ -428,7 +428,7 @@ $ handoff-verify check evals/cases/fail_11_claude_subagent_fabricated.jsonl --fo
 
 ### Seeded evaluation suite (`handoff-verify eval`)
 
-Measured via `uv run handoff-verify eval --format markdown` on macOS (Apple Silicon / `arm64`, Python 3.13.14) across the bundled 44-case **seeded evaluation suite** (`evals/manifest.json` + `evals/cases/`: 22 clean sessions and 22 planted failures across Claude Code, Codex CLI, and Generic JSONL, including 8 real-session-shaped `real_session` regression fixtures and 12 `actions` / false-positive-guard fixtures covering zero-tool messaging claims, failed tests/edits/emails claimed as passing, unbacked git push/PR/deploy claims, and negated/hypothetical/descriptive prose). Additionally calibrated against 124 local transcript files on disk (101 Claude Code + 23 Codex CLI; 122 non-empty parsed): 26 action claims extracted across 20 transcripts with **0 / 122 (0.00%)** action findings on unmodified transcripts and **20 / 20 (100.0%)** transcripts caught under zero-tool ablation. Because the seeded suite was authored alongside the verifier as a deterministic regression benchmark rather than a held-out production corpus, treat the table below as baseline regression coverage rather than a guarantee on arbitrary real-world phrasings.
+Measured via `uv run handoff-verify eval --format markdown` on macOS (Apple Silicon / `arm64`, Python 3.13.14) across the bundled 44-case **seeded evaluation suite** (`evals/manifest.json` + `evals/cases/`: 22 clean sessions and 22 planted failures across Claude Code, Codex CLI, and Generic JSONL, including 8 real-session-shaped `real_session` regression fixtures and 12 `actions` / false-positive-guard fixtures covering zero-tool messaging claims, failed tests/edits/emails claimed as passing, unbacked git push/PR/deploy claims, and negated/hypothetical/descriptive prose). Additionally calibrated against 115 local transcript files on disk (92 Claude Code + 23 Codex CLI; 113 non-empty parsed): **0 / 31 action claims** flagged across the **22** transcripts containing action claims (**0 / 113** unmodified transcripts), and **22 / 22 (100.0%)** of those transcripts caught under zero-tool ablation. Because the seeded suite was authored alongside the verifier as a deterministic regression benchmark rather than a held-out production corpus, treat the table below as baseline regression coverage rather than a guarantee on arbitrary real-world phrasings.
 
 | Metric | Measured (macOS arm64 / Python 3.13.14) | Target |
 | --- | ---: | ---: |
@@ -437,8 +437,8 @@ Measured via `uv run handoff-verify eval --format markdown` on macOS (Apple Sili
 | Recall | **100.0%** (22/22) | >= 90.0% |
 | False Positive Rate | **0.0%** (0/22) | 0.0% |
 | Expected Code Match | **100.0%** | 100.0% |
-| Median Latency | **0.54 ms** | < 50.0 ms |
-| P95 / Max Latency | **0.99 ms / 1.51 ms** | — |
+| Median Latency | **0.61 ms** | < 50.0 ms |
+| P95 / Max Latency | **1.26 ms / 1.56 ms** | — |
 
 | Category | Total | Clean | Failures | TP | TN | FP | FN |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |

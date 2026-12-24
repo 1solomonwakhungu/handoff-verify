@@ -642,7 +642,7 @@ export const FINDING_CODES: FindingCodeEntry[] = [
     severity: "error",
     pillar: "Action Receipts",
     meaning:
-      "Claimed a concrete action succeeded/passed/completed, but every matching tool call or command failed (is_error=true or non-zero exit) with no subsequent successful retry.",
+      "Claimed a concrete action succeeded/passed/completed, but every matching tool call failed or (for tests/build/lint) the latest comparable execution failed (is_error=true, non-zero exit, or failing runner summary) with no subsequent passing retry.",
   },
 ];
 

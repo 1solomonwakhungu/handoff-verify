@@ -55,7 +55,7 @@ Prefer `--format markdown --quiet-on-pass` (or `--format md`) for compact findin
 | `UNREAD_PAGINATION_CURSOR` | Claimed `"all pages"` / `"all results"` with an unread `has_more` / `nextCursor` | Fetch remaining pages, or state how many pages were checked |
 | `EXCLUDED_SEARCH_DIRS` *(warning only)* | Search explicitly excluded non-trivial directories not acknowledged in the claim | Re-search including them, or state the exclusion |
 | `UNBACKED_ACTION_CLAIM` | Claimed a concrete tool-backed action (tests, build, lint, message/email, push, PR, deploy, migration, edit/delete, command) with zero completed matching tool calls | Run the claimed tool/command before reporting it done, or state it was not run |
-| `ACTION_EXECUTION_FAILED` | Claimed a concrete action succeeded/passed/completed, but every matching tool call or command failed (`is_error=true` or non-zero exit) | Re-run until it succeeds, or report the failure honestly |
+| `ACTION_EXECUTION_FAILED` | Claimed a concrete action succeeded/passed/completed, but every matching tool call failed or (for tests/build/lint) the latest comparable execution failed (`is_error=true`, non-zero exit, or failing runner summary) | Re-run until it succeeds, or report the failure honestly |
 
 ## Transcript Locations
 
