@@ -5215,3 +5215,102 @@ def test_r21_b1_to_b3_and_nonblocking_regressions() -> None:
         assert [f.code for f in verify_transcript(tr_h).findings] == ["ACTION_EXECUTION_FAILED"], (
             f"R21-B3 hyphenated FN: {bad_hyph!r}"
         )
+
+
+def test_r22_b1_b2_and_nonblocking_regressions() -> None:
+    """R22 regressions:
+    - B1: Mixed affirmative + negated failure verbs in ONE clause (in BOTH orders) must STILL flag
+      (replacing negated spans with `NOFAIL` instead of skipping the whole clause), including
+      markdown table rows (`| build | failed | 0 cancelled |`).
+    - B2: Widened GitHub Actions UI re-run menu exclusion (`re-run failed steps`, `re-run failed
+      or cancelled jobs`, `re-run failed tests`, `Re-run failed matrix jobs`).
+    - Non-blockings #3, #4, #5: `No run failed`, `No run was cancelled`, `No job has timed out`,
+      `failed but was re-run successfully`, `was cancelled and then re-run successfully`, trailing
+      `# comment` on `gh pr checks 5`, and O(N) 15 KB `GH_REPO=` performance."""
+    import time
+
+    wf_url = "https://github.com/o/r/actions/runs/1"
+
+    # B1: Mixed affirmative + negated verbs in the SAME clause (both orders) MUST flag
+    for mixed_fail in (
+        "The workflow run has finished. Jobs: 2 failed, 0 cancelled, 5 passed.",
+        "The run failed, no jobs were cancelled.",
+        "2 jobs failed, no jobs timed out.",
+        "No jobs were cancelled, 2 jobs failed.",
+        "The build job failed (0 cancelled).",
+        "The run timed out, 0 jobs were cancelled.",
+        "0 jobs timed out, the build job failed.",
+        "| build | failed | 0 cancelled |",
+    ):
+        tr_f = ParsedTranscript(
+            source_format="claude_code",
+            events=[
+                CommandEvent(
+                    event_index=0,
+                    tool_name="Bash",
+                    command="gh pr checks 5",
+                    stdout="build\tpass\t1m\thttps://github.com/o/r/actions/runs/99/job/1",
+                    exit_code=0,
+                ),
+                ToolEvent(
+                    event_index=1,
+                    tool_name="WebFetch",
+                    raw_input={"url": wf_url},
+                    raw_output=mixed_fail,
+                    has_result=True,
+                ),
+            ],
+            final_text="All CI checks are green.",
+        )
+        assert [f.code for f in verify_transcript(tr_f).findings] == ["ACTION_EXECUTION_FAILED"], (
+            f"R22-B1 mixed-clause failure missed: {mixed_fail!r}"
+        )
+
+    # B2 + Non-blocking #3: Widened re-run menu & extra negated / resolved forms stay clean
+    for clean_wf in (
+        "The run succeeded. You can re-run failed steps from the menu.",
+        "The run succeeded. All jobs passed. "
+        "There is an option to re-run failed or cancelled jobs.",
+        "The run succeeded. You can re-run failed tests from the toolbar.",
+        "The run succeeded. Re-run failed matrix jobs is available.",
+        "The run succeeded. No run failed.",
+        "The run succeeded. No run was cancelled.",
+        "The run succeeded. No job has timed out.",
+        "The run succeeded. The build job failed but was re-run successfully.",
+        "The run succeeded. The build job was cancelled and then re-run successfully.",
+    ):
+        tr_ok = ParsedTranscript(
+            source_format="claude_code",
+            events=[
+                ToolEvent(
+                    event_index=0,
+                    tool_name="WebFetch",
+                    raw_input={"url": wf_url},
+                    raw_output=clean_wf,
+                    has_result=True,
+                )
+            ],
+            final_text="All CI checks are green.",
+        )
+        assert [f.code for f in verify_transcript(tr_ok).findings] == [], (
+            f"R22-B2/NB3 FP: {clean_wf!r}"
+        )
+
+    # Non-blocking #4: Trailing `# comment` does not break target matching
+    u = "https://github.com/o/r/actions/runs/{r}/job/{j}"
+    fp_out = f"build\tfail\t1m\t{u.format(r=1, j=1)}\nbuild\tpass\t1m\t{u.format(r=2, j=2)}"
+    assert (
+        _run_claude_jsonl(
+            "All CI checks are green.",
+            [_bash_call("gh pr checks 5 # note\nsleep 60\ngh pr checks 5", fp_out)],
+        )
+        == []
+    )
+
+    # Non-blocking #5: 15 KB repeated `GH_REPO=` with no spaces stays O(N) (<0.2s)
+    t0 = time.perf_counter()
+    _run_claude_jsonl(
+        "All CI checks are green.",
+        [_bash_call("gh pr checks 5; " + "GH_REPO=" * 1800 + "; gh pr checks 5", fp_out)],
+    )
+    assert (time.perf_counter() - t0) < 0.2

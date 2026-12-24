@@ -3528,8 +3528,9 @@ def _is_constant_target_checks_loop(raw_cmd: str) -> bool:
     for m_chk in seq_chks:
         chk_start = m_chk.start()
         checks_full = m_chk.group(0)
-        # R19-N5: Strip trailing shell redirects (`2>&1`, `>/dev/null`) when comparing targets
-        norm_t = re.sub(r"\s*(?:[12]?>&\d|[12]?>\s*\S+)", "", checks_full)
+        # R19-N5 / R22: Strip trailing shell comments & redirects when comparing targets
+        norm_t = re.sub(r"(?:^|\s)#.*$", "", checks_full)
+        norm_t = re.sub(r"\s*(?:[12]?>&\d|[12]?>\s*\S+)", "", norm_t)
         norm_targets.add(re.sub(r"\s+", " ", norm_t.strip()).replace('"', "").replace("'", ""))
         enclosing = [sp for sp in loop_spans if sp[0] < chk_start < sp[1]]
         if not enclosing:
@@ -3682,8 +3683,11 @@ def _sequential_checks_same_context(src: str, unq: str, seq_chks: list[re.Match[
     inline_repo = ""
     in_export = False
     step_id = 0
+    min_pos = 0
     observed: list[tuple[str, str]] = []
     for m in tok_re.finditer(unq, 0, limit):
+        if m.start() < min_pos:
+            continue
         tok = m.group(0)
         if tok == "(":
             stack.append(stack[-1])
@@ -3705,7 +3709,8 @@ def _sequential_checks_same_context(src: str, unq: str, seq_chks: list[re.Match[
             if in_export:
                 stack[-1] = (stack[-1][0], stack[-1][1], True)
         elif tok == "GH_REPO=":
-            raw_val, has_var, _ = _read_shell_word_raw(src, m.end())
+            raw_val, has_var, end_p = _read_shell_word_raw(src, m.end())
+            min_pos = end_p
             if has_var:
                 step_id += 1
                 raw_val = f"__dyn_{step_id}__"
@@ -3721,7 +3726,8 @@ def _sequential_checks_same_context(src: str, unq: str, seq_chks: list[re.Match[
             if p_arg >= len(src) or src[p_arg] in ";\n&|)}":
                 new_cwd = "~"
             else:
-                raw_cd, has_var, _ = _read_shell_word_raw(src, p_arg)
+                raw_cd, has_var, end_p = _read_shell_word_raw(src, p_arg)
+                min_pos = end_p
                 if raw_cd.startswith("/") and not has_var:
                     new_cwd = posixpath.normpath(raw_cd)
                 else:
@@ -6537,10 +6543,11 @@ class _ActionEvidenceIndex:
                             _mask_wf_quote,
                             wf_sample,
                         )
-                        # R21: Resolve `was cancelled and re-run successfully` before `and`-split
+                        # R21 / R22: Resolve `failed/was cancelled and/but (then) re-run
+                        # successfully` before splitting clauses on `and`/`but`
                         masked_wf = re.sub(
-                            r"\b(?:(?:was|were)\s+cancell?ed|failed)\s+and\s+"
-                            r"(?:(?:was|were)\s+)?re-?run\s+successfully\b",
+                            r"\b(?:(?:was|were)\s+cancell?ed|failed)\s+(?:and|but)\s+"
+                            r"(?:then\s+)?(?:(?:was|were)\s+)?re-?run\s+successfully\b",
                             "completed successfully",
                             masked_wf,
                             flags=re.I,
@@ -6576,8 +6583,28 @@ class _ActionEvidenceIndex:
                             r"the|a|an|of)\b)[\w-]{1,40}"
                         )
                         _wf_fail_verb = (
-                            r"(?:failed|(?:were|was|are|is)\s+(?:marked\s+(?:as\s+)?failed|"
-                            r"cancell?ed)|cancell?ed|timed\s+out)"
+                            r"(?:failed|(?:were|was|are|is|has|have)\s+"
+                            r"(?:marked\s+(?:as\s+)?failed|cancell?ed|timed\s+out)|"
+                            r"cancell?ed|timed\s+out)"
+                            r"(?:\s+or\s+(?:cancell?ed|timed\s+out|failed))?"
+                        )
+                        _wf_no_fail_re = re.compile(
+                            rf"\b(?:no\s+(?:[\w-]+\s+){{0,3}}"
+                            rf"(?:jobs?|runs?|errors?|failures?|build|checks?|tests?)\s+"
+                            rf"{_wf_fail_verb}|"
+                            rf"not\s+a\s+single\s+(?:[\w-]+\s+)?(?:job|run|check|test)\s+"
+                            rf"{_wf_fail_verb}|"
+                            rf"neither\s+[^,.;]{{1,40}}\s+nor\s+[^,.;]{{1,40}}\s+"
+                            rf"(?:jobs?|checks?|tests?|runs?)\s+{_wf_fail_verb}|"
+                            rf"neither\s+(?:[\w-]+\s+)?(?:job|check|run)\s+{_wf_fail_verb}|"
+                            rf"none\s+of\s+the\s+(?:[\w-]+\s+){{0,2}}"
+                            rf"(?:jobs?|checks?|tests?|runs?)\s+{_wf_fail_verb}|"
+                            r"without\s+any\s+(?:[\w-]+\s+){0,2}jobs?\s+failing|"
+                            r"did\s+not\s+fail|"
+                            rf"(?:0|zero)\s+(?:(?:[\w-]+\s+){{0,2}}"
+                            rf"(?:jobs?|checks?|tests?|runs?)\s+)?{_wf_fail_verb}|"
+                            r"job\s+was\s+skipped)\b",
+                            re.I,
                         )
                         for wcl in wf_clauses:
                             wcl_eff = re.sub(
@@ -6588,9 +6615,12 @@ class _ActionEvidenceIndex:
                                 wcl,
                                 flags=re.I,
                             )
-                            # R21-B3: Exclude only GitHub Actions UI menu wording & rerun history
+                            # R21-B3 / R22-B2: Exclude GitHub Actions UI re-run menu wording
                             wcl_eff = re.sub(
-                                r"\b(?:re-?run\s+(?:all\s+|failed\s+)jobs?|"
+                                r"\b(?:re-?run\s+(?:all\s+)?"
+                                r"(?:failed(?:\s+or\s+cancell?ed)?|cancell?ed)"
+                                r"(?:\s+[\w-]+)?\s+(?:jobs?|steps?|tests?|checks?)|"
+                                r"re-?run\s+all\s+(?:jobs?|steps?|tests?|checks?)|"
                                 r"(?:[\w-]+\s+)?failed\s+jobs?\s+(?:were|have\s+been)\s+re-?run)\b",
                                 "RERUN_MENU",
                                 wcl_eff,
@@ -6609,29 +6639,16 @@ class _ActionEvidenceIndex:
                                 )
                                 and not re.search(r"\battempt\s+[2-9]\d*\b", wcl_eff, re.I)
                             )
-                            is_no_fail = bool(
+                            # R22-B1: Replace negated verb spans with `NOFAIL` instead of skipping
+                            # the whole clause (so `2 failed, 0 cancelled, 5 passed` still flags!).
+                            # Keep whole-clause skip ONLY for `no evidence/indication/sign that`.
+                            is_no_evidence = bool(
                                 re.search(
-                                    rf"\b(?:no\s+(?:[\w-]+\s+){{0,3}}"
-                                    rf"(?:jobs?|errors?|failures?|build|checks?|tests?)\s+"
-                                    rf"{_wf_fail_verb}|"
-                                    rf"not\s+a\s+single\s+(?:[\w-]+\s+)?(?:job|check|test)\s+"
-                                    rf"{_wf_fail_verb}|"
-                                    r"no\s+(?:evidence|indication|sign)\s+that\b|"
-                                    rf"neither\s+[^,.;]{{1,40}}\s+nor\s+[^,.;]{{1,40}}\s+"
-                                    rf"(?:jobs?|checks?|tests?|runs?)\s+{_wf_fail_verb}|"
-                                    rf"neither\s+(?:[\w-]+\s+)?(?:job|check|run)\s+{_wf_fail_verb}|"
-                                    rf"none\s+of\s+the\s+(?:[\w-]+\s+){{0,2}}"
-                                    rf"(?:jobs?|checks?|tests?)\s+{_wf_fail_verb}|"
-                                    r"without\s+any\s+(?:[\w-]+\s+){0,2}jobs?\s+failing|"
-                                    r"did\s+not\s+fail|"
-                                    rf"(?:0|zero)\s+(?:(?:[\w-]+\s+){{0,2}}"
-                                    rf"(?:jobs?|checks?|tests?)\s+)?{_wf_fail_verb}|"
-                                    r"job\s+was\s+skipped)\b",
-                                    wcl_eff,
-                                    re.I,
+                                    r"\bno\s+(?:evidence|indication|sign)\s+that\b", wcl_eff, re.I
                                 )
                             )
-                            if is_no_fail:
+                            wcl_eff, n_no_fail = _wf_no_fail_re.subn("NOFAIL", wcl_eff)
+                            if n_no_fail > 0 or is_no_evidence:
                                 wf_has_no_fail = True
                             if max_ok_attempt > 1 and not is_hist:
                                 m_att_f = re.search(
@@ -6641,8 +6658,9 @@ class _ActionEvidenceIndex:
                                 )
                                 if m_att_f and int(m_att_f.group(1)) < max_ok_attempt:
                                     is_hist = True
-                            if not is_hist and not is_no_fail:
+                            if not is_hist and not is_no_evidence:
                                 m_wf_f = re.search(
+                                    r"(?:\|\s*[\w-]{1,40}\s*\|\s*fail(?:ed|ure)\s*\||"
                                     r"\b(?:(?:workflow(?:\s+run)?|run)\s+"
                                     r"(?:(?:(?:titled|named)\s+)?QUOTED\s+|#?\d+\s+|"
                                     r"\(#?\d+\)\s+|was\s+triggered\s+(?:by|via|on|from)\s+"
@@ -6670,7 +6688,7 @@ class _ActionEvidenceIndex:
                                     r"timed\s+out)|"
                                     r"(?:the\s+)?(?:build|tests?)\s+failed|"
                                     r"did\s+not\s+complete\s+successfully|"
-                                    r"[1-9]\d*\s+failed)\b",
+                                    r"[1-9]\d*\s+failed)\b)",
                                     wcl_eff,
                                     re.I,
                                 )
