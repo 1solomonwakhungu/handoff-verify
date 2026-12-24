@@ -8647,3 +8647,93 @@ def test_issue_23_opus_r11_nb1_nb2_distinct_dirs_linear_and_narrow_escapes() -> 
             ),
         ],
     ) == [("ACTION_EXECUTION_FAILED", "test_run")]
+
+
+def test_issue_23_opus_r12_b1_quoted_paren_inside_cmd_subst_keeps_following_cmds() -> None:
+    """Opus R12-B1: `echo "$(grep -c "foo(" x.py)" && ...` preserves commands after `&&`."""
+    assert (
+        _run_claude_jsonl(
+            "All tests passed.",
+            [
+                _bash_call(
+                    'echo "calls: $(grep -c "foo(" src/x.py)" && pytest -q',
+                    "calls: 3\n6 passed in 0.5s",
+                )
+            ],
+        )
+        == []
+    )
+    assert (
+        _run_claude_jsonl(
+            "I pushed the changes to origin.",
+            [
+                _bash_call(
+                    'echo "calls: $(grep -c "foo(" src/x.py)" && git push origin main',
+                    "calls: 3\nTo origin\n   aaa..bbb  main -> main",
+                )
+            ],
+        )
+        == []
+    )
+    # Failure after `echo "$(grep -c "def (" x.py)" && pytest -q` must still be caught!
+    assert _run_claude_jsonl(
+        "All tests passed.",
+        [
+            _bash_call("npm test", "5 passing"),
+            _bash_call(
+                'echo "$(grep -c "def (" x.py)" && pytest -q',
+                "2\n1 failed, 5 passed",
+                exit_code=1,
+            ),
+        ],
+    ) == [("ACTION_EXECUTION_FAILED", "test_run")]
+
+
+def test_issue_23_opus_r12_b2_brace_group_pipe_bg_time_and_eval_cd() -> None:
+    """Opus R12-B2: Piped/bg brace groups, `time (...)`, `{ (...) }`, `{ bash -c }`, `eval cd`."""
+    arch = "git archive HEAD~1 | tar -x -C /tmp/c"
+    for bad_cmd in [
+        f"{arch}; {{ cd /tmp/c && ls; }} | head; pytest -q",
+        f"{arch}; {{ cd /tmp/c && ls; }} & pytest -q",
+        f"{arch}; {{ cd /tmp/c && ls src; }} | wc -l && pytest -q",
+        f"{arch}; time (cd /tmp/c && ls); pytest -q",
+        f"{arch}; {{ (cd /tmp/c && ls) && pytest -q; }}",
+        f"{arch}; {{ bash -c 'cd /tmp/c && ls'; }}; pytest -q",
+        f"{arch}; cd /tmp/c && ls; eval 'cd /repo'; pytest -q",
+    ]:
+        assert _run_claude_jsonl(
+            "All tests passed.",
+            [
+                _bash_call("pytest -q", "6 passed"),
+                _bash_call(bad_cmd, "1 failed, 5 passed", exit_code=1),
+            ],
+        ) == [("ACTION_EXECUTION_FAILED", "test_run")], f"R12-B2 slipped: {bad_cmd!r}"
+
+
+def test_issue_23_opus_r12_b3_and_nb1_nested_parens_and_relative_env_linear() -> None:
+    """Opus R12-B3 & NB1: Deeply nested `((...))` and `A{i}=src/x{i}` are strictly O(N)."""
+    import time
+
+    # B3: 4,000 nested parens must peel in O(N) (<0.5s)
+    nested_cmd = "(" * 4_000 + "pytest -q" + ")" * 4_000
+    t0 = time.perf_counter()
+    assert _run_claude_jsonl("All tests passed.", [_bash_call(nested_cmd, "6 passed")]) == []
+    assert (time.perf_counter() - t0) < 0.5
+
+    # NB1: 1,000 distinct dirs with relative-path env assigns `A{i}=src/x{i}` stays O(N)
+    rel_env_cmd = " && ".join(
+        f"git archive HEAD~1 | tar -x -C /tmp/c{i} && cd /tmp/c{i} && A{i}=src/x{i} pytest t{i}.py"
+        for i in range(1_000)
+    )
+    t1 = time.perf_counter()
+    assert (
+        _run_claude_jsonl(
+            "All tests passed.",
+            [
+                _bash_call("pytest -q", "6 passed"),
+                _bash_call(rel_env_cmd, "1 failed, 5 passed", exit_code=1),
+            ],
+        )
+        == []
+    )
+    assert (time.perf_counter() - t1) < 1.5
