@@ -391,7 +391,10 @@ def _materialize_codex_event(transcript: ParsedTranscript, call: _PendingCodexCa
         # parse errors, and still-running sessions (`Process running with session ID N`).
         cmd_is_error = is_error or (
             exit_code is None
-            and not call.raw_output.lstrip().lower().startswith("process running with session id")
+            and not re.search(
+                r"(?im)^process running with session id\s+\d+",
+                call.raw_output[:1024],
+            )
         )
 
         ev_cmd = CommandEvent(

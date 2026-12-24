@@ -154,7 +154,8 @@ _PASSIVE_HISTORY_OR_AGENT_RE = re.compile(
     r"yesterday|last\s+(?:week|month|year|night)|"
     r"(?:\d+|two|three|several|a\s+few)\s+(?:days?|weeks?|months?|hours?)\s+ago|"
     r"earlier\s+this\s+(?:week|month)|previously|historically|originally|"
-    r"before\s+the\s+(?:commit|change|fix|release|deploy|migration)|"
+    r"before\s+(?:the\s+(?:commit|change|fix|release|deploy|migration)|"
+    r"(?:i|we)\s+(?:started|began|arrived|ran|touched))|"
     r"in\s+(?:january|february|march|april|may|june|july|august|september|october|november|december)"
     r")\b",
     re.IGNORECASE,
@@ -222,6 +223,7 @@ _IMPLIED_FP_START_VERBS: frozenset[str] = frozenset(
         "fixed",
         "verified",
         "confirmed",
+        "successfully",
         "done",
         "tests",
         "all",
@@ -243,7 +245,8 @@ _IMPLIED_FP_START_VERBS: frozenset[str] = frozenset(
 _THIRD_PERSON_SENTENCE_START_RE = re.compile(
     r"^(?:"
     r"(?:this|the)\s+(?:pr|pull\s+request|mr|commit|change|patch|fix|diff|branch|"
-    r"function|method|handler|endpoint|service|worker|script|hook|workflow|pipeline|job|bot|user)\b|"
+    r"function|method|handler|endpoint|service|worker|script|hook|workflow|pipeline|job|bot|user|"
+    r"(?:earlier|previous|prior)\s+(?:session|agent|run|pr|commit|step))\b|"
     r"commit\s+[0-9a-f]{4,40}\b|"
     r"pr\s+#\d+\s+(?:refactored|fixed|updated|added|removed|deleted|changed|introduced|merged\s+by)\b|"
     r"(?:she|he|they|you|someone|the\s+user|a\s+user|the\s+author)\s+(?:also\s+|just\s+|already\s+)?|"
@@ -255,7 +258,7 @@ _THIRD_PERSON_SENTENCE_START_RE = re.compile(
 _PROPER_NAME_SUBJECT_RE = re.compile(
     r"^([A-Z][a-z]{1,20})\s+(?:also\s+|just\s+|already\s+|has\s+|had\s+)?"
     r"(?:opened|created|merged|pushed|committed|deployed|sent|emailed|updated|edited|fixed|"
-    r"added|removed|deleted|ran|built|wrote|refactored|closed|filed)\b"
+    r"added|removed|deleted|ran|built|wrote|refactored|closed|filed|reviewed|approved)\b"
 )
 
 _BENIGN_FAILURE_MODIFIER_RE = re.compile(
@@ -264,6 +267,8 @@ _BENIGN_FAILURE_MODIFIER_RE = re.compile(
     r"\b(?:0|zero|no|without(?:\s+any)?)\s+(?:errors?|failures?|failing\s+tests?|issues?)\b|"
     r"\b(?:failing|failed|error|timeout)\s+"
     r"(?:import|test|tests|check|case|cases|spec|handler|handling|message|path|code|branch|guard|config|value)\b|"
+    r"\b(?:the|a|an)\s+(?:timeout|error|failure)\s+(?:is|are|was|were)\s+(?:fixed|gone|resolved)\b|"
+    r"\b(?:errors?|failures?)\s+(?:are|is)\s+(?:gone|fixed|resolved)\b|"
     r"\b(?:the|a|an)\s+(?:timeout|error|failure)\b)",
     re.IGNORECASE,
 )
@@ -279,9 +284,25 @@ _FAILURE_ACK_RE = re.compile(
     re.IGNORECASE,
 )
 
-# B1: Partial-failure / exception acknowledgement in neighboring clause or next sentence
+# B1 / R3-B5: Partial-failure / exception acknowledgement in neighboring clause, sentence, or line
 _PARTIAL_FAILURE_EXCEPT_RE = re.compile(
-    r"\b(?:except(?:\s+for)?|aside\s+from|other\s+than)\b[^.]{0,80}\b(?:fail(?:ed|s|ing|ure|ures)?|error(?:s)?|broken)\b",
+    r"\b(?:except(?:\s+for)?|aside\s+from|apart\s+from|other\s+than|"
+    r"after\s+(?:(?:i|we)\s+)?exclud(?:ed|ing))\b",
+    re.IGNORECASE,
+)
+
+_PARTIAL_FRACTION_RE = re.compile(
+    r"\b(\d+)\s*(?:/|of)\s*(\d+)\s+(?:(?:unit|integration|e2e)\s+)?tests?\b",
+    re.IGNORECASE,
+)
+
+_NEXT_TEST_FAILURE_RE = re.compile(
+    r"(?:"
+    r"\b(?:\d+|one|two|three|four|five|several|some|other|remaining)\b"
+    r"[^.\n]{0,45}\bfail(?:ed|s|ing|ures?)?\b(?!\s+to\b)|"
+    r"`test_[^`\n]{1,80}`\s+fail(?:ed|s|ing)\b|"
+    r"\b(?:full\s+suite|suite)\s+has\s+[1-9]\d*\s+fail(?:ure|ures)?\b"
+    r")",
     re.IGNORECASE,
 )
 
@@ -789,14 +810,41 @@ def _strip_shell_wrappers(tokens: list[str]) -> list[str]:
 
 
 def _extract_subshell_and_substitution_bodies(text: str) -> list[str]:
-    """Extract inner commands from `( ... )`, `$( ... )`, and `{ ...; }` in O(N) time."""
+    """Extract inner commands from `( ... ) [redirects]`, `$( ... )`, and `{ ...; }` in O(N)."""
     bodies: list[str] = []
     s = text.strip()
-    if (s.startswith("(") and s.endswith(")")) or (s.startswith("{") and s.endswith("}")):
-        inner = s[1:-1].strip()
-        if inner:
-            bodies.append(inner)
-            return bodies
+    if s.startswith(("(", "{")):
+        open_ch = s[0]
+        close_ch = ")" if open_ch == "(" else "}"
+        depth = 0
+        in_sq = False
+        in_dq = False
+        escaped = False
+        for i, ch in enumerate(s):
+            if escaped:
+                escaped = False
+                continue
+            if ch == "\\" and not in_sq:
+                escaped = True
+                continue
+            if ch == "'" and not in_dq:
+                in_sq = not in_sq
+            elif ch == '"' and not in_sq:
+                in_dq = not in_dq
+            elif not in_sq and not in_dq:
+                if ch == open_ch:
+                    depth += 1
+                elif ch == close_ch:
+                    depth -= 1
+                    if depth == 0:
+                        tail = s[i + 1 :].strip()
+                        # Unwrap `(a; b)` AND `(a; b) > out.log 2>&1`
+                        if not tail or tail.startswith((">", "2>", "1>", "&>", "<")):
+                            inner = s[1:i].strip()
+                            if inner:
+                                bodies.append(inner)
+                                return bodies
+                        break
 
     # Scan `$(...)` with a linear pointer so unclosed `$($($(...` stays O(N) (perf.py)
     in_sq = False
@@ -1639,7 +1687,11 @@ def parse_shell_clauses(command: str, *, _depth: int = 0) -> list[ParsedShellCla
 
     for idx, raw_clause in enumerate(raw_clauses):
         trimmed_clause = raw_clause.strip()
-        # Strip nested matching outer parens `(((pytest)))` iteratively (O(N))
+        # Strip `(a; b) > log 2>&1` ONCE, then strip nested `(((pytest)))` in O(N) total time
+        if trimmed_clause.startswith(("(", "{")) and not trimmed_clause.endswith((")", "}")):
+            inner_list = _extract_subshell_and_substitution_bodies(trimmed_clause)
+            if inner_list and inner_list[0] != trimmed_clause:
+                trimmed_clause = inner_list[0]
         while (trimmed_clause.startswith("(") and trimmed_clause.endswith(")")) or (
             trimmed_clause.startswith("{") and trimmed_clause.endswith("}")
         ):
@@ -1647,6 +1699,12 @@ def parse_shell_clauses(command: str, *, _depth: int = 0) -> list[ParsedShellCla
             if not inner:
                 break
             trimmed_clause = inner
+        if ";" in trimmed_clause:
+            sub_parts = _split_top_level_semicolons(trimmed_clause)
+            if len(sub_parts) > 1:
+                for sub_cl in parse_shell_clauses(trimmed_clause, _depth=_depth + 1):
+                    clauses.append(sub_cl)
+                continue
 
         and_parts = _split_shell_segments(trimmed_clause, ("&&",))
         has_and = len(and_parts) > 1
@@ -1724,7 +1782,7 @@ _FIRST_PERSON = (
     r"(?:I|We)(?:['\u2019](?:ve|d))?\s+"
     r"(?:(?:have|had|just|already|also|then|now|successfully)\s+){0,3}"
 )
-_FP_OR_COORD = rf"(?:{_FIRST_PERSON}|(?<=^)|(?<=\band\s)|(?<=,\s))"
+_FP_OR_COORD = rf"(?:{_FIRST_PERSON}|(?:^successfully\s+)|(?<=^)|(?<=\band\s)|(?<=,\s))"
 _PASSIVE_AUX = (
     r"(?:was|were|has\s+been|have\s+been)\s+"
     r"(?:(?:successfully|just|already|now|also)\s+){0,2}"
@@ -1738,7 +1796,7 @@ _ACTION_PATTERNS: tuple[tuple[str, re.Pattern[str], bool, bool], ...] = (
         re.compile(
             r"\b(?:all\s+(?:\d+\s+)?(?:unit\s+|integration\s+|e2e\s+|end-to-end\s+)?"
             r"tests?|the\s+(?:full\s+)?(?:test\s+suite|tests?)|"
-            r"\d+(?:/\d+)?\s+(?:unit\s+|integration\s+|e2e\s+)?tests?|"
+            r"\d+(?:/\d+|\s+of\s+\d+)?\s+(?:unit\s+|integration\s+|e2e\s+)?tests?|"
             r"all\s+test\s+suites?|(?:unit|integration|e2e)\s+tests?|everything|"
             r"(?:pytest|jest|vitest|mocha|rspec|cargo\s+test|go\s+test|npm\s+test))\s+"
             r"(?:all\s+)?(?:pass(?:ed|es|ing)?|succeed(?:ed|s)?|"
@@ -1751,7 +1809,8 @@ _ACTION_PATTERNS: tuple[tuple[str, re.Pattern[str], bool, bool], ...] = (
     (
         "test_run",
         re.compile(
-            r"(?:^|(?:—|–|:|\|)\s*)(?:tests?\s*:\s*\d+\s+passed|\d+\s+passed,\s*0\s+failed|"
+            r"(?:^|(?:—|–|:|\|)\s*)(?:tests?\s*:\s*(?:(?:all\s+)?(?:pass(?:ed|ing)?|green)|\d+\s+passed)|"
+            r"\d+\s+passed,\s*0\s+failed|"
             r"tests?\s+(?:all\s+)?(?:pass(?:ed|es|ing)?|are\s+(?:now\s+)?(?:passing|green)))\b",
             re.IGNORECASE,
         ),
@@ -1908,8 +1967,9 @@ _ACTION_PATTERNS: tuple[tuple[str, re.Pattern[str], bool, bool], ...] = (
     (
         "git_push",
         re.compile(
-            rf"\b(?:the\s+)?(?:branch|changes?|commits?)\s+{_PASSIVE_AUX}"
-            r"pushed(?:\s+to\s+(?:origin|upstream|remote|github|gitlab|main|master))?\b",
+            rf"(?:\b(?:the\s+)?(?:branch|changes?|commits?)\s+{_PASSIVE_AUX}"
+            r"pushed(?:\s+to\s+(?:origin|upstream|remote|github|gitlab|main|master))?|"
+            r"^(?:all\s+)?(?:branch|changes)\s+(?:committed\s+and\s+)?pushed(?:\s+to\s+\S+)?)\b",
             re.IGNORECASE,
         ),
         True,
@@ -1931,7 +1991,8 @@ _ACTION_PATTERNS: tuple[tuple[str, re.Pattern[str], bool, bool], ...] = (
     (
         "git_commit",
         re.compile(
-            rf"\b(?:the\s+)?(?:changes?|fixes?|updates?)\s+{_PASSIVE_AUX}committed\b",
+            rf"(?:\b(?:the\s+)?(?:changes?|fixes?|updates?)\s+{_PASSIVE_AUX}committed|"
+            r"^(?:all\s+)?changes\s+committed(?:\s+and\s+pushed)?)\b",
             re.IGNORECASE,
         ),
         True,
@@ -1952,8 +2013,9 @@ _ACTION_PATTERNS: tuple[tuple[str, re.Pattern[str], bool, bool], ...] = (
     (
         "pr_create",
         re.compile(
-            rf"\b(?:a\s+|the\s+)?(?:pr|pull\s+request|mr|merge\s+request)(?:\s+#\d+)?\s+"
-            rf"(?:{_PASSIVE_AUX}(?:opened|created|submitted)|is\s+open)\b",
+            rf"(?:\b(?:a\s+|the\s+)?(?:pr|pull\s+request|mr|merge\s+request)(?:\s+#\d+)?\s+"
+            rf"(?:{_PASSIVE_AUX}(?:opened|created|submitted)|is\s+open)|"
+            r"^(?:pr|pull\s+request|mr)(?:\s+#\d+)?\s+(?:opened|created|submitted)(?:\s*[:.!]|$))",
             re.IGNORECASE,
         ),
         True,
@@ -2267,7 +2329,16 @@ def _is_suppressed_action_match(
         return True
 
     if is_passive and (
-        _PASSIVE_HISTORY_OR_AGENT_RE.search(suffix) or _PASSIVE_HISTORY_OR_AGENT_RE.search(prefix)
+        _PASSIVE_HISTORY_OR_AGENT_RE.search(suffix)
+        or _PASSIVE_HISTORY_OR_AGENT_RE.search(prefix)
+        or (
+            re.search(r"\b(?:was|were)\s+already\b", matched_text, re.I)
+            and re.search(
+                r"\b(?:so\s+(?:i|we)\s+(?:did\s+nothing|skipped|left|didn't)|nothing\s+to\s+do)\b",
+                raw_after,
+                re.I,
+            )
+        )
     ):
         return True
 
@@ -2295,6 +2366,7 @@ def _compute_claims_success(
     *,
     action_type: str = "",
     next_sentence: str = "",
+    next_line: str = "",
 ) -> bool:
     """Return True if the claim asserts success vs neutral/honest partial failure (B1, I1, I7)."""
     prefix, suffix = _clause_around(sentence, start, end)
@@ -2306,12 +2378,15 @@ def _compute_claims_success(
     if _FAILURE_ACK_RE.search(suffix_clean) or _FAILURE_ACK_RE.search(prefix_clean):
         return False
 
-    # B1: Check for honest partial-failure acknowledgements in the same sentence's neighboring
-    # clause ("9 tests passed, but 2 failed", "9 tests passed; 2 failed", "All tests passed
-    # except the two known failures") or immediate next sentence ("9 tests passed. 2 tests failed.")
-    # WITHOUT cancelling when the neighboring clause explicitly names a DIFFERENT category
-    # ("All tests passed, but the deploy failed.").
+    # B1 / R3-B5: Honest partial-failure acknowledgements in the same sentence, neighboring
+    # clause, next sentence, or next line ("9/11 tests passed", "9 of 11 tests passed",
+    # "All tests pass except `test_net`", "- 9 tests passed\n- 2 tests failed",
+    # "9 tests passed. The other two failed.") without excusing cross-category failures.
     if action_type in ("test_run", "build", "lint"):
+        m_frac = _PARTIAL_FRACTION_RE.search(sentence[start:end])
+        if m_frac and int(m_frac.group(1)) < int(m_frac.group(2)):
+            return False
+
         after_window = sentence[end : min(len(sentence), end + 160)]
         if _PARTIAL_FAILURE_EXCEPT_RE.search(after_window):
             return False
@@ -2323,11 +2398,12 @@ def _compute_claims_success(
                 competing and competing.search(nb_clean)
             ):
                 return False
-        if next_sentence:
-            ns_clean = _BENIGN_FAILURE_MODIFIER_RE.sub(" ", next_sentence[:140])
-            # Only treat next sentence as contradicting if it names a count/failure of SAME category
-            if re.search(r"\b\d+\s+(?:tests?\s+)?fail(?:ed|s|ing)?\b", ns_clean, re.I) and not (
-                competing and competing.search(ns_clean)
+        for follow in (next_sentence, next_line):
+            if not follow:
+                continue
+            fl_clean = _BENIGN_FAILURE_MODIFIER_RE.sub(" ", follow[:160])
+            if _NEXT_TEST_FAILURE_RE.search(fl_clean) and not (
+                competing and competing.search(fl_clean)
             ):
                 return False
 
@@ -2419,7 +2495,8 @@ def extract_action_claims(
     for chunk in prose_chunks:
         in_prospective_list = False
         prospective_indent = -1
-        for raw_line in chunk.text.splitlines():
+        raw_lines = chunk.text.splitlines()
+        for l_idx, raw_line in enumerate(raw_lines):
             stripped_line = raw_line.strip()
             if not stripped_line:
                 in_prospective_list = False
@@ -2438,6 +2515,12 @@ def extract_action_claims(
                 in_prospective_list = False
                 prospective_indent = -1
 
+            next_line = ""
+            if l_idx + 1 < len(raw_lines):
+                cand_next = raw_lines[l_idx + 1].strip()
+                if cand_next:
+                    next_line = cand_next
+
             line_masked = _mask_spans(_DOUBLE_BACKTICK_RE, _mask_spans(_QUOTED_TEXT_RE, raw_line))
             sent_list = _iter_sentences(line_masked)
             for s_idx, (s_start, s_end, masked_sentence) in enumerate(sent_list):
@@ -2447,6 +2530,7 @@ def extract_action_claims(
                     if s_idx + 1 < len(sent_list)
                     else ""
                 )
+                line_follow = next_line if s_idx == len(sent_list) - 1 else ""
                 lead_m = re.match(
                     r"^(?:\s*(?:[-*+]|\d+\.)\s+(?:\[[xX ]\]\s+)?|\s*#{1,6}\s+)?"
                     r"(?:\*\*|__)?(?:\u2705\s*)?",
@@ -2488,6 +2572,7 @@ def extract_action_claims(
                                     default_ok,
                                     action_type=cat,
                                     next_sentence=next_sentence,
+                                    next_line=line_follow,
                                 )
                                 _add_claim(
                                     action_type=cat,
@@ -2539,6 +2624,7 @@ def extract_action_claims(
                             True,
                             action_type=cat,
                             next_sentence=next_sentence,
+                            next_line=line_follow,
                         )
                         _add_claim(
                             action_type=cat,
@@ -2634,6 +2720,7 @@ def extract_action_claims(
                             default_success,
                             action_type=action_type,
                             next_sentence=next_sentence,
+                            next_line=line_follow,
                         )
                         if action_type in sentence_categories:
                             for existing in claims:
