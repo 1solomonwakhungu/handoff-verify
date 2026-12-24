@@ -5601,3 +5601,109 @@ def test_r25_b1_to_b3_and_nonblocking_regressions() -> None:
         assert [f.code for f in verify_transcript(tr_ok).findings] == [], (
             f"R25 clean FP: {clean_wf!r}"
         )
+
+
+def test_r26_b1_to_b4_and_nonblocking_regressions() -> None:
+    """R26 regressions:
+    - B1: Numbered tables (`| # | Job Name | Status |`, `| # | Workflow | Job | Status |`,
+      `| Run | Platform | Status |`) key on EVERY non-metadata column so distinct jobs never
+      supersede each other.
+    - B2: Unicode digits (`①`, `²`) and 5,000-digit strings never raise `ValueError` in
+      `_parse_attempt_cell`.
+    - B3: Long punctuation cells (`| a---...---b | 0 |`, 20 KB) run in O(1) (<0.05 s) in
+      `_is_zero_failure_table_row`.
+    - B4: `| Run Attempt | Status |`, `| Attempt # | Status |`, and `2 (latest)` parse cleanly.
+    - Non-blockings #1-#2: `| Status | Failed |` over `| Jobs | 0 |` and `| Jobs failed | 0 |`."""
+    import time
+
+    wf_url = "https://github.com/o/r/actions/runs/1"
+
+    # B1 + B2: Numbered tables & Unicode/huge-digit cells MUST flag (never crash or drop!)
+    for bad_wf in (
+        "| # | Job Name | Status |\n|---|---|---|\n| 1 | build | failed |\n| 2 | lint | success |",
+        "| # | Workflow | Job | Status |\n|---|---|---|---|\n"
+        "| 1 | CI | build | failed |\n| 2 | CI | lint | success |",
+        "| Run | Platform | Status |\n|---|---|---|\n"
+        "| 1 | linux | failed |\n| 2 | macos | success |",
+        "The run failed.\n| # | Job | Status |\n|---|---|---|\n| ① | build | failed |",
+        "The run failed.\n| # | Job | Status |\n|---|---|---|\n| ² | build | failed |",
+        "The run failed.\n| # | Job | Status |\n|---|---|---|\n| "
+        + "9" * 5000
+        + " | build | failed |",
+    ):
+        tr_f = ParsedTranscript(
+            source_format="claude_code",
+            events=[
+                CommandEvent(
+                    event_index=0,
+                    tool_name="Bash",
+                    command="gh pr checks 5",
+                    stdout="build\tpass\t1m\thttps://github.com/o/r/actions/runs/99/job/1",
+                    exit_code=0,
+                ),
+                ToolEvent(
+                    event_index=1,
+                    tool_name="WebFetch",
+                    raw_input={"url": wf_url},
+                    raw_output=bad_wf,
+                    has_result=True,
+                ),
+            ],
+            final_text="All CI checks are green.",
+        )
+        assert [f.code for f in verify_transcript(tr_f).findings] == ["ACTION_EXECUTION_FAILED"], (
+            f"R26 FN missed: {bad_wf[:80]!r}"
+        )
+
+    # B3: 10x 20 KB punctuation table rows complete well under 0.2 s
+    t0 = time.perf_counter()
+    long_row = "The run succeeded.\n| a" + "-" * 19900 + "b | 0 |"
+    tr_perf = ParsedTranscript(
+        source_format="claude_code",
+        events=[
+            ToolEvent(
+                event_index=k,
+                tool_name="WebFetch",
+                raw_input={"url": wf_url},
+                raw_output=long_row,
+                has_result=True,
+            )
+            for k in range(10)
+        ],
+        final_text="All CI checks are green.",
+    )
+    assert [f.code for f in verify_transcript(tr_perf).findings] == []
+    assert (time.perf_counter() - t0) < 0.2
+
+    # B4 + NB1 + NB2: Superseded `Run Attempt` / `Attempt #` / `2 (latest)` & zero-count rows
+    for clean_wf in (
+        "The run succeeded.\n| Run Attempt | Status |\n|---|---|\n| 1 | failed |\n| 2 | success |",
+        "The run succeeded.\n| Attempt # | Status |\n|---|---|\n| 1 | failed |\n| 2 | success |",
+        "The run succeeded.\n| Attempt | Status |\n|---|---|\n| 1 | failed |\n"
+        "| 2 (latest) | success |",
+        "The run succeeded.\n| Status | Failed |\n|---|---|\n| Jobs | 0 |",
+        "The run succeeded.\n| Metric | Count |\n|---|---|\n| Jobs failed | 0 |",
+    ):
+        tr_ok = ParsedTranscript(
+            source_format="claude_code",
+            events=[
+                CommandEvent(
+                    event_index=0,
+                    tool_name="Bash",
+                    command="gh pr checks 5",
+                    stdout="build\tpass\t1m\thttps://github.com/o/r/actions/runs/99/job/1",
+                    exit_code=0,
+                ),
+                ToolEvent(
+                    event_index=1,
+                    tool_name="WebFetch",
+                    raw_input={"url": wf_url},
+                    raw_output=clean_wf,
+                    has_result=True,
+                ),
+            ],
+            final_text="All CI checks are green.",
+        )
+        assert [f.code for f in verify_transcript(tr_ok).findings] == [], (
+            f"R26 clean FP: {clean_wf!r}"
+        )

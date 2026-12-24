@@ -5093,14 +5093,18 @@ def _split_md_table_cells(ln: str) -> list[str]:
 
 
 def _is_zero_failure_table_row(ln: str) -> bool:
-    """Return True for zero-failure metric rows (`| Failed | 0 |`, `| **Failed** | 0 (0%) |`)."""
+    """Return True for zero-failure metric rows (`| Failed | 0 |`, `| Jobs failed | 0 |`)."""
     cells = _split_md_table_cells(ln)
     if len(cells) < 2 or len(cells) > 3:
         return False
+    # R26-B3: Bound cell lengths before regex scanning so 20 KB punctuation runs stay O(1)!
+    if len(cells[0]) > 80 or len(cells[1]) > 40 or (len(cells) == 3 and len(cells[2]) > 40):
+        return False
     c0 = re.sub(r"^[^\w]+|[^\w]+$", "", cells[0].replace("*", "").replace("`", "")).strip().lower()
     if not re.fullmatch(
-        r"(?:failed|failures?|cancell?ed|timed\s+out|errors?)"
-        r"(?:\s+(?:jobs?|steps?|checks?|tests?|runs?))?",
+        r"(?:(?:failed|failures?|cancell?ed|timed\s+out|errors?)"
+        r"(?:\s+(?:jobs?|steps?|checks?|tests?|runs?))?|"
+        r"(?:jobs?|steps?|checks?|tests?|runs?)\s+(?:failed|cancell?ed|timed\s+out))",
         c0,
     ):
         return False
@@ -5127,21 +5131,52 @@ _ATTEMPT_ORDINALS: dict[str, int] = {
     "fifth": 5,
     "5th": 5,
 }
+_ATTEMPT_HDR_RE = re.compile(r"^(?:(?:run\s+)?(?:attempt|try)(?:\s*(?:#|no\.?|number))?|run|#)$")
+_ATTEMPT_CELL_NUM_RE = re.compile(r"^(?:attempt\s+)?#?([0-9]{1,9})(?:\s*\([^()]{0,40}\))?$")
+_TABLE_META_COLS: frozenset[str] = frozenset(
+    {
+        "status",
+        "conclusion",
+        "result",
+        "state",
+        "outcome",
+        "duration",
+        "time",
+        "elapsed",
+        "started",
+        "completed",
+        "updated",
+        "timestamp",
+        "notes",
+        "details",
+        "message",
+        "summary",
+        "url",
+        "link",
+        "logs",
+        "log",
+        "runner",
+        "exit",
+        "exit code",
+    }
+)
 
 
 def _parse_attempt_cell(cell: str) -> int | None:
-    """Parse an attempt number (`1`, `#2`, `Attempt 3`, `first`, `2nd`) or return None."""
-    s = cell.strip().strip("*`# ").lower()
-    if s.startswith("attempt "):
-        s = s[8:].strip().lstrip("#")
-    if s.isdigit():
-        return int(s)
-    return _ATTEMPT_ORDINALS.get(s)
+    """Parse an attempt number (`1`, `#2`, `2 (latest)`, `first`) safely with ASCII digits only."""
+    if len(cell) > 64:
+        return None
+    s = cell.strip().strip("*` ").lower()
+    m_num = _ATTEMPT_CELL_NUM_RE.match(s)
+    if m_num:
+        return int(m_num.group(1))
+    s_base = re.sub(r"\s*\([^()]{0,40}\)$", "", s).strip()
+    return _ATTEMPT_ORDINALS.get(s_base)
 
 
 def _preprocess_wf_tables(text: str) -> str:
     """Strip markdown table headers, zero-count failure metric rows (`| Failed | 0 |`), and
-    superseded lower-attempt rows for the SAME job in `Attempt` tables in strictly O(N) (R25)."""
+    superseded lower-attempt rows for the SAME row key in `Attempt` tables in strictly O(N)."""
     if "|" not in text:
         return text
     lines = text.splitlines()
@@ -5158,12 +5193,14 @@ def _preprocess_wf_tables(text: str) -> str:
             while j < n and "|" in lines[j] and lines[j].strip():
                 body_lines.append(lines[j])
                 j += 1
-            # R25-B3: Keep 2-cell `| Status/Conclusion/Result | Failed |` UNLESS first body label
-            # is an explicit metric label (`count`, `total`, `number`, `#`).
-            first_body_label = (
-                _split_md_table_cells(body_lines[0])[0].strip("*` ").lower() if body_lines else ""
+            # R25-B3 / R26-NB1: Keep 2-cell `| Status/Conclusion/Result | Failed |` UNLESS first
+            # body row is a metric count (`count`/`total`/`number`/`#`, or value is literally `0`).
+            first_cells = _split_md_table_cells(body_lines[0]) if body_lines else []
+            first_body_label = first_cells[0].strip("*` ").lower() if first_cells else ""
+            first_body_val = first_cells[1].strip("*` ").lower() if len(first_cells) >= 2 else ""
+            is_metric_body = (
+                first_body_label in ("count", "total", "number", "#") or first_body_val == "0"
             )
-            is_metric_body = first_body_label in ("count", "total", "number", "#")
             is_kv_status = (
                 len(hdr_cells) == 2
                 and hdr_cells[0] in ("status", "conclusion", "result", "overall")
@@ -5171,38 +5208,38 @@ def _preprocess_wf_tables(text: str) -> str:
             )
             if is_kv_status:
                 out.append(ln)
-            # R25-B2: Exact attempt column match (`attempt`, `try`, `run`, `#` — NEVER `attempts`);
-            # drop a row ONLY when the SAME job has a strictly higher attempt number!
+            # R25-B2 / R26-B1 / R26-B4: Match attempt header (never `attempts` plural), and build
+            # row key from EVERY non-attempt, non-metadata column so numbered job tables never drop
+            # distinct jobs!
             att_col = next(
-                (ci for ci, c in enumerate(hdr_cells) if c in ("attempt", "try", "run", "#")),
-                None,
-            )
-            job_col = next(
-                (
-                    ci
-                    for ci, c in enumerate(hdr_cells)
-                    if c in ("job", "name", "check", "workflow", "suite", "step")
-                ),
+                (ci for ci, c in enumerate(hdr_cells) if _ATTEMPT_HDR_RE.match(c)),
                 None,
             )
             if att_col is not None and body_lines:
-                parsed_body: list[tuple[str, str, int | None]] = []
-                max_att_by_job: dict[str, int] = {}
+                key_cols = [
+                    ci
+                    for ci, c in enumerate(hdr_cells)
+                    if ci != att_col and c not in _TABLE_META_COLS
+                ]
+                parsed_body: list[tuple[str, tuple[str, ...], int | None]] = []
+                max_att_by_key: dict[tuple[str, ...], int] = {}
                 for bl in body_lines:
                     b_cells = _split_md_table_cells(bl)
                     att_n = (
                         _parse_attempt_cell(b_cells[att_col]) if att_col < len(b_cells) else None
                     )
-                    j_key = (
-                        b_cells[job_col].strip("*` ").lower()
-                        if (job_col is not None and job_col < len(b_cells))
-                        else "__all__"
+                    r_key = (
+                        tuple(
+                            b_cells[ci].strip("*` ").lower() for ci in key_cols if ci < len(b_cells)
+                        )
+                        if key_cols
+                        else ("__all__",)
                     )
-                    parsed_body.append((bl, j_key, att_n))
-                    if att_n is not None and att_n > max_att_by_job.get(j_key, -1):
-                        max_att_by_job[j_key] = att_n
-                for bl, j_key, att_n in parsed_body:
-                    if att_n is not None and att_n < max_att_by_job.get(j_key, att_n):
+                    parsed_body.append((bl, r_key, att_n))
+                    if att_n is not None and att_n > max_att_by_key.get(r_key, -1):
+                        max_att_by_key[r_key] = att_n
+                for bl, r_key, att_n in parsed_body:
+                    if att_n is not None and att_n < max_att_by_key.get(r_key, att_n):
                         continue
                     if not _is_zero_failure_table_row(bl):
                         out.append(bl)
