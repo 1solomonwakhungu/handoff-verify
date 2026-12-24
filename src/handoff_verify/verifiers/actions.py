@@ -4151,12 +4151,13 @@ def _lint_failure_covered_by_baseline_delta(
                         seen_r.add(root_k)
                         buckets.setdefault(root_k, []).append(p)
         pr_bucket_cache = (
+            passed_runs,
             buckets,
             {k: [e.event_index for e in v] for k, v in buckets.items()},
         )
         index._lint_pass_buckets_cache[pr_id] = pr_bucket_cache
 
-    buckets_map, _ = pr_bucket_cache
+    _, buckets_map, _ = pr_bucket_cache
     if fail_ex.targets:
         cand_roots = {
             "/"
@@ -8022,7 +8023,12 @@ class _ActionEvidenceIndex:
             ],
         ] = {}
         self._lint_pass_buckets_cache: dict[
-            int, tuple[dict[str, list[_ActionExecution]], dict[str, list[int]]]
+            int,
+            tuple[
+                list[_ActionExecution],
+                dict[str, list[_ActionExecution]],
+                dict[str, list[int]],
+            ],
         ] = {}
         # Inverted indices for O(1) file-write / file-delete lookup (I7)
         self.file_write_by_base: dict[str, list[tuple[str, _ActionExecution]]] = {}
@@ -8645,6 +8651,7 @@ class _ActionEvidenceIndex:
         archive_relative_prior_re = re.compile(r"^(?:HEAD|@)(?:~[1-9]\d*|\^(?:[1-9]\d*)?)+$")
         _GIT_HEAD_MUTATING_SUBS = frozenset(
             {
+                "commit",
                 "reset",
                 "checkout",
                 "switch",
@@ -8656,6 +8663,7 @@ class _ActionEvidenceIndex:
                 "revert",
                 "bisect",
                 "update-ref",
+                "symbolic-ref",
             }
         )
 
@@ -8669,7 +8677,7 @@ class _ActionEvidenceIndex:
                 gseg.prog == "gh"
                 and len(gseg.args) >= 2
                 and gseg.args[0].lower() == "pr"
-                and gseg.args[1].lower() == "checkout"
+                and gseg.args[1].lower() in ("checkout", "merge")
             )
 
         def _git_has_other_repo_flag(gseg: ParsedShellSegment) -> bool:
@@ -8700,15 +8708,18 @@ class _ActionEvidenceIndex:
         latest_extract_by_dir: dict[str, tuple[int, int, bool]] = {}
         archive_files: dict[str, tuple[str, bool]] = {}  # tar_path -> (rev, needs_test_overlay)
         had_head_move_in_cmd = False
+        had_non_commit_head_move = False
         for ai, a_cl in enumerate(clauses):
             clause_archive_rev: tuple[str, bool] | None = None
             clause_archive_out: str | None = None
             for a_si, a_seg in enumerate(a_cl.segments):
                 if _is_head_moving_seg(a_seg):
-                    # R6-B3 / R7-B2: Clear HEAD SHA immediately per-clause BEFORE later archives!
+                    # R6-B3 / R7-B2 / R8-B1: Clear HEAD SHA immediately per-clause BEFORE archives!
                     self._known_head_shas.clear()
                     archive_files.clear()
                     had_head_move_in_cmd = True
+                    if not (a_seg.prog == "git" and a_seg.core_sig == ("git", "commit")):
+                        had_non_commit_head_move = True
                     continue
                 if (
                     a_seg.prog == "git"
@@ -8882,8 +8893,17 @@ class _ActionEvidenceIndex:
             ):
                 return False
 
-            # Check test segment positional path args stay inside `ex_dir`!
+            # Check test segment positional path args and `--rootdir`/`-c` stay inside `ex_dir`!
             t_clean = _strip_shell_redirects(test_seg.args)
+            for ti_p, ta_p in enumerate(t_clean):
+                tlow_p = ta_p.lower()
+                if tlow_p in ("--rootdir", "-c", "--confcutdir") and ti_p + 1 < len(t_clean):
+                    if not _path_inside_extract(t_clean[ti_p + 1], ex_dir):
+                        return False
+                elif tlow_p.startswith(
+                    ("--rootdir=", "--confcutdir=")
+                ) and not _path_inside_extract(ta_p.split("=", 1)[1], ex_dir):
+                    return False
             t_pos, _, _, _ = _extract_runner_positional_and_filter(test_seg.prog, tuple(t_clean))
             for tp in t_pos:
                 if tp in ("-m", "pytest", "py.test", "unittest"):
@@ -9087,16 +9107,27 @@ class _ActionEvidenceIndex:
                     if other.prog in ("echo", "printf"):
                         if _ECHO_SPOOF_SUMMARY_RE.search(other.raw_segment):
                             return False
-                        # Reject arbitrary command substitutions inside echo (`echo "$(tail ...)"`,
-                        # `echo "$(grep -c x; make ...)"`, or backticks)
+                        # Strictly O(N) `str.find` scan rejecting unclosed `$(`, backticks,
+                        # arbitrary commands, and `;`/`&`/`|`/`\n` separators (R8-B2/NB1)!
                         if "`" in other.raw_segment:
                             return False
-                        for m_sub in re.finditer(r"\$\(([^)]*)\)", other.raw_segment):
-                            body_sub = m_sub.group(1).strip()
+                        raw_e = other.raw_segment
+                        pos_e = 0
+                        while True:
+                            s_idx_e = raw_e.find("$(", pos_e)
+                            if s_idx_e == -1:
+                                break
+                            e_idx_e = raw_e.find(")", s_idx_e + 2)
+                            if e_idx_e == -1:
+                                return False
+                            body_sub = raw_e[s_idx_e + 2 : e_idx_e].strip()
                             if not re.match(
                                 r"^(?:grep\s+-c|wc\s+-l|dirname|basename)\b", body_sub
-                            ) or any(op in body_sub for op in (";", "&&", "||", "|", "`", "$(")):
+                            ) or any(
+                                op in body_sub for op in (";", "&", "|", "\n", "\r", "`", "$(")
+                            ):
                                 return False
+                            pos_e = e_idx_e + 1
                         continue
                     if other.core_sig == ("ruff", "format"):
                         continue
@@ -9316,11 +9347,31 @@ class _ActionEvidenceIndex:
         for (cat, _, _, _, _), ex in cat_best.items():
             self._record(cat, ex)
 
-        # R7-B2: Track repo-root HEAD SHA ONLY from `git rev-parse HEAD` (and `git commit` at
-        # repo root) for the red-green test-overlay path; NEVER learn HEAD from `log`/`show`/`push`!
-        # Any HEAD-moving command clears `_known_head_shas` regardless of exit status.
-        if had_head_move_in_cmd:
+        # R7-B2 / R8-B1: Track repo-root HEAD SHA ONLY from `git rev-parse HEAD` (or a sole
+        # unpiped repo-root `git commit` printing `[branch sha]`); NEVER learn HEAD from
+        # `log`/`show`/`push`. Any HEAD-moving command clears `_known_head_shas` regardless of
+        # exit status!
+        if had_non_commit_head_move:
             self._known_head_shas.clear()
+        elif had_head_move_in_cmd:
+            self._known_head_shas.clear()
+            if (
+                status == "succeeded"
+                and combined_out
+                and len(clauses) == 1
+                and len(all_segs) == 1
+                and not clauses[0].has_pipe
+            ):
+                gseg = all_segs[0]
+                if (
+                    gseg.prog == "git"
+                    and gseg.core_sig == ("git", "commit")
+                    and not _git_has_other_repo_flag(gseg)
+                    and _seg_at_repo_root(gseg)
+                ):
+                    m_c = re.search(r"\[[^\]]+\s+([0-9a-fA-F]{7,40})\]", combined_out)
+                    if m_c:
+                        self._known_head_shas = {m_c.group(1).lower()}
         elif status == "succeeded" and combined_out:
             for gseg in all_segs:
                 if (
@@ -9330,11 +9381,7 @@ class _ActionEvidenceIndex:
                 ):
                     continue
                 sub = gseg.core_sig[1] if gseg.core_sig else ""
-                if sub == "commit":
-                    m_c = re.search(r"\[[^\]]+\s+([0-9a-fA-F]{7,40})\]", combined_out)
-                    if m_c:
-                        self._known_head_shas = {m_c.group(1).lower()}
-                elif sub == "rev-parse":
+                if sub == "rev-parse":
                     clean_ga = _strip_shell_redirects(gseg.args)
                     rp_args = [a for a in clean_ga if not a.startswith("-") and a != "rev-parse"]
                     if rp_args in (["HEAD"], ["@"]):

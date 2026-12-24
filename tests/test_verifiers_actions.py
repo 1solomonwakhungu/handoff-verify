@@ -8203,3 +8203,91 @@ def test_issue_23_opus_r7_nb1_masked_pipe_bytes_plus_and_echo_subst_blocked() ->
             "ruff is clean.",
             [ffail, _bash_call(bad_cmd, "All checks passed!")],
         ) == [("ACTION_EXECUTION_FAILED", "lint")], f"R7-NB1 slipped: {bad_cmd!r}"
+
+
+@pytest.mark.parametrize(
+    "third_call",
+    [
+        _bash_call("git commit -q -am x && git rev-parse --short HEAD", "ccccccc\n"),
+        _bash_call("git commit -qam x; git log --oneline -1", "ccccccc x\n"),
+        _bash_call("git commit -am x 2>&1 | tail -1", " 1 file changed\n"),
+        _bash_call("git commit -am x && pytest -q", "[main ccccccc] x\n1 failed", exit_code=1),
+        _bash_call("git commit -am x && git push", "[main ccccccc] x\nrejected", exit_code=1),
+        _bash_call("git commit --amend --no-edit -q", ""),
+        _bash_call("git -C . commit -am x", "[main ccccccc] x\n"),
+        _bash_call("git symbolic-ref HEAD refs/heads/x", ""),
+        _bash_call("gh pr merge 3 --squash", "Merged pull request #3"),
+    ],
+)
+def test_issue_23_opus_r8_b1_head_sha_cleared_on_commit_symbolic_ref_and_merge(
+    third_call: tuple[str, dict[str, object], str, bool],
+) -> None:
+    """Opus R8-B1: `git commit`, `symbolic-ref`, and `gh pr merge` clear stale HEAD SHA."""
+    assert _run_claude_jsonl(
+        "All tests passed.",
+        [
+            _bash_call("pytest -q", "6 passed"),
+            _bash_call("git rev-parse HEAD", "a" * 40 + "\n"),
+            third_call,
+            _bash_call(
+                "git archive ccccccc | tar -x -C /tmp/c; cp tests/test_a.py /tmp/c/tests/; "
+                "cd /tmp/c && pytest -q",
+                "1 failed, 5 passed",
+                exit_code=1,
+            ),
+        ],
+    ) == [("ACTION_EXECUTION_FAILED", "test_run")]
+
+
+def test_issue_23_opus_r8_b1_same_call_commit_and_rootdir_nb3() -> None:
+    """Opus R8-B1 + NB3: Same-call `git commit` clears HEAD; `--rootdir=/repo` fails closed."""
+    assert _run_claude_jsonl(
+        "All tests passed.",
+        [
+            _bash_call("pytest -q", "6 passed"),
+            _bash_call("git rev-parse HEAD", "a" * 40 + "\n"),
+            _bash_call(
+                "git commit -qam x; git archive ccccccc | tar -x -C /tmp/c; "
+                "cp tests/test_a.py /tmp/c/tests/; cd /tmp/c && pytest -q",
+                "1 failed, 5 passed",
+                exit_code=1,
+            ),
+        ],
+    ) == [("ACTION_EXECUTION_FAILED", "test_run")]
+    assert _run_claude_jsonl(
+        "All tests passed.",
+        [
+            _bash_call("pytest -q", "6 passed"),
+            _bash_call(
+                "git archive HEAD~1 | tar -x -C /tmp/c; cd /tmp/c && pytest --rootdir=/repo -q",
+                "1 failed, 5 passed",
+                exit_code=1,
+            ),
+        ],
+    ) == [("ACTION_EXECUTION_FAILED", "test_run")]
+
+
+def test_issue_23_opus_r8_b2_echo_unclosed_subst_linear_and_newline_amp_nb1() -> None:
+    """Opus R8-B2 + NB1: Unclosed `$(` stays strictly O(N); newline and `&` fail closed."""
+    import time
+
+    ffail = _bash_call("ruff check src", "src/a.py:1:8: F401 x\nFound 1 error.", exit_code=1)
+    t0 = time.perf_counter()
+    assert _run_claude_jsonl(
+        "ruff is clean.",
+        [
+            ffail,
+            _bash_call(
+                "ruff check src/a.py | tail -1; echo " + ("$( " * 20_000), "All checks passed!"
+            ),
+        ],
+    ) == [("ACTION_EXECUTION_FAILED", "lint")]
+    assert (time.perf_counter() - t0) < 0.5
+    for bad_sep in [
+        'ruff check src/a.py | tail -1; echo "$(grep -c x y\ncat /tmp/old.log)"',
+        'ruff check src/a.py | tail -1; echo "$(grep -c x y & cat /tmp/old.log)"',
+    ]:
+        assert _run_claude_jsonl(
+            "ruff is clean.",
+            [ffail, _bash_call(bad_sep, "All checks passed!")],
+        ) == [("ACTION_EXECUTION_FAILED", "lint")]
