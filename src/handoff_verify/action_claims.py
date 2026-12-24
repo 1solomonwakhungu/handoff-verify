@@ -26,7 +26,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 
 from handoff_verify.models import Claim
-from handoff_verify.parsers._common import _safe_shlex_split, _split_shell_segments, _strip_heredocs
+from handoff_verify.parsers._common import _safe_shlex_split, _strip_heredocs
 
 # Action categories supported by both extractor and verifier.
 ACTION_TYPES: frozenset[str] = frozenset(
@@ -881,9 +881,9 @@ def _strip_shell_wrappers(tokens: list[str]) -> list[str]:
 
 
 def _extract_subshell_and_substitution_bodies(text: str) -> list[str]:
-    """Extract inner commands from `( ... ) [redirects]`, `$( ... )`, and `{ ...; }` in O(N)."""
+    """Extract inner commands from `( ... ) [redirects]`, `$( ... )`, `<(...)`, and `{ ...; }`."""
     bodies: list[str] = []
-    s = re.sub(r"^(?:(?:do|then|else|!)\s+)+", "", text.strip())
+    s = re.sub(r"^(?:(?:if|elif|while|until|do|then|else|!)\s+)+", "", text.strip())
     if s.startswith(("(", "{")):
         open_ch = s[0]
         close_ch = ")" if open_ch == "(" else "}"
@@ -955,7 +955,11 @@ def _extract_subshell_and_substitution_bodies(text: str) -> list[str]:
                 i += 1
                 continue
             if bt_start is None:
-                if ch == "$" and i + 1 < n and s[i + 1] == "(":
+                if (
+                    (ch == "$" or (not in_dq and ch in ("<", ">")))
+                    and i + 1 < n
+                    and s[i + 1] == "("
+                ):
                     stack.append(i + 2)
                     i += 2
                     continue
@@ -2270,6 +2274,78 @@ def _tokenize_with_var_expansion(
     return tokens
 
 
+def _split_top_level_delims(command: str, delimiters: tuple[str, ...]) -> list[str]:
+    """Split a shell clause on top-level delimiters, respecting quotes, backticks, and `(...)`."""
+    segments: list[str] = []
+    buf: list[str] = []
+    in_sq = False
+    in_dq = False
+    in_bt = False
+    escaped = False
+    paren_depth = 0
+    i = 0
+    n = len(command)
+    while i < n:
+        ch = command[i]
+        if escaped:
+            buf.append(ch)
+            escaped = False
+            i += 1
+            continue
+        if ch == "\\" and not in_sq:
+            buf.append(ch)
+            escaped = True
+            i += 1
+            continue
+        if ch == "'" and not in_dq and not in_bt:
+            in_sq = not in_sq
+            buf.append(ch)
+            i += 1
+            continue
+        if ch == '"' and not in_sq and not in_bt:
+            in_dq = not in_dq
+            buf.append(ch)
+            i += 1
+            continue
+        if ch == "`" and not in_sq:
+            in_bt = not in_bt
+            buf.append(ch)
+            i += 1
+            continue
+        if not in_sq and not in_dq and not in_bt:
+            if ch == "(":
+                paren_depth += 1
+                buf.append(ch)
+                i += 1
+                continue
+            if ch == ")" and paren_depth > 0:
+                paren_depth -= 1
+                buf.append(ch)
+                i += 1
+                continue
+            if paren_depth == 0:
+                matched_delim = None
+                for d in delimiters:
+                    if command.startswith(d, i):
+                        if d == "|" and command.startswith("||", i):
+                            continue
+                        matched_delim = d
+                        break
+                if matched_delim:
+                    seg = "".join(buf).strip()
+                    if seg:
+                        segments.append(seg)
+                    buf = []
+                    i += len(matched_delim)
+                    continue
+        buf.append(ch)
+        i += 1
+    seg = "".join(buf).strip()
+    if seg:
+        segments.append(seg)
+    return segments
+
+
 def _parse_single_pipe_segment(
     raw_seg: str,
     *,
@@ -2294,9 +2370,14 @@ def _parse_single_pipe_segment(
     )
 
     inner_bodies = _extract_subshell_and_substitution_bodies(raw_seg)
-    stripped = raw_seg.strip()
-    is_whole_subshell = (stripped.startswith("(") and stripped.endswith(")")) or (
-        stripped.startswith("{") and stripped.endswith("}")
+    stripped = re.sub(
+        r"^(?:(?:if|elif|while|until|do|then|else|!)\s+)+(?=[({])", "", raw_seg.strip()
+    )
+    is_whole_subshell = bool(
+        stripped.startswith(("(", "{"))
+        and inner_bodies
+        and stripped.endswith((")", "}"))
+        and stripped[1:-1].strip() == inner_bodies[0]
     )
     is_redir_subshell = (
         stripped.startswith(("(", "{"))
@@ -2566,11 +2647,16 @@ def parse_shell_clauses(
             control_block_depth = max(0, control_block_depth - delta_c)
             fn_block_depth = max(0, fn_block_depth - delta_c)
 
-        # Unwrap leading shell control keywords before subshell/group (`do (cd $r; gh ...)`)
+        # Unwrap leading shell control keywords before subshell/group (`if (cd ...)`, `do (cd ...)`)
         orig_trimmed_clause = trimmed_clause
-        trimmed_clause = re.sub(r"^(?:(?:do|then|else|!)\s+)+(?=[({])", "", trimmed_clause)
+        trimmed_clause = re.sub(
+            r"^(?:(?:if|elif|while|until|do|then|else|!)\s+)+(?=[({])", "", trimmed_clause
+        )
         clause_depth = _depth
         has_outer_redirect = False
+        is_subshell_clause = False
+        saved_subdir = active_subdir
+        saved_cwd_unknown = cwd_unknown
         # Catch trailing redirects on `done > file`, `fi > file`, `esac > file`, `} > file`!
         if (
             raw_head_words
@@ -2578,28 +2664,20 @@ def parse_shell_clauses(
             and _has_unquoted_gt(orig_trimmed_clause)
         ):
             has_outer_redirect = True
-        # Strip `(a; b) > log 2>&1` ONCE, then strip nested `(((pytest)))` in O(N) total time
-        if trimmed_clause.startswith("("):
-            clause_depth = max(clause_depth, 1)
-        if trimmed_clause.startswith(("(", "{")) and not trimmed_clause.endswith((")", "}")):
+        # Strip outer `(a; b) [> log]` / `{ a; b; }` ONLY when the opening delimiter matches the end
+        while trimmed_clause.startswith(("(", "{")):
+            open_del = trimmed_clause[0]
             inner_list = _extract_subshell_and_substitution_bodies(trimmed_clause)
-            if inner_list and inner_list[0] != trimmed_clause:
-                pos_in = trimmed_clause.find(inner_list[0])
-                tail_after = (
-                    trimmed_clause[pos_in + len(inner_list[0]) + 1 :] if pos_in >= 0 else ""
-                )
-                if _has_unquoted_gt(tail_after):
-                    has_outer_redirect = True
-                trimmed_clause = inner_list[0]
-        while (trimmed_clause.startswith("(") and trimmed_clause.endswith(")")) or (
-            trimmed_clause.startswith("{") and trimmed_clause.endswith("}")
-        ):
-            if trimmed_clause.startswith("("):
-                clause_depth = max(clause_depth, 1)
-            inner = trimmed_clause[1:-1].strip()
-            if not inner:
+            if not inner_list or inner_list[0] == trimmed_clause:
                 break
-            trimmed_clause = inner
+            pos_in = trimmed_clause.find(inner_list[0])
+            tail_after = trimmed_clause[pos_in + len(inner_list[0]) + 1 :] if pos_in >= 0 else ""
+            if _has_unquoted_gt(tail_after):
+                has_outer_redirect = True
+            if open_del == "(":
+                is_subshell_clause = True
+                clause_depth = max(clause_depth, 1)
+            trimmed_clause = inner_list[0]
         if ";" in trimmed_clause or "&" in trimmed_clause:
             sub_parts = _split_top_level_semicolons_with_bg(trimmed_clause)
             if len(sub_parts) > 1 or (len(sub_parts) == 1 and sub_parts[0][1]):
@@ -2656,7 +2734,7 @@ def parse_shell_clauses(
         elif re.match(r"^case\b", orig_trimmed_clause):
             _invalidate_inline_var_mutations(orig_trimmed_clause, shell_vars)
 
-        and_parts = _split_shell_segments(trimmed_clause, ("&&",))
+        and_parts = _split_top_level_delims(trimmed_clause, ("&&",))
         has_and = len(and_parts) > 1
         has_or = False
         has_pipe = False
@@ -2665,12 +2743,12 @@ def parse_shell_clauses(
         prev_and_was_assign = True
 
         for and_part in and_parts:
-            or_parts = _split_shell_segments(and_part, ("||",))
+            or_parts = _split_top_level_delims(and_part, ("||",))
             if len(or_parts) > 1:
                 has_or = True
             and_part_was_assign = len(or_parts) == 1
             for or_part in or_parts:
-                pipe_parts = _split_shell_segments(or_part, ("|",))
+                pipe_parts = _split_top_level_delims(or_part, ("|",))
                 if len(pipe_parts) > 1:
                     has_pipe = True
                 if len(pipe_parts) == 1 and _apply_standalone_assignments(
@@ -2680,6 +2758,7 @@ def parse_shell_clauses(
                     allow_bind=(
                         not has_or
                         and not is_bg_clause
+                        and not is_subshell_clause
                         and control_block_depth == 0
                         and prev_and_was_assign
                     ),
@@ -2710,7 +2789,29 @@ def parse_shell_clauses(
                             is_negated=clause_is_negated,
                             from_background=is_bg_clause,
                         )
+                    p_seg_head = re.sub(
+                        r"^(?:(?:if|elif|while|until|do|then|else|!)\s+)+(?=[({])",
+                        "",
+                        p_seg.strip(),
+                    )
+                    # R11-B2: `cd` inside a subshell `( ... )`, background `&`, or multi-part
+                    # pipeline never mutates the enclosing shell's working directory!
+                    can_mutate_cwd = (
+                        len(pipe_parts) == 1 and not is_bg_clause and not p_seg_head.startswith("(")
+                    )
                     for s in parsed:
+                        if not (
+                            can_mutate_cwd
+                            and not s.from_substitution
+                            and not s.from_remote_shell
+                            and not s.from_background
+                            and not (
+                                s.from_child_shell
+                                and clause_depth == 0
+                                and not p_seg_head.startswith("{")
+                            )
+                        ):
+                            continue
                         if s.prog == "cd":
                             if (
                                 not s.args
@@ -2748,6 +2849,10 @@ def parse_shell_clauses(
                             cwd_unknown = True
                     segs.extend(parsed)
             prev_and_was_assign = prev_and_was_assign and and_part_was_assign
+
+        if is_subshell_clause or is_bg_clause:
+            active_subdir = saved_subdir
+            cwd_unknown = saved_cwd_unknown
 
         if brace_opens > brace_closes:
             delta_o = brace_opens - brace_closes

@@ -29,6 +29,7 @@ from handoff_verify.action_claims import (
     _START_PWD_SENTINEL,
     ParsedShellClause,
     ParsedShellSegment,
+    _strip_shell_comments,
     classify_command_string,
     extract_action_claims,
     extract_command_core_signature,
@@ -8513,7 +8514,7 @@ class _ActionEvidenceIndex:
         if raw_cmd.lstrip().startswith("(") or re.match(r"^\s*(?:for|while)\s+", raw_cmd):
             return
         for cl in clauses:
-            if cl.has_pipe:
+            if cl.has_pipe or cl.is_background:
                 continue
             # R10-I4 / R11: Allow `cd X || exit 1` or `cd X || { echo no; exit 1; }` when
             # command succeeded AND there is only a single `cd` in the `||` chain!
@@ -8895,8 +8896,10 @@ class _ActionEvidenceIndex:
             }
         )
 
-        def _split_archive_shell_words_with_off(text: str) -> list[tuple[int, str]]:
-            """Strictly O(N) quote- and `$(...)`-aware shell word splitter with start offsets."""
+        def _split_archive_shell_words_with_off(
+            text: str,
+        ) -> tuple[list[tuple[int, str]], bool]:
+            """Strictly O(N) quote- and `$(...)`-aware shell word splitter + balanced flag."""
             words: list[tuple[int, str]] = []
             buf: list[str] = []
             w_start = -1
@@ -8947,7 +8950,8 @@ class _ActionEvidenceIndex:
                         buf.append(ch)
                         i_w += 1
                         continue
-                if not in_sq and not in_dq and sub_depth == 0 and ch in " \t\r\n;|&":
+                # Split on unquoted separators including `(` and `)` outside `$(...)` (R11-NB2)
+                if not in_sq and not in_dq and sub_depth == 0 and ch in " \t\r\n;|&()":
                     if buf:
                         words.append((w_start, "".join(buf)))
                         buf = []
@@ -8960,10 +8964,12 @@ class _ActionEvidenceIndex:
                 i_w += 1
             if buf:
                 words.append((w_start, "".join(buf)))
-            return words
+            is_balanced = not in_sq and not in_dq and sub_depth == 0
+            return words, is_balanced
 
-        def _split_archive_shell_words(text: str) -> list[str]:
-            return [w for _, w in _split_archive_shell_words_with_off(text)]
+        def _split_archive_shell_words(text: str) -> tuple[list[str], bool]:
+            ws, balanced = _split_archive_shell_words_with_off(text)
+            return [w for _, w in ws], balanced
 
         def _path_inside_extract(val: str, ex_dir: str) -> bool:
             nv = _norm_archive_var(val.strip("'\""))
@@ -8999,6 +9005,14 @@ class _ActionEvidenceIndex:
             s = tok.strip("'\"")
             if not s:
                 return False
+            # Response file `@/repo/args.txt` (R11-NB2)
+            if s.startswith("@") and len(s) > 1 and _token_escapes_extract(s[1:], ex_dir):
+                return True
+            # Brace expansion `{/repo/tests,x}` (R11-NB2)
+            if "{" in s and "}" in s and not re.fullmatch(r"\$\{[A-Za-z_][A-Za-z0-9_]*\}", s):
+                for bpart in re.split(r"[{},]", s):
+                    if bpart and _token_escapes_extract(bpart, ex_dir):
+                        return True
             if "=" in s:
                 _, rhs = s.split("=", 1)
                 rhs_s = rhs.strip("'\"")
@@ -9025,6 +9039,60 @@ class _ActionEvidenceIndex:
         _SAFE_TMP_MKTEMP_RE = re.compile(
             r"^\$\(\s*mktemp(?:\s+-[a-zA-Z0-9]+|\s+(?:/tmp|/private/tmp|/var/tmp)/[A-Za-z0-9._-]+)*\s*\)$"
         )
+        _ARCHIVE_SAFE_EXEC_BASES = frozenset(
+            {
+                "pytest",
+                "py.test",
+                "python",
+                "python3",
+                "py",
+                "uv",
+                "uvx",
+                "npm",
+                "npx",
+                "yarn",
+                "pnpm",
+                "bun",
+                "cargo",
+                "go",
+                "make",
+                "jest",
+                "vitest",
+                "mocha",
+                "ctest",
+                "gradle",
+                "mvn",
+                "dotnet",
+                "rspec",
+                "phpunit",
+                "mix",
+                "node",
+                "deno",
+                "poetry",
+                "pdm",
+                "hatch",
+                "tox",
+                "nox",
+                "env",
+                "timeout",
+                "time",
+                "nice",
+                "command",
+                "builtin",
+            }
+        )
+
+        def _skip_var_val_ok(val_s: str) -> bool:
+            return bool(
+                _SAFE_TMP_MKTEMP_RE.fullmatch(val_s)
+                or (
+                    val_s.startswith(("/tmp/", "/private/tmp/", "/var/tmp/"))
+                    and "/../" not in val_s
+                    and not val_s.endswith("/..")
+                    and "$" not in val_s
+                    and "`" not in val_s
+                )
+            )
 
         def _env_assign_ok(
             k_ev: str, raw_val: str, ex_dir: str, skip_var: str | None = None
@@ -9033,31 +9101,29 @@ class _ActionEvidenceIndex:
                 return True
             val_s = raw_val.strip("'\"")
             if skip_var is not None and k_ev == skip_var:
-                return bool(
-                    _SAFE_TMP_MKTEMP_RE.fullmatch(val_s)
-                    or (
-                        val_s.startswith(("/tmp/", "/private/tmp/", "/var/tmp/"))
-                        and "/../" not in val_s
-                        and not val_s.endswith("/..")
-                        and "$" not in val_s
-                        and "`" not in val_s
-                    )
-                )
+                return _skip_var_val_ok(val_s)
             if k_ev == "PYTHONPATH":
                 return all(_path_inside_extract(part, ex_dir) for part in val_s.split(":") if part)
             return all(not _arg_escapes_extract(piece, ex_dir) for piece in val_s.split())
 
         def _env_paths_ok(text: str, ex_dir: str, skip_var: str | None = None) -> bool:
             """Verify env assignments (`PYTHONPATH=`, `PYTEST_ADDOPTS=`, etc.) stay in `ex_dir`."""
-            for w_ev in _split_archive_shell_words(text):
+            words_ev, balanced_ev = _split_archive_shell_words(text)
+            if not balanced_ev:
+                return False
+            for w_ev in words_ev:
                 m_ev = _ENV_ASSIGN_WORD_RE.match(w_ev)
                 if m_ev and not _env_assign_ok(m_ev.group(1), m_ev.group(3), ex_dir, skip_var):
                     return False
             return True
 
-        # Lazy O(N) caches across all archive test checks in this command (R10-NB1)
+        # Lazy strictly O(N) caches across all archive test checks in this command (R11-B1/NB1)
         archive_env_indexed = False
-        cmd_env_assigns: list[tuple[str, str]] = []
+        archive_cmd_balanced = True
+        # Deduplicated path-bearing `(is_pythonpath, val_s) -> set[var_names]` so checking N
+        # distinct extract dirs with N scalar or repeated env assigns stays strictly O(N)!
+        path_env_val_to_vars: dict[tuple[bool, str], set[str]] = {}
+        skip_var_vals: dict[str, set[str]] = {}
         last_var_assign_off: dict[str, int] = {}
         first_git_archive_off = -1
         env_ok_by_dir: dict[tuple[str, str | None], bool] = {}
@@ -9065,17 +9131,30 @@ class _ActionEvidenceIndex:
         extract_scan_cache: dict[tuple[int, int, str], list[Any]] = {}
 
         def _ensure_archive_env_index() -> None:
-            nonlocal archive_env_indexed, first_git_archive_off
+            nonlocal archive_env_indexed, archive_cmd_balanced, first_git_archive_off
             if archive_env_indexed:
                 return
             archive_env_indexed = True
-            first_git_archive_off = raw_cmd.find("git archive")
-            for w_off, w_e in _split_archive_shell_words_with_off(raw_cmd):
+            # R11-B1: Strip heredoc bodies and unquoted `#` comments before word-splitting!
+            clean_arch, _ = _strip_heredocs(raw_cmd)
+            clean_arch = _strip_shell_comments(clean_arch)
+            first_git_archive_off = clean_arch.find("git archive")
+            ws_arch, archive_cmd_balanced = _split_archive_shell_words_with_off(clean_arch)
+            if not archive_cmd_balanced:
+                return
+            for w_off, w_e in ws_arch:
                 m_e = _ENV_ASSIGN_WORD_RE.match(w_e)
                 if m_e:
                     k_e = m_e.group(1)
-                    cmd_env_assigns.append((k_e, m_e.group(3)))
+                    raw_v = m_e.group(3)
                     last_var_assign_off[k_e] = w_off
+                    if k_e in ("PATH", "VIRTUAL_ENV", "HOME", "TMPDIR", "W", "P"):
+                        continue
+                    val_s = raw_v.strip("'\"")
+                    skip_var_vals.setdefault(k_e, set()).add(val_s)
+                    is_pp = k_e == "PYTHONPATH"
+                    if is_pp or any(tok in val_s for tok in ("/", "~", "..", "$", "`", "@", "{")):
+                        path_env_val_to_vars.setdefault((is_pp, val_s), set()).add(k_e)
 
         def _archive_extract_intact(
             ex_ci: int,
@@ -9087,8 +9166,10 @@ class _ActionEvidenceIndex:
             *,
             require_test_overlay: bool = False,
         ) -> bool:
-            """Strict allowlist verifying `ex_dir` wasn't overlaid or redirected (N5/R3-R10)."""
+            """Strict allowlist verifying `ex_dir` wasn't overlaid or redirected (N5/R3-R11)."""
             _ensure_archive_env_index()
+            if not archive_cmd_balanced:
+                return False
             var_name: str | None = None
             if ex_dir.startswith("$"):
                 m_vn = re.match(r"^\$([A-Za-z_][A-Za-z0-9_]*)(?:/|$)", ex_dir)
@@ -9099,25 +9180,57 @@ class _ActionEvidenceIndex:
                 if first_git_archive_off >= 0 and last_off > first_git_archive_off:
                     return False
 
-            # Check `PYTHONPATH`, `PYTEST_ADDOPTS`, etc. (cached per `ex_dir` -> O(N) total!)
+            # Check `PYTHONPATH`, `PYTEST_ADDOPTS`, etc. (deduplicated O(N) across N dirs!)
             ekey = (ex_dir, var_name)
             env_ok = env_ok_by_dir.get(ekey)
             if env_ok is None:
-                env_ok = all(
-                    _env_assign_ok(k_a, v_a, ex_dir, var_name) for k_a, v_a in cmd_env_assigns
-                )
+                env_ok = True
+                if var_name is not None and not all(
+                    _skip_var_val_ok(vs) for vs in skip_var_vals.get(var_name, ())
+                ):
+                    env_ok = False
+                if env_ok:
+                    for (is_pp, val_s), k_set in path_env_val_to_vars.items():
+                        if var_name is not None and k_set == {var_name}:
+                            continue
+                        if is_pp:
+                            if not all(
+                                _path_inside_extract(part, ex_dir)
+                                for part in val_s.split(":")
+                                if part
+                            ):
+                                env_ok = False
+                                break
+                        elif not all(
+                            not _arg_escapes_extract(piece, ex_dir) for piece in val_s.split()
+                        ):
+                            env_ok = False
+                            break
                 env_ok_by_dir[ekey] = env_ok
             if not env_ok or not _env_paths_ok(test_seg.raw_segment, ex_dir, var_name):
                 return False
 
-            # Check wrapper flags in `test_seg.raw_segment` (`uv run --project /repo pytest`,
-            # `env -C /repo pytest`, etc.) — skip leading env assigns and the executable itself!
-            raw_t_words = _strip_shell_redirects(_split_archive_shell_words(test_seg.raw_segment))
+            # Check executable + wrapper flags in `test_seg.raw_segment` (`uv run --project /repo`,
+            # `/repo/scripts/run_tests.sh`, `env -C /repo pytest`, etc.) (R10-B1/R11-NB2)!
+            raw_t_all, raw_t_bal = _split_archive_shell_words(test_seg.raw_segment)
+            if not raw_t_bal:
+                return False
+            raw_t_words = _strip_shell_redirects(raw_t_all)
             wi_t = 0
             while wi_t < len(raw_t_words) and _ENV_ASSIGN_WORD_RE.match(raw_t_words[wi_t]):
                 wi_t += 1
             if wi_t < len(raw_t_words):
-                wi_t += 1  # skip executable word (`$P`, `/repo/.venv/bin/pytest`, `uv`, `pytest`)
+                exec_w = raw_t_words[wi_t].strip("'\"")
+                exec_base = posixpath.basename(exec_w).lower()
+                is_known_exec = (
+                    exec_w in ("$P", "${P}")
+                    or exec_base in _ARCHIVE_SAFE_EXEC_BASES
+                    or bool(re.fullmatch(r"python(?:\d+(?:\.\d+)*)?", exec_base))
+                    or _path_inside_extract(exec_w, ex_dir)
+                )
+                if not is_known_exec:
+                    return False
+                wi_t += 1
             for rw_t in raw_t_words[wi_t:]:
                 m_rw = _ENV_ASSIGN_WORD_RE.match(rw_t)
                 if m_rw:
@@ -9126,7 +9239,7 @@ class _ActionEvidenceIndex:
                 elif _arg_escapes_extract(rw_t, ex_dir):
                     return False
 
-            # Reject ANY test arg containing `/`, `~`, `..`, `$`, or `` ` `` outside `ex_dir`
+            # Reject ANY test arg containing `/`, `~`, `..`, `$`, `` ` ``, `@`, `{` outside `ex_dir`
             t_clean = _strip_shell_redirects(test_seg.args)
             for ta_p in t_clean:
                 if _arg_escapes_extract(ta_p, ex_dir):
@@ -9197,7 +9310,30 @@ class _ActionEvidenceIndex:
                                 cp_pos.append(ca)
                             ci_cp += 1
                         srcs_m = cp_pos if cp_target_dir is not None else cp_pos[:-1]
-                        if srcs_m:
+                        dst_m = (
+                            cp_target_dir
+                            if cp_target_dir is not None
+                            else (cp_pos[-1] if len(cp_pos) >= 2 else None)
+                        )
+                        dst_ok = False
+                        if dst_m is not None and _path_inside_extract(dst_m, ex_dir):
+                            d_norm = _norm_archive_var(dst_m.strip("'\""))
+                            d_rel = (
+                                d_norm[len(ex_dir) + 1 :]
+                                if d_norm.startswith(ex_dir + "/")
+                                else ("" if d_norm in (ex_dir, ".") else d_norm)
+                            )
+                            d_low = d_rel.lower().strip("/")
+                            d_base = posixpath.basename(d_low)
+                            # Allow copying ONLY into test dirs or test files inside `ex_dir`
+                            # (rejects `cp tests/conftest.py /tmp/c/src/m.py`, R11-NB2)!
+                            dst_ok = bool(
+                                d_low.startswith(("tests/", "test/"))
+                                or d_low in ("tests", "test")
+                                or d_base.startswith("test_")
+                                or d_base.endswith(("_test.py", ".test.ts", ".test.js"))
+                            )
+                        if srcs_m and dst_ok:
                             all_tests_cp = True
                             for src_m in srcs_m:
                                 s_raw = src_m.strip("'\"")
