@@ -47,7 +47,7 @@ export const metadata: Metadata = {
     title:
       "Compare handoff-verify vs LLM-as-a-Judge, Ragas, DeepEval & Braintrust",
     description:
-      "Side-by-side comparison of deterministic transcript verification ($0, zero LLM calls, 0.60 ms median) vs LLM judges, eval frameworks, manual review, and tests.",
+      "Side-by-side comparison of deterministic transcript verification ($0, zero LLM calls, 0.54 ms median) vs LLM judges, eval frameworks, manual review, and tests.",
   },
 };
 

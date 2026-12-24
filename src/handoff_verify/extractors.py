@@ -17,6 +17,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
+from handoff_verify.action_claims import extract_action_claims
 from handoff_verify.models import AssistantMessage, Claim, ParsedTranscript
 from handoff_verify.verifiers._paths import (
     KNOWN_EXTENSIONLESS_FILES,
@@ -1934,5 +1935,6 @@ def extract_claims(
         )
         claims.extend(extract_quote_claims(msg.text, message_index=msg.index, base_dirs=base_dirs))
         claims.extend(extract_scope_claims(msg.text, message_index=msg.index, base_dirs=base_dirs))
+        claims.extend(extract_action_claims(msg.text, message_index=msg.index, base_dirs=base_dirs))
 
     return claims

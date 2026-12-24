@@ -10,21 +10,22 @@
 
 Website: [handoff-verify.harlo.dev](https://handoff-verify.harlo.dev) · Compare: [handoff-verify.harlo.dev/compare](https://handoff-verify.harlo.dev/compare) · PyPI: [`handoff-verify`](https://pypi.org/project/handoff-verify/) · Author: [harlo.dev](https://harlo.dev)
 
-AI coding agents and subagents frequently hand back confident reports containing subtle ungrounded claims: citing `path:line` pointers they never read (or read before a line-shifting edit), altering quoted code snippets, or claiming *"no other callers anywhere in the codebase"* after a truncated or subdirectory-scoped grep — or *"reviewed all pages"* while leaving a pagination cursor unread.
+AI coding agents and subagents frequently hand back confident reports containing subtle ungrounded claims: citing `path:line` pointers they never read (or read before a line-shifting edit), altering quoted code snippets, claiming *"no other callers anywhere in the codebase"* after a truncated or subdirectory-scoped grep, claiming *"reviewed all pages"* while leaving a pagination cursor unread — or **claiming an action was completed** (*"The message was sent"*, *"All tests passed"*, *"Pushed to origin"*, *"Deployed to production"*) with **zero corresponding tool call** or only a failed execution behind it.
 
-`handoff-verify` parses an agent's local JSONL tool-call transcript (`transcript.jsonl`) and deterministically checks every claim in its final handoff against what the agent actually observed:
+`handoff-verify` parses an agent's local JSONL tool-call transcript (`transcript.jsonl`) and deterministically checks every claim in its final handoff against what the agent actually observed and executed:
 
 - **File pointers (`path:line`, `path:start-end`, `#L10-L20`):** Was the file actually read? Were the cited lines inside the read window (`offset`/`limit`)? Was the file edited afterward without re-reading (or changed on disk when `--repo` is supplied)?
 - **Verbatim quotes (inline & fenced):** Does the quoted snippet actually appear in what the agent read, wrote, or observed in command output (exact or whitespace/operator-normalized)?
 - **Absence & completeness scope receipts:** When an agent claims *"no other callers"*, *"no matches"*, *"not used anywhere"*, or *"reviewed all pages"*, did it actually run an untruncated search across the claimed scope, and were all pagination cursors followed?
+- **Action-completion receipts:** When an agent claims it executed a concrete tool-backed action (ran tests/build/lint, sent a message/email/notification/webhook, committed/pushed/opened or merged a PR, deployed, ran a migration, created/edited/deleted a file, or ran a shell command), did a matching tool call or command actually run — and succeed when claiming success? Negations (*"I did not push"*), hypotheticals/next steps, fenced examples, quoted text, and descriptive prose (*"The function sends an email"*) are cleanly ignored.
 
-### Key Constraints & Specs (`v0.1.1` · Updated 2026)
+### Key Constraints & Specs (`v0.2.0` · Updated 2026)
 
 - **Pricing & License:** `$0 / Free / Open Source` (MIT License)
 - **Execution Model:** `Zero LLM calls` · `Deterministic & Read-only` · `No network / No API key`
 - **Runtime:** Python `>=3.11` standard library only (`0` third-party runtime dependencies; macOS, Linux, Windows)
 - **Harnesses & Hooks:** Claude Code `Stop` & `SubagentStop` hooks, Codex CLI transcript auditing, and Generic JSONL
-- **Latency:** `0.60 ms` median verify on the bundled 32-case eval suite (`~56.8 ms` end-to-end CLI wall time; up to `94.7 MB/s` on multi-megabyte transcripts)
+- **Latency:** `0.54 ms` median verify on the bundled 44-case eval suite (`~52.7 ms` end-to-end CLI wall time; up to `113.2 MB/s` on multi-megabyte transcripts)
 - **Noise Discipline:** Silent on clean passes (`--quiet-on-pass` or hook mode) with actionable findings on ungrounded claims
 - **Honest Scope Boundary:** Verifies transcript grounding only — does **not** judge code correctness, architecture, or security, and does **not** run unit tests
 
@@ -145,7 +146,7 @@ handoff-verify check session.jsonl --json          # same as --format json
 
 Run `handoff-verify <subcommand> --help` for flags, examples, and exit codes.
 
-Run the bundled 32-case evaluation suite (24 seeded cases + 8 realistic messy-session cases, shipped in both source checkouts and built wheels; pass `--cases-dir <path>` to run a custom local suite):
+Run the bundled 44-case evaluation suite (24 original seeded cases + 8 realistic messy-session cases + 12 action-completion cases, shipped in both source checkouts and built wheels; pass `--cases-dir <path>` to run a custom local suite):
 
 ```bash
 # Exit 0 when all targets pass, exit 1 if targets are missed, exit 2 on missing/invalid manifest
@@ -286,6 +287,17 @@ $ handoff-verify check evals/cases/clean_01_claude_single_read.jsonl
 PASS: 0 findings (6 claims checked, 1 file read, 1.0ms)
 ```
 
+### Unbacked action claim with zero tool calls (`exit 1`, text format)
+
+```console
+$ handoff-verify check evals/cases/fail_17_claude_zero_tool_message_sent.jsonl
+FAIL: 1 finding (1 error; 1 claim checked, 0 files read, 0.3ms)
+  [ERROR] UNBACKED_ACTION_CLAIM: Claimed `The message was sent` (`message_send`), but the transcript contains zero tool calls.
+    Claim (action): The message was sent
+    Evidence: action_type=message_send; total_tool_events=0; matching_executions=0; reason=no tool calls at all in transcript
+    Next step: Invoke the messaging/email/webhook tool before claiming the message was sent, or clarify nothing was sent.
+```
+
 ### Truncated search claimed as *"no other matches"* (`exit 1`, text format)
 
 ```console
@@ -407,29 +419,32 @@ $ handoff-verify check evals/cases/fail_11_claude_subagent_fabricated.jsonl --fo
 | `NARROW_SEARCH_SCOPE` | `error` | Repo-wide (or wider) absence claim backed only by a subdirectory search |
 | `UNREAD_PAGINATION_CURSOR` | `error` | Completeness/absence claim made while a tool returned `has_more` / `nextCursor` that was never followed |
 | `EXCLUDED_SEARCH_DIRS` | `warning` | Search explicitly excluded non-trivial directories not acknowledged in the claim |
+| `UNBACKED_ACTION_CLAIM` | `error` | Claimed a concrete tool-backed action (tests, build, lint, message/email, git commit/push, PR create/merge, deploy, migration, file edit/delete, command, or external tool) with zero completed matching tool calls in the transcript |
+| `ACTION_EXECUTION_FAILED` | `error` | Claimed a concrete action succeeded/passed/completed, but every matching tool call or command execution failed (`is_error=true` or non-zero exit code) with no subsequent successful retry |
 
 ---
 
-## Benchmarks & 32-Case Seeded Eval Results
+## Benchmarks & 44-Case Seeded Eval Results
 
 ### Seeded evaluation suite (`handoff-verify eval`)
 
-Measured via `uv run handoff-verify eval --format markdown` on macOS (Apple Silicon / `arm64`, Python 3.13.14) across the bundled 32-case **seeded evaluation suite** (`evals/manifest.json` + `evals/cases/`: 16 clean sessions and 16 planted failures across Claude Code, Codex CLI, and Generic JSONL, including 8 real-session-shaped `real_session` regression fixtures covering redirected log readbacks, `rg -n -C` / adjacent grep lines, parent/subagent path relays, negated mentions, and non-code absence phrases). Because these cases were authored alongside the verifier as a deterministic regression benchmark rather than a held-out production corpus, treat the table below as baseline regression coverage rather than a guarantee on arbitrary real-world phrasings.
+Measured via `uv run handoff-verify eval --format markdown` on macOS (Apple Silicon / `arm64`, Python 3.13.14) across the bundled 44-case **seeded evaluation suite** (`evals/manifest.json` + `evals/cases/`: 22 clean sessions and 22 planted failures across Claude Code, Codex CLI, and Generic JSONL, including 8 real-session-shaped `real_session` regression fixtures and 12 `actions` / false-positive-guard fixtures covering zero-tool messaging claims, failed tests/edits/emails claimed as passing, unbacked git push/PR/deploy claims, and negated/hypothetical/descriptive prose). Additionally calibrated against 121 local real transcripts (100 Claude Code + 23 Codex CLI): **0 / 121 (0.00%)** false-positive action findings and **100% (10/10)** caught under zero-tool ablation. Because the seeded suite was authored alongside the verifier as a deterministic regression benchmark rather than a held-out production corpus, treat the table below as baseline regression coverage rather than a guarantee on arbitrary real-world phrasings.
 
 | Metric | Measured (macOS arm64 / Python 3.13.14) | Target |
 | --- | ---: | ---: |
-| Cases | 32 (16 clean / 16 failures) | — |
-| Precision | **100.0%** (16 TP, 0 FP) | 100.0% |
-| Recall | **100.0%** (16/16) | >= 90.0% |
-| False Positive Rate | **0.0%** (0/16) | 0.0% |
+| Cases | 44 (22 clean / 22 failures) | — |
+| Precision | **100.0%** (22 TP, 0 FP) | 100.0% |
+| Recall | **100.0%** (22/22) | >= 90.0% |
+| False Positive Rate | **0.0%** (0/22) | 0.0% |
 | Expected Code Match | **100.0%** | 100.0% |
-| Median Latency | **0.60 ms** | < 50.0 ms |
-| P95 / Max Latency | **1.38 ms / 1.56 ms** | — |
+| Median Latency | **0.54 ms** | < 50.0 ms |
+| P95 / Max Latency | **0.99 ms / 1.51 ms** | — |
 
 | Category | Total | Clean | Failures | TP | TN | FP | FN |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `actions` | 11 | 5 | 6 | 6 | 5 | 0 | 0 |
 | `cross_harness` | 4 | 2 | 2 | 2 | 2 | 0 | 0 |
-| `false_positive_guard` | 1 | 1 | 0 | 0 | 1 | 0 | 0 |
+| `false_positive_guard` | 2 | 2 | 0 | 0 | 2 | 0 | 0 |
 | `pagination` | 2 | 1 | 1 | 1 | 1 | 0 | 0 |
 | `pointers` | 6 | 3 | 3 | 3 | 3 | 0 | 0 |
 | `quotes` | 4 | 2 | 2 | 2 | 2 | 0 | 0 |
@@ -443,10 +458,10 @@ Measured on the same machine (macOS `arm64`, Python 3.13.14):
 
 | Workload | Transcript size | Parse | Verify | Total (median) | Throughput |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Small session (25 reads × 100 lines) | 115 KB | 1.28 ms | 1.22 ms | **2.50 ms** | 44.8 MB/s |
-| Medium session (250 reads × 100 lines) | 1.14 MB | 9.98 ms | 2.73 ms | **12.74 ms** | 89.4 MB/s |
-| Large session (1,250 reads × 100 lines) | 5.76 MB | 48.53 ms | 10.03 ms | **60.77 ms** | 94.7 MB/s |
-| End-to-end CLI (`handoff-verify check clean_01 --quiet-on-pass`, 15 runs) | 1.6 KB | — | — | **56.8 ms** | *(~54.7 ms Python startup)* |
+| Small session (25 reads × 100 lines) | 115 KB | 1.09 ms | 1.36 ms | **2.44 ms** | 45.9 MB/s |
+| Medium session (250 reads × 100 lines) | 1.13 MB | 8.52 ms | 2.75 ms | **11.25 ms** | 100.6 MB/s |
+| Large session (1,250 reads × 100 lines) | 5.72 MB | 41.24 ms | 9.13 ms | **50.57 ms** | 113.2 MB/s |
+| End-to-end CLI (`handoff-verify check clean_01 --quiet-on-pass`, 15 runs) | 1.6 KB | — | — | **52.7 ms** | *(~51 ms Python startup)* |
 
 Reproduce the eval and scaling numbers locally:
 
@@ -516,7 +531,7 @@ Supported generic record types: `meta`, `file_read`, `file_edit`, `search`, `com
 
 | Approach | Cost | Latency | Zero-LLM & Deterministic | What It Catches | Honest Limitations | Setup Time |
 | --- | --- | --- | --- | --- | --- | --- |
-| **`handoff-verify`** | `$0` / Free / Open Source (MIT, 0 API tokens) | `0.60 ms` verify (`~57 ms` CLI wall time) | Yes — zero LLM calls, read-only, offline, no API key | Hallucinated `path:line` pointers, out-of-window / stale post-edit reads, altered or misattributed code quotes, unbacked *"no other callers"*, truncated grep, unread pagination cursors | Does **not** judge code correctness, architecture, or run unit tests; inline scripts slicing files may not map back to exact line numbers | `< 60s` (`uvx handoff-verify check --latest` or `init --write`) |
+| **`handoff-verify`** | `$0` / Free / Open Source (MIT, 0 API tokens) | `0.54 ms` verify (`~53 ms` CLI wall time) | Yes — zero LLM calls, read-only, offline, no API key | Hallucinated `path:line` pointers, out-of-window / stale post-edit reads, altered or misattributed code quotes, unbacked *"no other callers"*, truncated grep, unread pagination cursors, and unbacked/failed action-completion claims (*"message was sent"*, *"all tests passed"*, *"pushed to origin"*) | Does **not** judge code correctness, architecture, or run unit tests; inline scripts slicing files may not map back to exact line numbers | `< 60s` (`uvx handoff-verify check --latest` or `init --write`) |
 | **LLM-as-a-judge / critic subagents** | Per-token API cost on every handoff | Seconds to tens of seconds | No — probabilistic verdicts vary across runs and models | Semantic reasoning gaps, architectural trade-offs, code quality, rubric adherence | Expensive on every Stop hook; can hallucinate or miss `offset`/`limit` boundaries, post-edit line shifts, or `head_limit=5` truncation | Minutes to hours |
 | **Ragas / DeepEval / Braintrust** | OSS SDK + LLM judge API fees (or hosted SaaS tiers) | Seconds per eval batch | Mostly LLM-scored metrics; requires external deps / keys | Offline RAG faithfulness, prompt regression suites, dataset scoring, hosted eval dashboards | Built for dataset/CI evaluation rather than parsing Claude Code or Codex CLI `transcript.jsonl` inside a sub-100ms local Stop hook | 15–60+ minutes |
 | **Manual code review of agent reports** | Human engineering time | Minutes to hours | Human judgment (high nuance, fatigue-prone on line numbers) | Business logic correctness, product intent, maintainability, nuanced edge cases | Tedious and error-prone to verify every `path:line`, quote, and grep truncation flag by hand | Immediate (does not scale) |

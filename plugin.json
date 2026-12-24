@@ -1,8 +1,8 @@
 {
   "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
   "name": "handoff-verify",
-  "version": "0.1.1",
-  "description": "Deterministic, zero-LLM claim and scope verification for AI coding agents and subagents. Verifies file pointers, verbatim code quotes, and search/pagination scope receipts against tool-call transcripts.",
+  "version": "0.2.0",
+  "description": "Deterministic, zero-LLM claim and scope verification for AI coding agents and subagents. Verifies file pointers, verbatim code quotes, search/pagination scope receipts, and tool-backed action-completion claims against tool-call transcripts.",
   "author": {
     "name": "Solomon Wakhungu",
     "url": "https://github.com/1solomonwakhungu"
@@ -24,8 +24,8 @@
     "com.openai": {
       "interface": {
         "displayName": "handoff-verify",
-        "shortDescription": "Verify agent file pointers, code quotes, and search scope receipts.",
-        "longDescription": "Parse Claude Code, Codex CLI, or Generic JSONL tool-call transcripts and deterministically verify cited path:line pointers, verbatim code quotes, and absence or completeness claims with zero LLM calls and zero third-party runtime dependencies.",
+        "shortDescription": "Verify agent file pointers, code quotes, scope receipts, and action claims.",
+        "longDescription": "Parse Claude Code, Codex CLI, or Generic JSONL tool-call transcripts and deterministically verify cited path:line pointers, verbatim code quotes, absence or completeness claims, and tool-backed action-completion claims with zero LLM calls and zero third-party runtime dependencies.",
         "developerName": "Solomon Wakhungu",
         "category": "Developer Tools",
         "capabilities": [

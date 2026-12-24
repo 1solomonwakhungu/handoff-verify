@@ -33,7 +33,7 @@ export const metadata: Metadata = {
     siteName: "handoff-verify",
     title: "handoff-verify — Zero-LLM Claim & Scope Verification for AI Agents",
     description:
-      "Verify path:line pointers, quoted snippets, and 'no other callers' scope claims deterministically against Claude Code, Codex CLI, and generic JSONL transcripts.",
+      "Verify path:line pointers, quoted snippets, 'no other callers' scope claims, and tool-backed action claims deterministically against Claude Code, Codex CLI, and generic JSONL transcripts.",
   },
   twitter: {
     card: "summary_large_image",

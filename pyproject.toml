@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "handoff-verify"
-version = "0.1.1"
+version = "0.2.0"
 description = "Deterministic, zero-LLM claim and scope verification for AI coding agents and subagents."
 readme = "README.md"
 license = { file = "LICENSE" }

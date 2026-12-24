@@ -533,8 +533,9 @@ def build_parser() -> argparse.ArgumentParser:
         "check",
         help="Verify claims in a transcript against observed tool-call evidence.",
         description=(
-            "Check every file pointer, verbatim quote and absence/completeness claim in the "
-            "agent's final message against what its tool calls actually observed."
+            "Check every file pointer, verbatim quote, absence/completeness claim, and "
+            "action-completion claim in the agent's final message against what its tool calls "
+            "actually executed and observed."
         ),
         epilog=_CHECK_EPILOG,
         formatter_class=argparse.RawDescriptionHelpFormatter,

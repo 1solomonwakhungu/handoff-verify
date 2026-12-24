@@ -6,7 +6,7 @@ from dataclasses import dataclass, field, fields, is_dataclass
 from pathlib import Path
 from typing import Any, Literal
 
-ClaimKind = Literal["pointer", "quote", "absence", "completeness"]
+ClaimKind = Literal["pointer", "quote", "absence", "completeness", "action"]
 Severity = Literal["error", "warning", "info"]
 SourceFormat = Literal["claude_code", "codex", "generic", "unknown"]
 FileEditOperation = Literal["edit", "write", "delete", "bash_modify"]
@@ -167,6 +167,8 @@ class Claim(_SerializableMixin):
     snippet: str | None = None
     context: str = ""
     message_index: int | None = None
+    action_type: str | None = None
+    claims_success: bool | None = None
 
 
 @dataclass

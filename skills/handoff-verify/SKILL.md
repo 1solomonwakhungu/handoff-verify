@@ -1,6 +1,6 @@
 ---
 name: handoff-verify
-description: 'Use when reviewing a subagent report or agent handoff before trusting or repeating it, when asked to verify, audit, or fact-check what an agent claimed (hallucinated file/line citations, made-up code quotes, "no other callers", "not used anywhere", "checked all files", "reviewed all pages"), when a Stop or SubagentStop hook prints "handoff-verify: FAIL", when auditing a Claude Code or Codex CLI transcript, or when asked to set up Stop/SubagentStop verification hooks. Checks every path:line pointer, quoted snippet, and absence or completeness claim in the final message against the tool-call transcript. Deterministic, local, read-only, no network or LLM calls. Does not judge whether code is correct or tests pass. First command: uvx handoff-verify check <transcript.jsonl> --repo . --format markdown --quiet-on-pass'
+description: 'Use when reviewing a subagent report or agent handoff before trusting or repeating it, when asked to verify, audit, or fact-check what an agent claimed (hallucinated file/line citations, made-up code quotes, "no other callers", "not used anywhere", "checked all files", "reviewed all pages", or unbacked action claims like "message was sent", "all tests passed", "pushed to origin", "deployed"), when a Stop or SubagentStop hook prints "handoff-verify: FAIL", when auditing a Claude Code or Codex CLI transcript, or when asked to set up Stop/SubagentStop verification hooks. Checks every path:line pointer, quoted snippet, absence/completeness claim, and tool-backed action-completion claim in the final message against the tool-call transcript. Deterministic, local, read-only, no network or LLM calls. Does not judge whether code is correct or tests pass. First command: uvx handoff-verify check <transcript.jsonl> --repo . --format markdown --quiet-on-pass'
 license: MIT
 compatibility: Requires uv (uvx) or pipx; Python >= 3.11. Reads Claude Code and Codex CLI JSONL transcripts. Hook auto-wiring (init) is Claude Code only.
 ---
@@ -9,7 +9,7 @@ compatibility: Requires uv (uvx) or pipx; Python >= 3.11. Reads Claude Code and 
 
 **Run `handoff-verify ...`** (if not on `PATH`, prefix with `uvx handoff-verify ...`; no `uv`? use `pipx run handoff-verify ...`).
 
-Deterministically verifies every `path:line` pointer, quoted code snippet, and absence/completeness claim (`"no other callers"`, `"not used anywhere"`, `"checked all files"`, `"reviewed all pages"`) in an agent's final report against what the tool-call transcript actually read and searched.
+Deterministically verifies every `path:line` pointer, quoted code snippet, absence/completeness claim (`"no other callers"`, `"not used anywhere"`, `"checked all files"`, `"reviewed all pages"`), and tool-backed action-completion claim (`"message was sent"`, `"all tests passed"`, `"pushed to origin"`, `"deployed"`) in an agent's final report against what the tool-call transcript actually read, searched, and executed.
 
 ## When to Run
 
@@ -54,6 +54,8 @@ Prefer `--format markdown --quiet-on-pass` (or `--format md`) for compact findin
 | `NARROW_SEARCH_SCOPE` | Repo-wide (or wider) absence claim backed only by a subdirectory search | Search the full claimed scope, or narrow the claim |
 | `UNREAD_PAGINATION_CURSOR` | Claimed `"all pages"` / `"all results"` with an unread `has_more` / `nextCursor` | Fetch remaining pages, or state how many pages were checked |
 | `EXCLUDED_SEARCH_DIRS` *(warning only)* | Search explicitly excluded non-trivial directories not acknowledged in the claim | Re-search including them, or state the exclusion |
+| `UNBACKED_ACTION_CLAIM` | Claimed a concrete tool-backed action (tests, build, lint, message/email, push, PR, deploy, migration, edit/delete, command) with zero completed matching tool calls | Run the claimed tool/command before reporting it done, or state it was not run |
+| `ACTION_EXECUTION_FAILED` | Claimed a concrete action succeeded/passed/completed, but every matching tool call or command failed (`is_error=true` or non-zero exit) | Re-run until it succeeds, or report the failure honestly |
 
 ## Transcript Locations
 

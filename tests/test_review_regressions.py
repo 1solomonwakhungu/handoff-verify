@@ -1055,13 +1055,22 @@ def test_r2_3_scoped_anywhere_in_dir_or_file_is_clean() -> None:
 
 
 def test_r2_4_ordinary_closing_prose_produces_zero_findings() -> None:
+    pytest_cmd = CommandEvent(
+        event_index=1,
+        tool_name="Bash",
+        command="pytest",
+        stdout="5 passed in 0.1s",
+        exit_code=0,
+    )
     tr = ParsedTranscript(
         cwd="/repo",
+        events=[pytest_cmd],
         file_reads=[
             FileReadEvent(
                 event_index=0, tool_name="Read", file_path="src/a.py", start_line=1, end_line=10
             )
         ],
+        commands=[pytest_cmd],
         assistant_messages=[
             AssistantMessage(
                 index=0,
@@ -1079,6 +1088,13 @@ def test_r2_4_ordinary_closing_prose_produces_zero_findings() -> None:
         ],
     )
     assert verify_transcript(tr).findings == []
+    # Without the pytest execution, claiming "All tests pass" is caught as UNBACKED_ACTION_CLAIM
+    tr_no_tests = ParsedTranscript(
+        cwd="/repo",
+        file_reads=tr.file_reads,
+        assistant_messages=tr.assistant_messages,
+    )
+    assert [f.code for f in verify_transcript(tr_no_tests).findings] == ["UNBACKED_ACTION_CLAIM"]
 
 
 def test_r2_5_signature_and_call_shorthands_are_clean() -> None:

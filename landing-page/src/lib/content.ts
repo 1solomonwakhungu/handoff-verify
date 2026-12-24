@@ -13,8 +13,8 @@ export const SIDEFX_REPO_URL = "https://github.com/1solomonwakhungu/sidefx";
 export const COMPACT_LEDGER_URL = "https://compact-ledger.harlo.dev";
 export const COMPACT_LEDGER_REPO_URL =
   "https://github.com/1solomonwakhungu/compact-ledger";
-export const APP_VERSION = "0.1.1";
-export const UPDATED_DATE = "2026-12-12";
+export const APP_VERSION = "0.2.0";
+export const UPDATED_DATE = "2026-12-24";
 export const UPDATED_LABEL = "Updated 2026";
 
 export interface SpecRow {
@@ -39,7 +39,7 @@ export const SPEC_TABLE_ROWS: SpecRow[] = [
     category: "Core Purpose",
     specification: "Deterministic transcript verifier",
     details:
-      "Verify AI agent claims, catch hallucinated file line numbers, check verbatim code quotes, and audit subagent handoff scope receipts.",
+      "Verify AI agent claims, catch hallucinated file line numbers, check verbatim code quotes, audit subagent handoff scope receipts, and flag unbacked or failed action-completion claims ('message was sent', 'all tests passed', 'pushed to origin').",
   },
   {
     category: "Harnesses & Hooks",
@@ -62,15 +62,15 @@ export const SPEC_TABLE_ROWS: SpecRow[] = [
   },
   {
     category: "Measured Verification Latency",
-    specification: "0.60 ms median verify · 56.8 ms CLI wall time",
+    specification: "0.54 ms median verify · 52.7 ms CLI wall time",
     details:
-      "Bundled 32-case eval suite on macOS arm64 / Python 3.13.14 (P95 1.38 ms, max 1.56 ms). Linear scaling: 2.50 ms (115 KB), 12.74 ms (1.14 MB), 60.77 ms (5.76 MB, 94.7 MB/s).",
+      "Bundled 44-case eval suite on macOS arm64 / Python 3.13.14 (P95 0.99 ms, max 1.51 ms). Linear scaling: 2.44 ms (115 KB), 11.25 ms (1.13 MB), 50.57 ms (5.72 MB, 113.2 MB/s).",
   },
   {
     category: "Eval & Calibration Coverage",
-    specification: "100.0% precision / recall on 32-case seeded suite",
+    specification: "100.0% precision / recall on 44-case seeded suite",
     details:
-      "16 TP, 0 FP, 0.0% FPR, 100.0% expected code match across 12 stable finding codes. Calibrated against 1,571 real Claude Code sessions (972 main, 599 subagents).",
+      "22 TP, 0 FP, 0.0% FPR, 100.0% expected code match across 14 stable finding codes. Calibrated against 1,571 real Claude Code sessions plus 121 local Claude Code & Codex transcripts (0.00% action FP).",
   },
   {
     category: "Honest Scope Boundary",
@@ -80,7 +80,7 @@ export const SPEC_TABLE_ROWS: SpecRow[] = [
   },
   {
     category: "Release & Freshness",
-    specification: "v0.1.1 · Updated 2026",
+    specification: "v0.2.0 · Updated 2026",
     details:
       "Published on PyPI (handoff-verify) and GitHub (1solomonwakhungu/handoff-verify) with versioned JSON output schema_version 1.0.",
   },
@@ -102,10 +102,10 @@ export const COMPARISON_ROWS: ComparisonRow[] = [
     tool: "handoff-verify",
     isSelf: true,
     cost: "$0 / Free / Open Source (MIT, 0 API tokens)",
-    latency: "0.60 ms verify (~57 ms CLI wall time)",
+    latency: "0.54 ms verify (~53 ms CLI wall time)",
     deterministic: "Yes — Zero LLM calls, read-only, offline, no API key",
     catches:
-      "Hallucinated path:line numbers, out-of-window or stale post-edit reads, altered/misattributed code quotes, unbacked 'no other callers', truncated grep, unread pagination cursors",
+      "Hallucinated path:line numbers, out-of-window or stale post-edit reads, altered/misattributed code quotes, unbacked 'no other callers', truncated grep, unread pagination cursors, and unbacked/failed action-completion claims ('message was sent', 'all tests passed', 'pushed to origin')",
     limitations:
       "Does not judge code correctness, architecture, or run unit tests; inline scripts that slice files may not map back to exact line numbers",
     setup: "< 60 seconds (uvx handoff-verify check --latest or init --write)",
@@ -267,7 +267,7 @@ export const INSTALL_METHODS: InstallMethod[] = [
   },
 ];
 
-export type DemoScenarioId = "clean" | "truncated" | "fabricated" | "json";
+export type DemoScenarioId = "action" | "clean" | "truncated" | "fabricated" | "json";
 
 export interface DemoScenario {
   id: DemoScenarioId;
@@ -282,6 +282,27 @@ export interface DemoScenario {
 }
 
 export const DEMO_SCENARIOS: DemoScenario[] = [
+  {
+    id: "action",
+    label: "Unbacked Action (0 Tools)",
+    shortLabel: "Unbacked Action",
+    exitCode: 1,
+    formatLabel: "text",
+    summary:
+      "Assistant claimed 'The message was sent to Alice' with zero tool calls in transcript.jsonl. Also catches failed tests/edits/emails claimed as passing via ACTION_EXECUTION_FAILED.",
+    command:
+      "handoff-verify check evals/cases/fail_17_claude_zero_tool_message_sent.jsonl",
+    output: `FAIL: 1 finding (1 error; 1 claim checked, 0 files read, 0.3ms)
+  [ERROR] UNBACKED_ACTION_CLAIM: Claimed \`The message was sent\` (\`message_send\`), but the transcript contains zero tool calls.
+    Claim (action): The message was sent
+    Evidence: action_type=message_send; total_tool_events=0; matching_executions=0; reason=no tool calls at all in transcript
+    Next step: Invoke the messaging/email/webhook tool before claiming the message was sent, or clarify nothing was sent.`,
+    highlights: [
+      "Catches zero-tool 'I did it' hallucinations across 14 action categories",
+      "Distinguishes missing calls (UNBACKED_ACTION_CLAIM) from failed runs claimed as passing (ACTION_EXECUTION_FAILED)",
+      "Ignores negations ('I did not push'), next steps, fenced examples, and descriptive prose ('The function sends an email')",
+    ],
+  },
   {
     id: "clean",
     label: "Clean Pass",
@@ -433,7 +454,7 @@ export interface VerificationPillar {
   title: string;
   badge: string;
   tone: SurfaceTone;
-  chipTone: "blue" | "warm" | "mint";
+  chipTone: "blue" | "warm" | "mint" | "neutral";
   description: string;
   checks: string[];
   codes: string[];
@@ -497,6 +518,21 @@ export const VERIFICATION_PILLARS: VerificationPillar[] = [
       "EXCLUDED_SEARCH_DIRS",
     ],
   },
+  {
+    id: "actions",
+    title: "Action-Completion Receipts",
+    badge: "tool calls · exit codes",
+    tone: "sand",
+    chipTone: "neutral",
+    description:
+      "Flags when an agent claims it ran tests, sent a message/email, pushed, opened a PR, deployed, migrated, or edited a file with zero matching tool calls — or only a failed run.",
+    checks: [
+      "Covers 14 concrete action categories across Bash/shell, file edits, and MCP/custom tools",
+      "Separates missing executions (UNBACKED_ACTION_CLAIM) from failed runs claimed as passing (ACTION_EXECUTION_FAILED)",
+      "Suppresses negations, conditionals, next steps, code fences, blockquotes, and descriptive code prose",
+    ],
+    codes: ["UNBACKED_ACTION_CLAIM", "ACTION_EXECUTION_FAILED"],
+  },
 ];
 
 export type FindingSeverity = "error" | "warning" | "error / warning";
@@ -504,7 +540,11 @@ export type FindingSeverity = "error" | "warning" | "error / warning";
 export interface FindingCodeEntry {
   code: string;
   severity: FindingSeverity;
-  pillar: "File Pointers" | "Verbatim Quotes" | "Scope Receipts";
+  pillar:
+    | "File Pointers"
+    | "Verbatim Quotes"
+    | "Scope Receipts"
+    | "Action Receipts";
   meaning: string;
 }
 
@@ -589,6 +629,20 @@ export const FINDING_CODES: FindingCodeEntry[] = [
     pillar: "Scope Receipts",
     meaning:
       "Search explicitly excluded non-trivial directories not acknowledged in the claim.",
+  },
+  {
+    code: "UNBACKED_ACTION_CLAIM",
+    severity: "error",
+    pillar: "Action Receipts",
+    meaning:
+      "Claimed a concrete tool-backed action (tests, build, lint, message/email, push, PR, deploy, migration, edit/delete, command) with zero completed matching tool calls in the transcript.",
+  },
+  {
+    code: "ACTION_EXECUTION_FAILED",
+    severity: "error",
+    pillar: "Action Receipts",
+    meaning:
+      "Claimed a concrete action succeeded/passed/completed, but every matching tool call or command failed (is_error=true or non-zero exit) with no subsequent successful retry.",
   },
 ];
 
@@ -700,15 +754,15 @@ export const BENCHMARK_KPIS: KpiMetric[] = [
     id: "precision",
     title: "Seeded Precision",
     value: "100.0%",
-    delta: "16 TP · 0 FP",
+    delta: "22 TP · 0 FP",
     tone: "mint",
-    subtitle: "Target 100.0% · 32-case suite",
+    subtitle: "Target 100.0% · 44-case suite",
   },
   {
     id: "recall",
     title: "Seeded Recall",
     value: "100.0%",
-    delta: "16 / 16",
+    delta: "22 / 22",
     tone: "mint",
     subtitle: "Target ≥ 90.0% · 100% code match",
   },
@@ -716,17 +770,17 @@ export const BENCHMARK_KPIS: KpiMetric[] = [
     id: "fpr",
     title: "False Positive Rate",
     value: "0.0%",
-    delta: "0 / 16 clean",
+    delta: "0 / 22 clean",
     tone: "mint",
     subtitle: "Target 0.0% on seeded clean cases",
   },
   {
     id: "latency",
     title: "Median Latency",
-    value: "0.60 ms",
-    delta: "P95 1.38 ms",
+    value: "0.54 ms",
+    delta: "P95 0.99 ms",
     tone: "blue",
-    subtitle: "Target < 50.0 ms · max 1.56 ms",
+    subtitle: "Target < 50.0 ms · max 1.51 ms",
   },
 ];
 
@@ -743,34 +797,34 @@ export const SCALING_ROWS: ScalingRow[] = [
   {
     workload: "Small session (25 reads × 100 lines)",
     size: "115 KB",
-    parse: "1.28 ms",
-    verify: "1.22 ms",
-    total: "2.50 ms",
-    throughput: "44.8 MB/s",
+    parse: "1.09 ms",
+    verify: "1.36 ms",
+    total: "2.44 ms",
+    throughput: "45.9 MB/s",
   },
   {
     workload: "Medium session (250 reads × 100 lines)",
-    size: "1.14 MB",
-    parse: "9.98 ms",
-    verify: "2.73 ms",
-    total: "12.74 ms",
-    throughput: "89.4 MB/s",
+    size: "1.13 MB",
+    parse: "8.52 ms",
+    verify: "2.75 ms",
+    total: "11.25 ms",
+    throughput: "100.6 MB/s",
   },
   {
     workload: "Large session (1,250 reads × 100 lines)",
-    size: "5.76 MB",
-    parse: "48.53 ms",
-    verify: "10.03 ms",
-    total: "60.77 ms",
-    throughput: "94.7 MB/s",
+    size: "5.72 MB",
+    parse: "41.24 ms",
+    verify: "9.13 ms",
+    total: "50.57 ms",
+    throughput: "113.2 MB/s",
   },
   {
     workload: "End-to-end CLI (clean_01 --quiet-on-pass, 15 runs)",
     size: "1.6 KB",
     parse: "—",
     verify: "—",
-    total: "56.8 ms",
-    throughput: "~54.7 ms Python startup",
+    total: "52.7 ms",
+    throughput: "~51 ms Python startup",
   },
 ];
 
@@ -787,7 +841,7 @@ export const FAQ_ITEMS: AccordionItemData[] = [
     question:
       "Why deterministic verification instead of an LLM judge?",
     answer:
-      "All of the ground truth — every Read offset/limit window, file edit, grep/rg search root, truncation flag, shell command output, and MCP pagination cursor — is already written locally in the agent's JSONL transcript. handoff-verify is a deterministic transcript verifier built on Python 3.11+ standard library only (zero LLM calls, zero network, no API key). It extracts path:line pointers, verbatim code quotes, and absence/completeness claims from the final message and cross-checks them against observed tool events in 0.60 ms median on the 32-case suite.",
+      "All of the ground truth — every Read offset/limit window, file edit, grep/rg search root, truncation flag, shell command execution and exit code, MCP tool call, and pagination cursor — is already written locally in the agent's JSONL transcript. handoff-verify is a deterministic transcript verifier built on Python 3.11+ standard library only (zero LLM calls, zero network, no API key). It extracts path:line pointers, verbatim code quotes, absence/completeness claims, and action-completion claims from the final message and cross-checks them against observed tool events in 0.54 ms median on the 44-case suite.",
   },
   {
     question:
