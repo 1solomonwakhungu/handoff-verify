@@ -15,7 +15,7 @@ export function buildSoftwareApplicationSchema(pageUrl: string = SITE_URL) {
     name: "handoff-verify",
     alternateName: "handoff-verify CLI",
     description:
-      "Deterministic, zero-LLM CLI and Claude Code Stop/SubagentStop hook that verifies AI agent claims, catches hallucinated path:line pointers, checks verbatim code quotes, audits search/pagination scope receipts, and flags unbacked or failed action-completion claims against Claude Code, Codex CLI, and generic JSONL transcripts.",
+      "Deterministic, zero-LLM CLI and Claude Code Stop/SubagentStop hook that compares AI agent claims with the transcript, checks path:line pointers, checks verbatim code quotes, audits search/pagination scope receipts, and flags unbacked or failed action-completion claims against Claude Code, Codex CLI, and generic JSONL transcripts.",
     applicationCategory: "DeveloperApplication",
     applicationSubCategory: "AI Agent Transcript Verification",
     operatingSystem: "macOS, Linux, Windows",
@@ -48,7 +48,7 @@ export function buildSoftwareApplicationSchema(pageUrl: string = SITE_URL) {
       "Zero LLM calls, deterministic read-only execution, no network requests, no API key required",
       "Claude Code Stop and SubagentStop hooks with stop_hook_active infinite-loop guard",
       "Codex CLI rollout transcript auditing and Generic JSONL schema support",
-      "14 stable finding codes with text, Markdown, and JSON schema_version 1.0 outputs",
+      "17 stable finding codes with text, Markdown, and JSON schema_version 1.0 outputs",
     ],
   };
 }

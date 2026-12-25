@@ -329,9 +329,12 @@ def _percentile_ms(values: list[float], pct: float) -> float:
 def run_eval_suite(
     cases_dir: Path | None = None,
     *,
-    strict: bool = False,
+    strict: bool = True,
 ) -> EvalSummary:
-    """Run every case in the seeded eval suite and compute precision, recall, and latency."""
+    """Run every case in the seeded eval suite and compute precision, recall, and latency.
+
+    The suite measures detection, so a warning counts as a finding unless ``strict`` is False.
+    """
     evals_dir = resolve_evals_dir(cases_dir)
     specs = load_eval_manifest(evals_dir)
 

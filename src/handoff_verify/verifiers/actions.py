@@ -1,12 +1,13 @@
 """Action-completion claim verifier against observed transcript tool calls and commands.
 
 Verifies `Claim(kind="action")` objects extracted from the assistant's final handoff:
-- `UNBACKED_ACTION_CLAIM` (error): the agent claimed it executed a concrete tool-backed
-  action (ran tests/build/lint, sent a message/email/webhook, pushed/committed/opened/merged
-  a PR, deployed, ran a migration, created/edited/deleted a file, executed a command, or
-  mutated an external resource), but the transcript contains zero completed matching tool
+- `UNBACKED_ACTION_CLAIM` (a warning in reports): the agent claimed it executed a concrete
+  tool-backed action (ran tests/build/lint, sent a message/email/webhook, pushed/committed/
+  opened/merged a PR, deployed, ran a migration, created/edited/deleted a file, executed a command,
+  or mutated an external resource), but the transcript contains zero completed matching tool
   calls or shell commands.
-- `ACTION_EXECUTION_FAILED` (error): the agent claimed the action succeeded/passed/completed,
+- `ACTION_EXECUTION_FAILED` (an error, or a warning when the pipeline finds the case
+  unclear): the agent claimed the action succeeded/passed/completed,
   and a matching tool call or command was executed, but the relevant execution failed
   (`is_error=True`, non-zero `exit_code`, JSON `{ok: false}`, or explicit failure output)
   with no subsequent comparable successful retry.

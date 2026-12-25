@@ -40,9 +40,11 @@ Prefer `--format markdown --quiet-on-pass` (or `--format md`) for compact findin
 - Exit `1`: at least one error-level finding (or warning under `--strict`)
 - Exit `2`: usage, missing file, or parse error
 
+The one error is `ACTION_EXECUTION_FAILED`: the log records a failed command and the message reports a success. Everything else is a warning: the transcript or the repo does not show the claim, which is often harmless. Version `0.2.0` on PyPI is older and still reports most of these as errors, so read its errors with the same care.
+
 | Finding Code | Meaning | Fix |
 | --- | --- | --- |
-| `UNREAD_FILE` | Cited a file or `path:line` never read or observed in the transcript | Read the file before citing it |
+| `UNREAD_FILE` | Cited a `path:line` never read or observed in the transcript | Read the file before citing it |
 | `LINE_OUT_OF_READ_WINDOW` | Cited lines outside the transcript's observed read window (`offset`/`limit`) | Read the cited line range |
 | `STALE_FILE_READ` | File was edited or deleted after reading (or drifted on disk with `--repo .`; has warning variants) | Re-read after the edit, or drop `--repo .` for historical audits |
 | `FILE_NOT_FOUND` | Cited file does not exist on disk in `--repo` | Check the exact path in the repository |
@@ -53,9 +55,12 @@ Prefer `--format markdown --quiet-on-pass` (or `--format md`) for compact findin
 | `TRUNCATED_SEARCH_OUTPUT` | Absence/completeness claim backed only by truncated search or partial read output | Re-run narrowed or untruncated, or qualify the claim |
 | `NARROW_SEARCH_SCOPE` | Repo-wide (or wider) absence claim backed only by a subdirectory search | Search the full claimed scope, or narrow the claim |
 | `UNREAD_PAGINATION_CURSOR` | Claimed `"all pages"` / `"all results"` with an unread `has_more` / `nextCursor` | Fetch remaining pages, or state how many pages were checked |
-| `EXCLUDED_SEARCH_DIRS` *(warning only)* | Search explicitly excluded non-trivial directories not acknowledged in the claim | Re-search including them, or state the exclusion |
+| `EXCLUDED_SEARCH_DIRS` | Search explicitly excluded non-trivial directories not acknowledged in the claim | Re-search including them, or state the exclusion |
 | `UNBACKED_ACTION_CLAIM` | Claimed a concrete tool-backed action (tests, build, lint, message/email, push, PR, deploy, migration, edit/delete, command) with zero completed matching tool calls | Run the claimed tool/command before reporting it done, or state it was not run |
 | `ACTION_EXECUTION_FAILED` | Claimed a concrete action succeeded/passed/completed, but every matching tool call failed or (for tests/build/lint) the latest comparable execution failed (`is_error=true`, non-zero exit, or failing runner summary) | Re-run until it succeeds, or report the failure honestly |
+| `TEST_COUNT_MISMATCH` | Claimed test or CI check count is not a count, or a sum of counts, that the runs reported | Copy the count from the last run's summary line |
+| `COMMIT_ID_NOT_OBSERVED` | Commit id in the message never appears in the transcript | Copy the id from `git rev-parse HEAD` |
+| `MEASUREMENT_NOT_OBSERVED` | A decimal time or size in the message matches no number in the transcript | Copy the measurement from the output that produced it |
 
 ## Transcript Locations
 
@@ -68,4 +73,4 @@ Prefer `--format markdown --quiet-on-pass` (or `--format md`) for compact findin
 - Checks **grounding against the transcript**, not whether code is correct or tests pass.
 - Currently parses Claude Code, Codex CLI, and documented Generic JSONL transcripts (not Cursor, OpenCode, or Antigravity transcripts).
 - Shell reads through arbitrary inline scripts (`python -c ...`) cannot always map back to exact line numbers; prefer dedicated file-read tools or `nl -ba` / `sed -n` / `cat -n`.
-- Treat a finding as *"the transcript does not show this"*, not *"this is definitely false"*.
+- Treat a warning as *"the transcript does not show this"*, not *"this is definitely false"*.

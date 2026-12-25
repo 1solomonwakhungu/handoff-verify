@@ -2,7 +2,9 @@
 
 > **Archive note:** The posts below preserve the original `v0.1.1` launch copy (32-case suite / 12 finding codes). For current `v0.2.0` metrics (44-case suite, 14 finding codes, and deterministic unbacked/failed action-claim verification), see [`README.md`](../README.md).
 
-All numbers below come directly from the original `v0.1.1` 32-case eval suite (`uv run handoff-verify eval --format markdown`), local scaling measurements on macOS `arm64` / Python 3.13.14, and the 1,571-transcript calibration check documented in `README.md`.
+All numbers below come directly from the original `v0.1.1` 32-case eval suite (`uv run handoff-verify eval --format markdown`), local scaling measurements on macOS `arm64` / Python 3.13.14, and a 1,571-transcript check that `README.md` no longer includes.
+
+> **Do not reuse these posts.** The precision and real-session numbers below do not hold up. See [How it behaves on real sessions](../README.md#how-it-behaves-on-real-sessions).
 
 ---
 

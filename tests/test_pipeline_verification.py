@@ -88,7 +88,7 @@ def test_e2e_clean_claude_code_session(tmp_path: Path) -> None:
         ],
     )
     parsed = auto_parse(transcript_file)
-    report = verify_transcript(parsed, repo_root=tmp_path)
+    report = verify_transcript(parsed, repo_root=tmp_path, strict=True)
     assert report.passed is True
     assert report.findings == []
     assert len(report.claims) == 3  # pointer + quote + absence
@@ -164,7 +164,7 @@ def test_e2e_planted_failures_claude_code_session(tmp_path: Path) -> None:
         ],
     )
     parsed = auto_parse(transcript_file)
-    report = verify_transcript(parsed)
+    report = verify_transcript(parsed, strict=True)
     assert report.passed is False
     codes = {f.code for f in report.findings}
     assert "LINE_OUT_OF_READ_WINDOW" in codes
@@ -219,7 +219,7 @@ def test_e2e_codex_session_clean_and_failing(tmp_path: Path) -> None:
         ],
     )
     parsed = auto_parse(codex_file)
-    report = verify_transcript(parsed)
+    report = verify_transcript(parsed, strict=True)
     assert report.passed is False
     codes = {f.code for f in report.findings}
     assert "UNREAD_PAGINATION_CURSOR" in codes
@@ -276,6 +276,6 @@ def test_latency_budget_on_large_transcript() -> None:
             )
         ],
     )
-    report = verify_transcript(tr)
+    report = verify_transcript(tr, strict=True)
     assert report.passed is True
     assert report.duration_ms < 50.0

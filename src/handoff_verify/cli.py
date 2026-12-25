@@ -116,7 +116,7 @@ def _format_inspect_text(transcript: ParsedTranscript) -> str:
 _EXIT_CODES_HELP = """\
 exit codes:
   0  verification passed (or the command succeeded)
-  1  findings: at least one claim is not backed by the transcript
+  1  findings: a failed action is reported as a success (with --strict, any warning)
   2  usage error, unreadable transcript, or internal error
 """
 
@@ -187,7 +187,7 @@ _INIT_EPILOG = """\
 examples:
   handoff-verify init                          print the hook JSON without changing anything
   handoff-verify init --write                  merge it into ./.claude/settings.json
-  handoff-verify init --write --mode block     make the agent fix findings before stopping
+  handoff-verify init --write --mode block     make the agent fix errors before stopping
   handoff-verify init --write --settings ~/.claude/settings.json      every project
   handoff-verify init --write --command "uvx handoff-verify"          no global install
 
@@ -464,7 +464,7 @@ def _hook_executable_resolves(executable: str) -> bool:
 def _cmd_eval(args: argparse.Namespace) -> int:
     cases_dir = Path(args.cases_dir) if args.cases_dir is not None else None
     try:
-        summary = run_eval_suite(cases_dir=cases_dir, strict=bool(args.strict))
+        summary = run_eval_suite(cases_dir=cases_dir)
     except (EvalSuiteError, OSError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 2
@@ -694,7 +694,7 @@ def build_parser() -> argparse.ArgumentParser:
     eval_parser.add_argument(
         "--strict",
         action="store_true",
-        help="Treat warnings as verification failures during eval.",
+        help="Accepted for compatibility: eval always counts warnings as findings.",
     )
     eval_parser.add_argument(
         "--verbose",

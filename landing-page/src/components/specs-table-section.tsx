@@ -17,7 +17,7 @@ export function SpecsTableSection() {
           Deterministic transcript verifier — specs &amp; $0 open-source pricing
         </h2>
         <p className="t-body text-[15px] text-[var(--t-ink-muted)]">
-          Built to verify AI agent claims, catch hallucinated file line numbers,
+          Built to check AI agent claims and cited file line numbers,
           run as a Claude Code Stop hook or SubagentStop hook, and audit
           subagent handoff reports and Codex CLI transcripts locally with zero
           LLM calls, no network access, and no API key.

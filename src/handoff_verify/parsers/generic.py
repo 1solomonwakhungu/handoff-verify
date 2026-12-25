@@ -17,6 +17,7 @@ Supported record `type` values:
   `{"type": "tool_call", "id": "t1", "tool_name": "...", "input": {...}}`
   `{"type": "tool_result", "tool_call_id": "t1", "output": "...", "is_error": false}`
 - `assistant`: `{"type": "assistant", "text": "...", "timestamp": "..."}`
+- `user`: `{"type": "user", "text": "..."}`
 """
 
 from __future__ import annotations
@@ -78,6 +79,12 @@ def parse_generic(
         event_id = safe_str(record.get("id") or record.get("event_id")) or f"ev_{event_index}"
 
         if rec_type == "meta":
+            continue
+
+        if rec_type == "user":
+            transcript.user_texts.append(
+                extract_text_content(record.get("text") or record.get("content"))
+            )
             continue
 
         if rec_type == "assistant":

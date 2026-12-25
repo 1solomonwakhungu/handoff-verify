@@ -50,7 +50,7 @@ def _parse_grep_context_content(
     """Parse `path/to/file-42-content` into `(path, content)`, handling hyphenated filenames."""
     if not line or line[0] in ("-", " ", "\t", ":"):
         return None
-    head = line.split(None, 1)[0]
+    head = next(iter(line.split(None, 1)), "")  # a line of only form feeds or \x1c has no words
     for m in _DASH_NUM_DASH_RE.finditer(head):
         cand = head[: m.start()]
         if ":" in cand:

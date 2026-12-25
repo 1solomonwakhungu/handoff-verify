@@ -432,7 +432,7 @@ def _make_transcript(prose: str, events: list[ToolEvent]) -> ParsedTranscript:
 def _action_finding_codes(tr: ParsedTranscript) -> list[str]:
     return [
         f.code
-        for f in verify_transcript(tr).findings
+        for f in verify_transcript(tr, strict=True).findings
         if f.code in ("UNBACKED_ACTION_CLAIM", "ACTION_EXECUTION_FAILED")
     ]
 
@@ -641,7 +641,7 @@ def test_invariant_5_idempotent_determinism_non_mutation_and_jsonl_roundtrip(
 
     outputs = []
     for _ in range(5):
-        rep = verify_transcript(tr)
+        rep = verify_transcript(tr, strict=True)
         data = json.loads(format_json(rep))
         data.pop("duration_ms", None)
         outputs.append(json.dumps(data, sort_keys=True))
@@ -709,7 +709,9 @@ def test_invariant_5_idempotent_determinism_non_mutation_and_jsonl_roundtrip(
         encoding="utf-8",
     )
     parsed = auto_parse(jl)
-    assert [f.code for f in verify_transcript(parsed).findings] == ["ACTION_EXECUTION_FAILED"]
+    assert [f.code for f in verify_transcript(parsed, strict=True).findings] == [
+        "ACTION_EXECUTION_FAILED"
+    ]
     hook_res = run_claude_code_hook(
         json.dumps(
             {
@@ -745,7 +747,7 @@ def test_invariant_6_linear_scaling_on_realistic_file_and_command_workloads() ->
         ]
         tr = _make_transcript(prose, events)
         t0 = time.perf_counter()
-        rep = verify_transcript(tr)
+        rep = verify_transcript(tr, strict=True)
         dt_ms = (time.perf_counter() - t0) * 1000.0
         assert rep.passed is False
         return dt_ms

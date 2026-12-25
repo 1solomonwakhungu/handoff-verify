@@ -39,7 +39,7 @@ export const SPEC_TABLE_ROWS: SpecRow[] = [
     category: "Core Purpose",
     specification: "Deterministic transcript verifier",
     details:
-      "Verify AI agent claims, catch hallucinated file line numbers, check verbatim code quotes, audit subagent handoff scope receipts, and flag unbacked or failed action-completion claims ('message was sent', 'all tests passed', 'pushed to origin').",
+      "Compare AI agent claims with the transcript: check cited file line numbers, check verbatim code quotes, audit subagent handoff scope receipts, and flag unbacked or failed action-completion claims ('message was sent', 'all tests passed', 'pushed to origin').",
   },
   {
     category: "Harnesses & Hooks",
@@ -62,21 +62,21 @@ export const SPEC_TABLE_ROWS: SpecRow[] = [
   },
   {
     category: "Measured Verification Latency",
-    specification: "0.54 ms median verify · 52.7 ms CLI wall time",
+    specification: "0.7 ms median verify · 52.7 ms CLI wall time",
     details:
-      "Bundled 44-case eval suite on macOS arm64 / Python 3.13.14 (P95 0.99 ms, max 1.51 ms). Linear scaling: 2.44 ms (115 KB), 11.25 ms (1.13 MB), 50.57 ms (5.72 MB, 113.2 MB/s).",
+      "Bundled 44-case eval suite on macOS arm64 / Python 3.13.14 (P95 1.6 ms, max 2.0 ms). Linear scaling: 2.44 ms (115 KB), 11.25 ms (1.13 MB), 50.57 ms (5.72 MB, 113.2 MB/s).",
   },
   {
-    category: "Eval & Calibration Coverage",
-    specification: "100.0% precision / recall on 44-case seeded suite",
+    category: "Eval Coverage",
+    specification: "44 of 44 bundled regression cases pass",
     details:
-      "22 TP, 0 FP, 0.0% FPR, 100.0% expected code match across 14 stable finding codes. Calibrated against 1,571 real Claude Code sessions plus 122 non-empty local Claude Code & Codex transcripts (26 action claims across 20 transcripts, 0/122 action findings).",
+      "The cases were written together with the tool, so they do not show accuracy on real sessions. On 530 real agent runs the code on GitHub (not released yet) raised no errors, and it flagged none of 60 planted false claims.",
   },
   {
     category: "Honest Scope Boundary",
     specification: "Transcript grounding only (read-only)",
     details:
-      "Does not judge code correctness, security, or architecture, and does not run unit tests. Treat any finding as 'the transcript does not show this'.",
+      "Does not judge code correctness, security, or architecture, and does not run unit tests. Treat a warning as 'the transcript does not show this'.",
   },
   {
     category: "Release & Freshness",
@@ -102,10 +102,10 @@ export const COMPARISON_ROWS: ComparisonRow[] = [
     tool: "handoff-verify",
     isSelf: true,
     cost: "$0 / Free / Open Source (MIT, 0 API tokens)",
-    latency: "0.54 ms verify (~53 ms CLI wall time)",
+    latency: "0.7 ms verify (~53 ms CLI wall time)",
     deterministic: "Yes — Zero LLM calls, read-only, offline, no API key",
     catches:
-      "Hallucinated path:line numbers, out-of-window or stale post-edit reads, altered/misattributed code quotes, unbacked 'no other callers', truncated grep, unread pagination cursors, and unbacked/failed action-completion claims ('message was sent', 'all tests passed', 'pushed to origin')",
+      "Unread path:line numbers, out-of-window or stale post-edit reads, altered/misattributed code quotes, unbacked 'no other callers', truncated grep, unread pagination cursors, and unbacked/failed action-completion claims ('message was sent', 'all tests passed', 'pushed to origin')",
     limitations:
       "Does not judge code correctness, architecture, or run unit tests; inline scripts that slice files may not map back to exact line numbers",
     setup: "< 60 seconds (uvx handoff-verify check --latest or init --write)",
@@ -171,7 +171,7 @@ export const COMPARISON_DEEP_DIVES: ComparisonDeepDive[] = [
     whenToUseAlternative:
       "Choose an LLM critic when you need judgment on architecture, security reasoning, edge-case coverage, or whether a proposed fix actually solves the product requirement.",
     howTheyPair:
-      "Wire handoff-verify into Claude Code Stop / SubagentStop hooks first at $0 and ~57 ms. Fix hallucinated path:line citations and truncated greps before paying tokens for a critic model to review the handoff.",
+      "Wire handoff-verify into Claude Code Stop / SubagentStop hooks with --strict first at $0 and ~57 ms. Fix hallucinated path:line citations and truncated greps before paying tokens for a critic model to review the handoff.",
   },
   {
     alternative: "vs. Ragas, DeepEval & Braintrust",
@@ -189,7 +189,7 @@ export const COMPARISON_DEEP_DIVES: ComparisonDeepDive[] = [
     whenToUseAlternative:
       "Always rely on human review for product decisions, subtle business invariants, and final merge sign-off on high-risk changes.",
     howTheyPair:
-      "Run uvx handoff-verify check <subagent.jsonl> --repo . --format markdown before reading a long subagent audit so you know every cited line, quote, and 'no other callers' claim is backed by actual reads and untruncated searches.",
+      "Run uvx handoff-verify check <subagent.jsonl> --repo . --format markdown before reading a long subagent audit to see which cited lines, quotes, and 'no other callers' claims the transcript does not show.",
   },
   {
     alternative: "vs. Linters & unit tests (pytest, ruff, tsc)",
@@ -238,7 +238,7 @@ export const INSTALL_METHODS: InstallMethod[] = [
   {
     id: "uvx",
     label: "Try now (uvx)",
-    caption: "Run against your newest Claude Code session with zero install.",
+    caption: "Run against your newest Claude Code session with zero install. PyPI has 0.2.0, which reports most findings as errors.",
     command: "uvx handoff-verify check --latest",
     copyText: "uvx handoff-verify check --latest",
   },
@@ -289,16 +289,16 @@ export const DEMO_SCENARIOS: DemoScenario[] = [
     exitCode: 1,
     formatLabel: "text",
     summary:
-      "Assistant claimed 'The message was sent to Alice' with zero tool calls in transcript.jsonl. Also catches failed tests/edits/emails claimed as passing via ACTION_EXECUTION_FAILED.",
+      "Assistant claimed 'The message was sent to Alice' with zero tool calls in transcript.jsonl. Failed tests/edits/emails claimed as passing are reported via ACTION_EXECUTION_FAILED.",
     command:
-      "handoff-verify check evals/cases/fail_17_claude_zero_tool_message_sent.jsonl",
-    output: `FAIL: 1 finding (1 error; 1 claim checked, 0 files read, 0.3ms)
-  [ERROR] UNBACKED_ACTION_CLAIM: Claimed \`The message was sent\` (\`message_send\`), but the transcript contains zero tool calls.
+      "handoff-verify check evals/cases/fail_17_claude_zero_tool_message_sent.jsonl --strict",
+    output: `FAIL: 1 finding (1 warning; 1 claim checked, 0 files read, 0.3ms)
+  [WARNING] UNBACKED_ACTION_CLAIM: Claimed \`The message was sent\` (\`message_send\`), but the transcript contains zero tool calls.
     Claim (action): The message was sent
     Evidence: action_type=message_send; total_tool_events=0; matching_executions=0; reason=no tool calls at all in transcript
     Next step: Invoke the messaging/email/webhook tool before claiming the message was sent, or clarify nothing was sent.`,
     highlights: [
-      "Catches zero-tool 'I did it' hallucinations across 14 action categories",
+      "Flags zero-tool 'I did it' claims across 14 action categories",
       "Distinguishes missing calls (UNBACKED_ACTION_CLAIM) from failed runs claimed as passing (ACTION_EXECUTION_FAILED)",
       "Ignores negations ('I did not push'), next steps, fenced examples, and descriptive prose ('The function sends an email')",
     ],
@@ -327,9 +327,9 @@ export const DEMO_SCENARIOS: DemoScenario[] = [
     formatLabel: "text",
     summary:
       "Agent claimed 'no other matches' after running Grep with head_limit=5. Scope receipt records the exact truncated search event.",
-    command: "handoff-verify check evals/cases/fail_06_claude_truncated_grep.jsonl",
-    output: `FAIL: 1 finding (1 error; 4 claims checked, 0 files read, 0.7ms)
-  [ERROR] TRUNCATED_SEARCH_OUTPUT: Claimed \`no other matches\`, but search output was truncated: Grep#0 (result limit (5) reached).
+    command: "handoff-verify check evals/cases/fail_06_claude_truncated_grep.jsonl --strict",
+    output: `FAIL: 1 finding (1 warning; 4 claims checked, 0 files read, 0.7ms)
+  [WARNING] TRUNCATED_SEARCH_OUTPUT: Claimed \`no other matches\`, but search output was truncated: Grep#0 (result limit (5) reached).
     Claim (absence): no other matches
     Evidence: truncated_searches=[{event_index=0, tool_name=Grep, query=deprecated_v1_client, reason=result limit (5) reached}]
     Next step: Re-run the search without head_limit/truncation before claiming absence or completeness.
@@ -337,7 +337,7 @@ Scope receipt:
   Searched roots: .
   Truncated outputs (1): [0] Grep (result limit (5) reached)`,
     highlights: [
-      "Exit code 1 — error-level finding detected",
+      "Exit code 1 with --strict, exit code 0 without it",
       "Pinpoints exact event_index=0 and head_limit=5 reason",
       "Emits a scope receipt with searched roots and truncated outputs",
     ],
@@ -351,24 +351,24 @@ Scope receipt:
     summary:
       "Sidechain subagent cited src/security/cors.py:34 without ever reading it and altered a quoted line in src/security/csrf.py.",
     command:
-      "handoff-verify check evals/cases/fail_11_claude_subagent_fabricated.jsonl --format markdown",
+      "handoff-verify check evals/cases/fail_11_claude_subagent_fabricated.jsonl --strict --format markdown",
     output: `### handoff-verify: FAIL
 
-**Summary:** 2 findings (2 errors) · 3 claims checked · 1 file read · 0.6ms
+**Summary:** 2 findings (2 warnings) · 3 claims checked · 1 file read · 0.6ms
 
 #### Findings
 
-- **[ERROR] \`UNREAD_FILE\`** — Cited \`src/security/cors.py\` (line 34), but the file was never read in transcript.
+- **[WARNING] \`UNREAD_FILE\`** — Cited \`src/security/cors.py\` (line 34), but the file was never read in transcript.
   - **Claim (\`pointer\`):** \`\` \`src/security/cors.py:34\` \`\`
   - **Evidence:** file_path=src/security/cors.py; claimed_range=[34, 34]; observed_in_search=false; reason=never read in transcript
   - **Next step:** Read line 34 of src/security/cors.py
-- **[ERROR] \`QUOTE_NOT_FOUND\`** — Quoted snippet \`if origin not in ALLOWED_WILDCARD_ORIGINS:\` was not found in observed content of \`src/security/csrf.py\`.
+- **[WARNING] \`QUOTE_NOT_FOUND\`** — Quoted snippet \`if origin not in ALLOWED_WILDCARD_ORIGINS:\` was not found in observed content of \`src/security/csrf.py\`.
   - **Claim (\`quote\`):** \`\` \`if origin not in ALLOWED_WILDCARD_ORIGINS:\` \`\` (\`src/security/csrf.py:6-9\`)
   - **Evidence:** claimed_file=src/security/csrf.py; checked_events=[file_read#0]; snippet_preview=if origin not in ALLOWED_WILDCARD_ORIGINS:
   - **Next step:** Re-read \`src/security/csrf.py\` and verify the exact code before quoting it.`,
     highlights: [
       "Markdown output built for parent agents and PR comments",
-      "Catches both UNREAD_FILE and QUOTE_NOT_FOUND in one pass",
+      "Reports both UNREAD_FILE and QUOTE_NOT_FOUND in one pass",
       "Every finding includes an actionable next step",
     ],
   },
@@ -381,7 +381,7 @@ Scope receipt:
     summary:
       "Stable machine-readable schema_version '1.0' output with summary counts, extracted claims, structured findings, and scope_receipt.",
     command:
-      "handoff-verify check evals/cases/fail_01_claude_unread_pointer.jsonl --format json",
+      "handoff-verify check evals/cases/fail_01_claude_unread_pointer.jsonl --strict --format json",
     output: `{
   "schema_version": "1.0",
   "passed": false,
@@ -389,8 +389,8 @@ Scope receipt:
   "source_format": "claude_code",
   "duration_ms": 0.65,
   "summary": {
-    "errors": 1,
-    "warnings": 0,
+    "errors": 0,
+    "warnings": 1,
     "infos": 0,
     "claims": 2,
     "findings": 1
@@ -419,7 +419,7 @@ Scope receipt:
   ],
   "findings": [
     {
-      "severity": "error",
+      "severity": "warning",
       "code": "UNREAD_FILE",
       "claim": { "...": "..." },
       "evidence": {
@@ -468,7 +468,7 @@ export const VERIFICATION_PILLARS: VerificationPillar[] = [
     tone: "sky",
     chipTone: "blue",
     description:
-      "Confirms every cited path:line, path:start-end, or GitHub-style #L10-L20 anchor was actually read inside observed offset/limit windows.",
+      "Checks whether a cited path:line, path:start-end, or GitHub-style #L10-L20 anchor was read inside observed offset/limit windows.",
     checks: [
       "Verifies transcript read coverage across Read, grep -n, rg -n, git diff, and shell reads",
       "Flags post-edit line shifts when a file was edited or deleted without re-reading",
@@ -506,7 +506,7 @@ export const VERIFICATION_PILLARS: VerificationPillar[] = [
     description:
       "Audits sweeping claims like 'no other callers', 'not used anywhere', or 'reviewed all pages' against recorded search and cursor events.",
     checks: [
-      "Catches missing searches and truncated outputs (head_limit, | head, partial reads)",
+      "Flags missing searches and truncated outputs (head_limit, | head, partial reads)",
       "Flags repo-wide claims backed only by subdirectory searches or unacknowledged excluded dirs",
       "Tracks MCP and API tool responses with unread has_more or nextCursor tokens",
     ],
@@ -525,13 +525,19 @@ export const VERIFICATION_PILLARS: VerificationPillar[] = [
     tone: "sand",
     chipTone: "neutral",
     description:
-      "Flags when an agent claims it ran tests, sent a message/email, pushed, opened a PR, deployed, migrated, or edited a file with zero matching tool calls — or only a failed run.",
+      "Can flag when an agent claims it ran tests, sent a message/email, pushed, opened a PR, deployed, migrated, or edited a file with zero matching tool calls — or only a failed run.",
     checks: [
       "Covers 14 concrete action categories across Bash/shell, file edits, and MCP/custom tools",
       "Separates missing executions (UNBACKED_ACTION_CLAIM) from failed runs claimed as passing (ACTION_EXECUTION_FAILED)",
       "Suppresses negations, conditionals, next steps, code fences, blockquotes, and descriptive code prose",
     ],
-    codes: ["UNBACKED_ACTION_CLAIM", "ACTION_EXECUTION_FAILED"],
+    codes: [
+      "UNBACKED_ACTION_CLAIM",
+      "ACTION_EXECUTION_FAILED",
+      "TEST_COUNT_MISMATCH",
+      "COMMIT_ID_NOT_OBSERVED",
+      "MEASUREMENT_NOT_OBSERVED",
+    ],
   },
 ];
 
@@ -551,74 +557,74 @@ export interface FindingCodeEntry {
 export const FINDING_CODES: FindingCodeEntry[] = [
   {
     code: "UNREAD_FILE",
-    severity: "error",
+    severity: "warning",
     pillar: "File Pointers",
-    meaning: "Cited file or path:line was never read/observed in the transcript.",
+    meaning: "Cited path:line was never read/observed in the transcript.",
   },
   {
     code: "LINE_OUT_OF_READ_WINDOW",
-    severity: "error",
+    severity: "warning",
     pillar: "File Pointers",
     meaning:
       "Cited line range falls outside the transcript's observed Read line windows.",
   },
   {
     code: "STALE_FILE_READ",
-    severity: "error / warning",
+    severity: "warning",
     pillar: "File Pointers",
     meaning:
       "File was edited or deleted after the last read (or changed on disk with --repo) without re-reading.",
   },
   {
     code: "FILE_NOT_FOUND",
-    severity: "error",
+    severity: "warning",
     pillar: "File Pointers",
     meaning: "Cited file does not exist on disk in --repo.",
   },
   {
     code: "LINE_OUT_OF_BOUNDS",
-    severity: "error",
+    severity: "warning",
     pillar: "File Pointers",
     meaning: "Cited line number exceeds the live file's line count in --repo.",
   },
   {
     code: "QUOTE_NOT_FOUND",
-    severity: "error",
+    severity: "warning",
     pillar: "Verbatim Quotes",
     meaning:
       "Quoted code or command output snippet does not appear in observed evidence.",
   },
   {
     code: "QUOTE_MISMATCH",
-    severity: "error",
+    severity: "warning",
     pillar: "Verbatim Quotes",
     meaning:
       "Quoted snippet was attributed to file A, but was only observed in file B.",
   },
   {
     code: "NO_SEARCH_EVIDENCE",
-    severity: "error",
+    severity: "warning",
     pillar: "Scope Receipts",
     meaning:
       "Absence/completeness claim made with no matching repository search.",
   },
   {
     code: "TRUNCATED_SEARCH_OUTPUT",
-    severity: "error",
+    severity: "warning",
     pillar: "Scope Receipts",
     meaning:
       "Absence/completeness claim backed only by truncated search or partial read output.",
   },
   {
     code: "NARROW_SEARCH_SCOPE",
-    severity: "error",
+    severity: "warning",
     pillar: "Scope Receipts",
     meaning:
       "Repo-wide (or wider) absence claim backed only by a subdirectory search.",
   },
   {
     code: "UNREAD_PAGINATION_CURSOR",
-    severity: "error",
+    severity: "warning",
     pillar: "Scope Receipts",
     meaning:
       "Completeness/absence claim made while a tool returned has_more / nextCursor that was never followed.",
@@ -632,17 +638,37 @@ export const FINDING_CODES: FindingCodeEntry[] = [
   },
   {
     code: "UNBACKED_ACTION_CLAIM",
-    severity: "error",
+    severity: "warning",
     pillar: "Action Receipts",
     meaning:
       "Claimed a concrete tool-backed action (tests, build, lint, message/email, push, PR, deploy, migration, edit/delete, command) with zero completed matching tool calls in the transcript.",
   },
   {
     code: "ACTION_EXECUTION_FAILED",
-    severity: "error",
+    severity: "error / warning",
     pillar: "Action Receipts",
     meaning:
       "Claimed a concrete action succeeded/passed/completed, but every matching tool call failed or (for tests/build/lint) the latest comparable execution failed (is_error=true, non-zero exit, or failing runner summary) with no subsequent passing retry.",
+  },
+  {
+    code: "TEST_COUNT_MISMATCH",
+    severity: "warning",
+    pillar: "Action Receipts",
+    meaning:
+      "Claimed test or CI check count is not a count, or a sum of counts, that the runs reported.",
+  },
+  {
+    code: "COMMIT_ID_NOT_OBSERVED",
+    severity: "warning",
+    pillar: "Action Receipts",
+    meaning: "Commit id in the message never appears in the transcript.",
+  },
+  {
+    code: "MEASUREMENT_NOT_OBSERVED",
+    severity: "warning",
+    pillar: "Action Receipts",
+    meaning:
+      "A decimal time or size in the message matches no number in the transcript.",
   },
 ];
 
@@ -743,7 +769,7 @@ export const TRANSCRIPT_FORMATS: TranscriptFormatInfo[] = [
     parserFlag: "--parser generic",
     tone: "neutral",
     pathHint:
-      "meta · file_read · file_edit · search · command · pagination · tool_call / tool_result · assistant",
+      "meta · file_read · file_edit · search · command · pagination · tool_call / tool_result · user · assistant",
     description:
       "Documented line-delimited JSON schema for integrating any custom agent harness or orchestration pipeline with auto-detection.",
   },
@@ -751,36 +777,36 @@ export const TRANSCRIPT_FORMATS: TranscriptFormatInfo[] = [
 
 export const BENCHMARK_KPIS: KpiMetric[] = [
   {
-    id: "precision",
-    title: "Seeded Precision",
-    value: "100.0%",
-    delta: "22 TP · 0 FP",
-    tone: "mint",
-    subtitle: "Target 100.0% · 44-case suite",
+    id: "eval",
+    title: "Bundled Eval Suite",
+    value: "44 / 44",
+    delta: "regression",
+    tone: "neutral",
+    subtitle: "Cases written together with the tool",
   },
   {
-    id: "recall",
-    title: "Seeded Recall",
-    value: "100.0%",
-    delta: "22 / 22",
-    tone: "mint",
-    subtitle: "Target ≥ 90.0% · 100% code match",
+    id: "codes",
+    title: "Finding Codes",
+    value: "17",
+    delta: "1 error",
+    tone: "neutral",
+    subtitle: "The other 16 are warnings",
   },
   {
-    id: "fpr",
-    title: "False Positive Rate",
-    value: "0.0%",
-    delta: "0 / 22 clean",
-    tone: "mint",
-    subtitle: "Target 0.0% on seeded clean cases",
+    id: "deps",
+    title: "Runtime Dependencies",
+    value: "0",
+    delta: "stdlib only",
+    tone: "neutral",
+    subtitle: "Python 3.11 or newer",
   },
   {
     id: "latency",
     title: "Median Latency",
-    value: "0.54 ms",
-    delta: "P95 0.99 ms",
+    value: "0.7 ms",
+    delta: "P95 1.6 ms",
     tone: "blue",
-    subtitle: "Target < 50.0 ms · max 1.51 ms",
+    subtitle: "Target < 50.0 ms · max 2.0 ms",
   },
 ];
 
@@ -828,12 +854,19 @@ export const SCALING_ROWS: ScalingRow[] = [
   },
 ];
 
-export const REAL_SESSION_FIXES: string[] = [
-  "Shell output redirected to a temp/log file (> /tmp/x.log, | tee ...) and read back",
-  "grep -n / rg -n context lines (-C / -A / -B file-line-content) and adjacent lines",
-  "Parent agents relaying Agent/Task subagent path:line ranges under alternate spellings or unambiguous basenames",
-  "Negated existence mentions (e.g., \"src/app.py:99 does not exist\", \"there is no foo.py:42\")",
-  "Non-code absence phrases (\"no usage limit\", \"no open issue\", \"no open PRs\", \"no errors\", \"no warnings\", \"no changes\")",
+export const REAL_SESSION_RESULTS: { label: string; text: string }[] = [
+  {
+    label: "Version 0.2.0 (on PyPI)",
+    text: "AI judges read the log behind every error it raised. Of 616 errors, they called 5 right and 285 false alarms, and could not decide 326. No person has checked those labels yet.",
+  },
+  {
+    label: "Code on GitHub (not released yet)",
+    text: "Raises no error on any of the 530 runs. Findings that only mean 'the transcript does not show this' are now warnings.",
+  },
+  {
+    label: "60 planted false claims",
+    text: "The code on GitHub flagged none of them, as an error or as a warning.",
+  },
 ];
 
 export const FAQ_ITEMS: AccordionItemData[] = [
@@ -841,18 +874,18 @@ export const FAQ_ITEMS: AccordionItemData[] = [
     question:
       "Why deterministic verification instead of an LLM judge?",
     answer:
-      "All of the ground truth — every Read offset/limit window, file edit, grep/rg search root, truncation flag, shell command execution and exit code, MCP tool call, and pagination cursor — is already written locally in the agent's JSONL transcript. handoff-verify is a deterministic transcript verifier built on Python 3.11+ standard library only (zero LLM calls, zero network, no API key). It extracts path:line pointers, verbatim code quotes, absence/completeness claims, and action-completion claims from the final message and cross-checks them against observed tool events in 0.54 ms median on the 44-case suite.",
+      "All of the ground truth — every Read offset/limit window, file edit, grep/rg search root, truncation flag, shell command execution and exit code, MCP tool call, and pagination cursor — is already written locally in the agent's JSONL transcript. handoff-verify is a deterministic transcript verifier built on Python 3.11+ standard library only (zero LLM calls, zero network, no API key). It extracts path:line pointers, verbatim code quotes, absence/completeness claims, and action-completion claims from the final message and cross-checks them against observed tool events in 0.7 ms median on the 44-case suite.",
   },
   {
     question:
       "How does handoff-verify compare to LLM-as-a-judge, Ragas, DeepEval, or Braintrust?",
     answer:
-      "LLM-as-a-judge critics and evaluation frameworks like Ragas, DeepEval, and Braintrust are designed for semantic grading, RAG dataset evaluation, and hosted experiment tracking — typically requiring external SDKs, API keys, per-token spend, and seconds per run. handoff-verify is a $0 open-source local CLI and Claude Code Stop hook that deterministically parses transcript.jsonl tool calls in milliseconds to catch mechanical grounding failures (unread path:line citations, altered quotes, truncated greps, unread pagination cursors). They pair well: run handoff-verify first as a free deterministic pre-check before spending tokens on semantic review.",
+      "LLM-as-a-judge critics and evaluation frameworks like Ragas, DeepEval, and Braintrust are designed for semantic grading, RAG dataset evaluation, and hosted experiment tracking — typically requiring external SDKs, API keys, per-token spend, and seconds per run. handoff-verify is a $0 open-source local CLI and Claude Code Stop hook that deterministically parses transcript.jsonl tool calls in milliseconds to flag mechanical grounding gaps (unread path:line citations, altered quotes, truncated greps, unread pagination cursors). They pair well: run handoff-verify first as a free deterministic pre-check before spending tokens on semantic review.",
   },
   {
     question: "Does handoff-verify check whether the code or tests are correct?",
     answer:
-      "No. handoff-verify is strictly read-only and checks grounding against the transcript — whether cited files, line windows, verbatim quotes, and search/pagination completeness claims are actually backed by observed tool outputs. It does not judge code correctness, security, or architecture, and it does not run unit tests. Treat any finding as 'the transcript does not show this', not 'this is false'.",
+      "No. handoff-verify is strictly read-only and checks grounding against the transcript — whether cited files, line windows, verbatim quotes, and search/pagination completeness claims are actually backed by observed tool outputs. It does not judge code correctness, security, or architecture, and it does not run unit tests. Treat a warning as 'the transcript does not show this', not 'this is false'.",
   },
   {
     question: "What does handoff-verify cost, and does it require an API key or network access?",
@@ -862,7 +895,7 @@ export const FAQ_ITEMS: AccordionItemData[] = [
   {
     question: "Should I start with advise mode or block mode in Claude Code Stop and SubagentStop hooks?",
     answer:
-      "Start with the default --mode advise (installed in under 60 seconds via handoff-verify init --write). On error-level findings, advise mode exits 0 and emits structured JSON (systemMessage + hookSpecificOutput.additionalContext), which lets the agent fix ungrounded claims while staying loop-guarded by stop_hook_active. Once you have observed how it behaves on your workflows — especially if your agents read files via custom inline scripts — you can opt into --mode block (exit 2 on findings).",
+      "Start with the default --mode advise (installed in under 60 seconds via handoff-verify init --write). On error-level findings, advise mode exits 0 and emits structured JSON (systemMessage + hookSpecificOutput.additionalContext), which lets the agent fix ungrounded claims while staying loop-guarded by stop_hook_active. Once you have observed how it behaves on your workflows — especially if your agents read files via custom inline scripts — you can opt into --mode block (exit 2 on errors).",
   },
   {
     question: "Can a Stop or SubagentStop hook cause an infinite retry loop?",
@@ -872,12 +905,12 @@ export const FAQ_ITEMS: AccordionItemData[] = [
   {
     question: "How does it work for Codex CLI transcript auditing or custom agent harnesses?",
     answer:
-      "handoff-verify auto-detects Claude Code JSONL, Codex CLI rollout JSONL (~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl), and a documented Generic JSONL schema (meta, file_read, file_edit, search, command, pagination, tool_call/tool_result, assistant). Note that --latest currently discovers Claude Code main session directories; for Codex CLI rollouts, Claude Code subagent transcripts, or custom harnesses, pass the file path (or '-' for stdin) explicitly.",
+      "handoff-verify auto-detects Claude Code JSONL, Codex CLI rollout JSONL (~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl), and a documented Generic JSONL schema (meta, file_read, file_edit, search, command, pagination, tool_call/tool_result, user, assistant). Note that --latest currently discovers Claude Code main session directories; for Codex CLI rollouts, Claude Code subagent transcripts, or custom harnesses, pass the file path (or '-' for stdin) explicitly.",
   },
   {
     question: "What exit codes does the CLI return?",
     answer:
-      "For check: exit 0 means verification passed (no error-level findings; pass --strict to fail on warnings too), exit 1 means one or more findings were detected, and exit 2 means a usage error, unreadable transcript, or internal error. For eval: exit 0 when all targets pass, exit 1 if targets are missed, and exit 2 on a missing or invalid manifest. For hook claude-code: exit 0 when clean or in advise mode, exit 2 on findings in block mode, and exit 1 (fail-open with one stderr diagnostic) on parse/I/O errors unless --fail-closed is set.",
+      "For check: exit 0 means verification passed (no error-level findings; pass --strict to fail on warnings too), exit 1 means at least one error-level finding, and exit 2 means a usage error, unreadable transcript, or internal error. For eval: exit 0 when all targets pass, exit 1 if targets are missed, and exit 2 on a missing or invalid manifest. For hook claude-code: exit 0 when clean or in advise mode, exit 2 on error-level findings in block mode, and exit 1 (fail-open with one stderr diagnostic) on parse/I/O errors unless --fail-closed is set.",
   },
 ];
 
