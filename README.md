@@ -12,7 +12,7 @@ Website: [handoff-verify.harlo.dev](https://handoff-verify.harlo.dev) · Compare
 
 AI coding agents and subagents frequently hand back confident reports containing subtle ungrounded claims: citing `path:line` pointers they never read (or read before a line-shifting edit), altering quoted code snippets, claiming *"no other callers anywhere in the codebase"* after a truncated or subdirectory-scoped grep, claiming *"reviewed all pages"* while leaving a pagination cursor unread — or **claiming an action was completed** (*"The message was sent"*, *"All tests passed"*, *"Pushed to origin"*, *"Deployed to production"*) with **zero corresponding tool call** or only a failed execution behind it.
 
-`handoff-verify` parses an agent's local JSONL tool-call transcript (`transcript.jsonl`) and deterministically checks every claim in its final handoff against what the agent actually observed and executed:
+`handoff-verify` parses an agent's local JSONL tool-call transcript (`transcript.jsonl`) and deterministically checks the claims it recognises in the final handoff against what the agent actually observed and executed:
 
 - **File pointers (`path:line`, `path:start-end`, `#L10-L20`):** Was the file actually read? Were the cited lines inside the read window (`offset`/`limit`)? Was the file edited afterward without re-reading (or changed on disk when `--repo` is supplied)?
 - **Verbatim quotes (inline & fenced):** Does the quoted snippet actually appear in what the agent read, wrote, or observed in command output (exact or whitespace/operator-normalized)?
@@ -25,11 +25,13 @@ AI coding agents and subagents frequently hand back confident reports containing
 - **Execution Model:** `Zero LLM calls` · `Deterministic & Read-only` · `No network / No API key`
 - **Runtime:** Python `>=3.11` standard library only (`0` third-party runtime dependencies; macOS, Linux, Windows)
 - **Harnesses & Hooks:** Claude Code `Stop` & `SubagentStop` hooks, Codex CLI transcript auditing, and Generic JSONL
-- **Latency:** `0.61 ms` median verify on the bundled 44-case eval suite (`~52.7 ms` end-to-end CLI wall time; up to `113.2 MB/s` on multi-megabyte transcripts)
+- **Latency:** `0.7 ms` median verify on the bundled 44-case eval suite (`~52.7 ms` end-to-end CLI wall time; up to `113.2 MB/s` on multi-megabyte transcripts)
 - **Noise Discipline:** Silent on clean passes (`--quiet-on-pass` or hook mode) with actionable findings on ungrounded claims
 - **Honest Scope Boundary:** Verifies transcript grounding only — does **not** judge code correctness, architecture, or security, and does **not** run unit tests
 
 ### 60-Second `uvx` Quickstart
+
+> PyPI has `0.2.0`, which reports most findings as errors. This README describes the code on `main`, where only one finding is an error. To run that: `uvx --from git+https://github.com/1solomonwakhungu/handoff-verify handoff-verify check --latest`.
 
 ```bash
 # Audit your newest Claude Code session with zero install
@@ -168,7 +170,7 @@ handoff-verify doctor --json
 
 ## Claude Code Hook Integration
 
-Wire `handoff-verify` into Claude Code's `SubagentStop` and `Stop` lifecycle hooks so a failed command reported as a success is caught automatically. Add `--strict` to act on warnings such as unread pointers and truncated searches too.
+Wire `handoff-verify` into Claude Code's `SubagentStop` and `Stop` lifecycle hooks so a failed command reported as a success can be flagged. Add `--strict` to act on warnings such as unread pointers and truncated searches too.
 
 ### Print or install `.claude/settings.json`
 
@@ -222,6 +224,8 @@ Generated configuration (`handoff-verify init`):
 
 ### Hook modes & safety guarantees
 
+In `0.2.0` the hook acts on most findings, because they are still errors there. On `main` it acts on the one error and stays quiet about warnings by default.
+
 - **`SubagentStop` vs `Stop` isolation:** On `SubagentStop`, `handoff-verify` strictly reads `agent_transcript_path` (never falling back to the parent session's `transcript_path`). On `Stop`, it reads `transcript_path`.
 - **Verifies the message Claude Code is about to hand back:** Claude Code can fire `Stop` / `SubagentStop` before the final assistant message is written to the transcript file. The hook compares the transcript with the payload's `last_assistant_message`, waits up to one second for the file to catch up, and otherwise verifies the payload text against the tool evidence already on disk.
 - **Quiet when clean and on warning-only reports:** When verification passes with zero findings — or with warning-only findings (unless `--include-warnings` or `--strict` is passed) — the hook exits `0` with empty stdout and stderr.
@@ -256,7 +260,7 @@ Exit `0` means no error-level findings (warnings may still print unless `--stric
 
 The tool raises few errors and catches few false claims. We ran it over 530 real agent runs (Claude Code, Codex and others) from one developer's machine, with private topics removed first and the logs converted to the generic JSONL format:
 
-- **Version `0.2.0` (the latest on PyPI):** AI judges read the log behind every error it raised. Nearly all the errors they could decide were false alarms. No person has checked those labels yet.
+- **Version `0.2.0` (the latest on PyPI):** AI judges read the log behind every error it raised. Of 616 errors, they called 5 right and 285 false alarms, and could not decide 326. No person has checked those labels yet.
 - **The code on `main` (not released yet):** it raises no error on any of the 530 runs. That is why findings that only mean "the transcript does not show this" are now warnings.
 - **Planted false claims:** we rewrote 60 true claims so they were false, for example a push that never happened. The code on `main` flagged none of them, as an error or as a warning.
 
@@ -400,7 +404,7 @@ $ handoff-verify check evals/cases/fail_11_claude_subagent_fabricated.jsonl --st
 
 This section describes the code on `main`. In `0.2.0`, the latest release on PyPI, most of these codes are still errors.
 
-There is one `error`: the log records a failed command and the message reports it as a success. A `warning` means the transcript or the repo does not show the claim. On real sessions most warnings are not false claims: the message was giving an example, a plan, or evidence in a form the parser cannot map. Warnings do not fail the check unless you pass `--strict`, and the hook stays silent on them unless you pass `--include-warnings` or `--strict`.
+There is one `error`: the log records a failed command and the message reports it as a success. A `warning` means the transcript or the repo does not show the claim. A warning is often harmless: the message was giving an example, a plan, or evidence in a form the parser cannot map. Nobody has measured how often a warning points at a false claim. Warnings do not fail the check unless you pass `--strict`, and the hook stays silent on them unless you pass `--include-warnings` or `--strict`.
 
 | Code | Severity | Meaning |
 | --- | --- | --- |
@@ -417,7 +421,7 @@ There is one `error`: the log records a failed command and the message reports i
 | `UNREAD_PAGINATION_CURSOR` | `warning` | Completeness/absence claim made while a tool returned `has_more` / `nextCursor` that was never followed |
 | `EXCLUDED_SEARCH_DIRS` | `warning` | Search explicitly excluded non-trivial directories not acknowledged in the claim |
 | `UNBACKED_ACTION_CLAIM` | `warning` | Claimed a concrete tool-backed action (tests, build, lint, message/email, git commit/push, PR create/merge, deploy, migration, file edit/delete, command, or external tool) with zero completed matching tool calls in the transcript |
-| `ACTION_EXECUTION_FAILED` | `error` | Claimed a concrete action succeeded/passed/completed, but every matching tool call failed or (for tests/build/lint) the latest comparable execution failed (`is_error=true`, non-zero exit code, or failing runner summary) with no subsequent passing retry (`warning` when the call chained several commands or another run of the same kind passed) |
+| `ACTION_EXECUTION_FAILED` | `error` | Claimed a concrete action succeeded/passed/completed, but every matching tool call failed or (for tests/build/lint) the latest comparable execution failed (`is_error=true`, non-zero exit code, or failing runner summary) with no subsequent passing retry (`warning` when the failure may belong to something else: a chained command, another passing run of the same kind, work that was already done, or a failure the message itself reports) |
 | `TEST_COUNT_MISMATCH` | `warning` | Claimed test or CI check count is not a count, or a sum of counts, that the test runs printed |
 | `COMMIT_ID_NOT_OBSERVED` | `warning` | Commit id in the message never appears in the transcript |
 | `MEASUREMENT_NOT_OBSERVED` | `warning` | A decimal time or size in the message matches no number in the transcript |
@@ -435,8 +439,8 @@ Measured via `uv run handoff-verify eval --format markdown` on macOS (Apple Sili
 | Cases | 44 (22 clean / 22 failures) | — |
 | Planted failures flagged | 22 of 22 | at least 20 |
 | Clean cases left alone | 22 of 22 | 22 |
-| Median Latency | **0.61 ms** | < 50.0 ms |
-| P95 / Max Latency | **1.26 ms / 1.56 ms** | — |
+| Median Latency | **0.7 ms** | < 50.0 ms |
+| P95 / Max Latency | **1.6 ms / 2.0 ms** | — |
 
 | Category | Total | Clean | Failures | TP | TN | FP | FN |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -529,7 +533,7 @@ Supported generic record types: `meta`, `file_read`, `file_edit`, `search`, `com
 
 | Approach | Cost | Latency | Zero-LLM & Deterministic | What It Catches | Honest Limitations | Setup Time |
 | --- | --- | --- | --- | --- | --- | --- |
-| **`handoff-verify`** | `$0` / Free / Open Source (MIT, 0 API tokens) | `0.54 ms` verify (`~53 ms` CLI wall time) | Yes — zero LLM calls, read-only, offline, no API key | Unread `path:line` pointers, out-of-window / stale post-edit reads, altered or misattributed code quotes, unbacked *"no other callers"*, truncated grep, unread pagination cursors, and unbacked/failed action-completion claims (*"message was sent"*, *"all tests passed"*, *"pushed to origin"*) | Does **not** judge code correctness, architecture, or run unit tests; inline scripts slicing files may not map back to exact line numbers | `< 60s` (`uvx handoff-verify check --latest` or `init --write`) |
+| **`handoff-verify`** | `$0` / Free / Open Source (MIT, 0 API tokens) | `0.7 ms` verify (`~53 ms` CLI wall time) | Yes — zero LLM calls, read-only, offline, no API key | Unread `path:line` pointers, out-of-window / stale post-edit reads, altered or misattributed code quotes, unbacked *"no other callers"*, truncated grep, unread pagination cursors, and unbacked/failed action-completion claims (*"message was sent"*, *"all tests passed"*, *"pushed to origin"*) | Does **not** judge code correctness, architecture, or run unit tests; inline scripts slicing files may not map back to exact line numbers | `< 60s` (`uvx handoff-verify check --latest` or `init --write`) |
 | **LLM-as-a-judge / critic subagents** | Per-token API cost on every handoff | Seconds to tens of seconds | No — probabilistic verdicts vary across runs and models | Semantic reasoning gaps, architectural trade-offs, code quality, rubric adherence | Expensive on every Stop hook; can hallucinate or miss `offset`/`limit` boundaries, post-edit line shifts, or `head_limit=5` truncation | Minutes to hours |
 | **Ragas / DeepEval / Braintrust** | OSS SDK + LLM judge API fees (or hosted SaaS tiers) | Seconds per eval batch | Mostly LLM-scored metrics; requires external deps / keys | Offline RAG faithfulness, prompt regression suites, dataset scoring, hosted eval dashboards | Built for dataset/CI evaluation rather than parsing Claude Code or Codex CLI `transcript.jsonl` inside a sub-100ms local Stop hook | 15–60+ minutes |
 | **Manual code review of agent reports** | Human engineering time | Minutes to hours | Human judgment (high nuance, fatigue-prone on line numbers) | Business logic correctness, product intent, maintainability, nuanced edge cases | Tedious and error-prone to verify every `path:line`, quote, and grep truncation flag by hand | Immediate (does not scale) |

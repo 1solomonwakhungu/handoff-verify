@@ -58,7 +58,7 @@ The one error is `ACTION_EXECUTION_FAILED`: the log records a failed command and
 | `EXCLUDED_SEARCH_DIRS` *(warning only)* | Search explicitly excluded non-trivial directories not acknowledged in the claim | Re-search including them, or state the exclusion |
 | `UNBACKED_ACTION_CLAIM` | Claimed a concrete tool-backed action (tests, build, lint, message/email, push, PR, deploy, migration, edit/delete, command) with zero completed matching tool calls | Run the claimed tool/command before reporting it done, or state it was not run |
 | `ACTION_EXECUTION_FAILED` | Claimed a concrete action succeeded/passed/completed, but every matching tool call failed or (for tests/build/lint) the latest comparable execution failed (`is_error=true`, non-zero exit, or failing runner summary) | Re-run until it succeeds, or report the failure honestly |
-| `TEST_COUNT_MISMATCH` | Claimed test or CI check count differs from every count the runs reported | Copy the count from the last run's summary line |
+| `TEST_COUNT_MISMATCH` | Claimed test or CI check count is not a count, or a sum of counts, that the runs reported | Copy the count from the last run's summary line |
 | `COMMIT_ID_NOT_OBSERVED` | Commit id in the message never appears in the transcript | Copy the id from `git rev-parse HEAD` |
 | `MEASUREMENT_NOT_OBSERVED` | A decimal time or size in the message matches no number in the transcript | Copy the measurement from the output that produced it |
 

@@ -62,9 +62,9 @@ export const SPEC_TABLE_ROWS: SpecRow[] = [
   },
   {
     category: "Measured Verification Latency",
-    specification: "0.54 ms median verify · 52.7 ms CLI wall time",
+    specification: "0.7 ms median verify · 52.7 ms CLI wall time",
     details:
-      "Bundled 44-case eval suite on macOS arm64 / Python 3.13.14 (P95 0.99 ms, max 1.51 ms). Linear scaling: 2.44 ms (115 KB), 11.25 ms (1.13 MB), 50.57 ms (5.72 MB, 113.2 MB/s).",
+      "Bundled 44-case eval suite on macOS arm64 / Python 3.13.14 (P95 1.6 ms, max 2.0 ms). Linear scaling: 2.44 ms (115 KB), 11.25 ms (1.13 MB), 50.57 ms (5.72 MB, 113.2 MB/s).",
   },
   {
     category: "Eval Coverage",
@@ -102,7 +102,7 @@ export const COMPARISON_ROWS: ComparisonRow[] = [
     tool: "handoff-verify",
     isSelf: true,
     cost: "$0 / Free / Open Source (MIT, 0 API tokens)",
-    latency: "0.54 ms verify (~53 ms CLI wall time)",
+    latency: "0.7 ms verify (~53 ms CLI wall time)",
     deterministic: "Yes — Zero LLM calls, read-only, offline, no API key",
     catches:
       "Unread path:line numbers, out-of-window or stale post-edit reads, altered/misattributed code quotes, unbacked 'no other callers', truncated grep, unread pagination cursors, and unbacked/failed action-completion claims ('message was sent', 'all tests passed', 'pushed to origin')",
@@ -189,7 +189,7 @@ export const COMPARISON_DEEP_DIVES: ComparisonDeepDive[] = [
     whenToUseAlternative:
       "Always rely on human review for product decisions, subtle business invariants, and final merge sign-off on high-risk changes.",
     howTheyPair:
-      "Run uvx handoff-verify check <subagent.jsonl> --repo . --format markdown before reading a long subagent audit so you know every cited line, quote, and 'no other callers' claim is backed by actual reads and untruncated searches.",
+      "Run uvx handoff-verify check <subagent.jsonl> --repo . --format markdown before reading a long subagent audit to see which cited lines, quotes, and 'no other callers' claims the transcript does not show.",
   },
   {
     alternative: "vs. Linters & unit tests (pytest, ruff, tsc)",
@@ -238,7 +238,7 @@ export const INSTALL_METHODS: InstallMethod[] = [
   {
     id: "uvx",
     label: "Try now (uvx)",
-    caption: "Run against your newest Claude Code session with zero install.",
+    caption: "Run against your newest Claude Code session with zero install. PyPI has 0.2.0, which reports most findings as errors.",
     command: "uvx handoff-verify check --latest",
     copyText: "uvx handoff-verify check --latest",
   },
@@ -468,7 +468,7 @@ export const VERIFICATION_PILLARS: VerificationPillar[] = [
     tone: "sky",
     chipTone: "blue",
     description:
-      "Confirms every cited path:line, path:start-end, or GitHub-style #L10-L20 anchor was actually read inside observed offset/limit windows.",
+      "Checks whether a cited path:line, path:start-end, or GitHub-style #L10-L20 anchor was read inside observed offset/limit windows.",
     checks: [
       "Verifies transcript read coverage across Read, grep -n, rg -n, git diff, and shell reads",
       "Flags post-edit line shifts when a file was edited or deleted without re-reading",
@@ -525,13 +525,19 @@ export const VERIFICATION_PILLARS: VerificationPillar[] = [
     tone: "sand",
     chipTone: "neutral",
     description:
-      "Flags when an agent claims it ran tests, sent a message/email, pushed, opened a PR, deployed, migrated, or edited a file with zero matching tool calls — or only a failed run.",
+      "Can flag when an agent claims it ran tests, sent a message/email, pushed, opened a PR, deployed, migrated, or edited a file with zero matching tool calls — or only a failed run.",
     checks: [
       "Covers 14 concrete action categories across Bash/shell, file edits, and MCP/custom tools",
       "Separates missing executions (UNBACKED_ACTION_CLAIM) from failed runs claimed as passing (ACTION_EXECUTION_FAILED)",
       "Suppresses negations, conditionals, next steps, code fences, blockquotes, and descriptive code prose",
     ],
-    codes: ["UNBACKED_ACTION_CLAIM", "ACTION_EXECUTION_FAILED"],
+    codes: [
+      "UNBACKED_ACTION_CLAIM",
+      "ACTION_EXECUTION_FAILED",
+      "TEST_COUNT_MISMATCH",
+      "COMMIT_ID_NOT_OBSERVED",
+      "MEASUREMENT_NOT_OBSERVED",
+    ],
   },
 ];
 
@@ -649,7 +655,7 @@ export const FINDING_CODES: FindingCodeEntry[] = [
     severity: "warning",
     pillar: "Action Receipts",
     meaning:
-      "Claimed test or CI check count differs from every count the runs reported.",
+      "Claimed test or CI check count is not a count, or a sum of counts, that the runs reported.",
   },
   {
     code: "COMMIT_ID_NOT_OBSERVED",
@@ -763,7 +769,7 @@ export const TRANSCRIPT_FORMATS: TranscriptFormatInfo[] = [
     parserFlag: "--parser generic",
     tone: "neutral",
     pathHint:
-      "meta · file_read · file_edit · search · command · pagination · tool_call / tool_result · assistant",
+      "meta · file_read · file_edit · search · command · pagination · tool_call / tool_result · user · assistant",
     description:
       "Documented line-delimited JSON schema for integrating any custom agent harness or orchestration pipeline with auto-detection.",
   },
@@ -797,10 +803,10 @@ export const BENCHMARK_KPIS: KpiMetric[] = [
   {
     id: "latency",
     title: "Median Latency",
-    value: "0.54 ms",
-    delta: "P95 0.99 ms",
+    value: "0.7 ms",
+    delta: "P95 1.6 ms",
     tone: "blue",
-    subtitle: "Target < 50.0 ms · max 1.51 ms",
+    subtitle: "Target < 50.0 ms · max 2.0 ms",
   },
 ];
 
@@ -851,7 +857,7 @@ export const SCALING_ROWS: ScalingRow[] = [
 export const REAL_SESSION_RESULTS: { label: string; text: string }[] = [
   {
     label: "Version 0.2.0 (on PyPI)",
-    text: "AI judges read the log behind every error it raised. Nearly all the errors they could decide were false alarms. No person has checked those labels yet.",
+    text: "AI judges read the log behind every error it raised. Of 616 errors, they called 5 right and 285 false alarms, and could not decide 326. No person has checked those labels yet.",
   },
   {
     label: "Code on GitHub (not released yet)",
@@ -868,7 +874,7 @@ export const FAQ_ITEMS: AccordionItemData[] = [
     question:
       "Why deterministic verification instead of an LLM judge?",
     answer:
-      "All of the ground truth — every Read offset/limit window, file edit, grep/rg search root, truncation flag, shell command execution and exit code, MCP tool call, and pagination cursor — is already written locally in the agent's JSONL transcript. handoff-verify is a deterministic transcript verifier built on Python 3.11+ standard library only (zero LLM calls, zero network, no API key). It extracts path:line pointers, verbatim code quotes, absence/completeness claims, and action-completion claims from the final message and cross-checks them against observed tool events in 0.54 ms median on the 44-case suite.",
+      "All of the ground truth — every Read offset/limit window, file edit, grep/rg search root, truncation flag, shell command execution and exit code, MCP tool call, and pagination cursor — is already written locally in the agent's JSONL transcript. handoff-verify is a deterministic transcript verifier built on Python 3.11+ standard library only (zero LLM calls, zero network, no API key). It extracts path:line pointers, verbatim code quotes, absence/completeness claims, and action-completion claims from the final message and cross-checks them against observed tool events in 0.7 ms median on the 44-case suite.",
   },
   {
     question:
@@ -899,7 +905,7 @@ export const FAQ_ITEMS: AccordionItemData[] = [
   {
     question: "How does it work for Codex CLI transcript auditing or custom agent harnesses?",
     answer:
-      "handoff-verify auto-detects Claude Code JSONL, Codex CLI rollout JSONL (~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl), and a documented Generic JSONL schema (meta, file_read, file_edit, search, command, pagination, tool_call/tool_result, assistant). Note that --latest currently discovers Claude Code main session directories; for Codex CLI rollouts, Claude Code subagent transcripts, or custom harnesses, pass the file path (or '-' for stdin) explicitly.",
+      "handoff-verify auto-detects Claude Code JSONL, Codex CLI rollout JSONL (~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl), and a documented Generic JSONL schema (meta, file_read, file_edit, search, command, pagination, tool_call/tool_result, user, assistant). Note that --latest currently discovers Claude Code main session directories; for Codex CLI rollouts, Claude Code subagent transcripts, or custom harnesses, pass the file path (or '-' for stdin) explicitly.",
   },
   {
     question: "What exit codes does the CLI return?",

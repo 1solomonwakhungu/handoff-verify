@@ -336,7 +336,7 @@ export function LandingPage({
                   </span>
                 </div>
                 <TonalChip tone="mint" className="text-[11px] px-2.5 py-0.5">
-                  0.54 ms median
+                  0.7 ms median
                 </TonalChip>
               </div>
 
@@ -412,6 +412,8 @@ export function LandingPage({
                 <code className="font-mono text-[0.9em]">schema_version: &quot;1.0&quot;</code>
                 ) receipts returned by{" "}
                 <code className="font-mono text-[0.9em]">handoff-verify check</code>.
+                They come from the code on GitHub. Version 0.2.0 on PyPI reports
+                most of these findings as errors.
               </p>
             </div>
 
@@ -504,7 +506,7 @@ export function LandingPage({
               Four Deterministic Checks
             </TonalChip>
             <h2 className="t-headline text-[28px] sm:text-[36px] mb-2">
-              Every claim cross-checked against observed tool evidence
+              Claims compared with what the agent&apos;s tools returned
             </h2>
             <p className="t-body text-[15px] text-[var(--t-ink-muted)]">
               Instead of grading prose with another model, handoff-verify
@@ -835,7 +837,7 @@ export function LandingPage({
               Measured Performance & Limits
             </TonalChip>
             <h2 className="t-headline text-[28px] sm:text-[36px] mb-2">
-              Sub-millisecond checks on small transcripts, and what they miss
+              Fast checks on small transcripts, and what they miss
             </h2>
             <p className="t-body text-[15px] text-[var(--t-ink-muted)]">
               Measured on macOS (<code className="font-mono text-[0.9em]">arm64</code>,
