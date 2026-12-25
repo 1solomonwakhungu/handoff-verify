@@ -47,6 +47,15 @@ def test_line_of_only_control_whitespace_does_not_crash(tmp_path: Path, blank: s
     _run(tmp_path, _cmd("grep -C1 x src/a.py", out), _say("`src/a.py:1` sets x."))
 
 
+@pytest.mark.parametrize("blank", ["\x0c", "\x1c", "\x0c\x1d"])
+def test_quote_check_survives_a_line_of_only_control_whitespace(tmp_path: Path, blank: str) -> None:
+    out = f"src/a.py-1-x = 1\n{blank}\nsrc/a.py-2-y = 2\n"
+    say = _say(
+        "It printed:\n\n```\nresult = compute(value)\n```\n\nSee `src/a.py:1`: `total = add(x, y)`."
+    )
+    _run(tmp_path, _cmd("grep -C1 x src/a.py", out), say)
+
+
 def test_naming_a_file_without_a_line_is_not_a_read_claim(tmp_path: Path) -> None:
     say = _say("The settings live in `src/settings.py`.")
     assert _run(tmp_path, _cmd("ls", "README.md"), say) == []
