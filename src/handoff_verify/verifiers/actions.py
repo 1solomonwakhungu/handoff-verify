@@ -2,8 +2,8 @@
 
 Verifies `Claim(kind="action")` objects extracted from the assistant's final handoff:
 - `UNBACKED_ACTION_CLAIM` (a warning in reports): the agent claimed it executed a concrete
-  tool-backed action (ran tests/build/lint, sent a message/email/webhook, pushed/committed/opened/merged
-  a PR, deployed, ran a migration, created/edited/deleted a file, executed a command, or
+  tool-backed action (ran tests/build/lint, sent a message/email/webhook, pushed/committed/
+  opened/merged a PR, deployed, ran a migration, created/edited/deleted a file, executed a command, or
   mutated an external resource), but the transcript contains zero completed matching tool
   calls or shell commands.
 - `ACTION_EXECUTION_FAILED` (an error, or a warning when the pipeline finds the case
