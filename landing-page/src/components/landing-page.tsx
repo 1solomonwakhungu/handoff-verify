@@ -597,7 +597,8 @@ export function LandingPage({
                 Every finding emits a stable code, severity, extracted claim,
                 transcript evidence, and next-step suggestion. Pass{" "}
                 <code className="font-mono text-[0.9em]">--strict</code> to
-                treat warnings as failures.
+                treat warnings as failures. Severities are those of the code on
+                GitHub. In 0.2.0 on PyPI most codes are errors.
               </p>
             </div>
 
