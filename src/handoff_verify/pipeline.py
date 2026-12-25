@@ -21,17 +21,11 @@ from handoff_verify.verifiers import (
     verify_scope,
 )
 
-# Only these findings mean the log, or the repo on disk, conflicts with the message. Every other
-# code means the transcript does not show the claim, which is usually an example, a plan or evidence
-# in a form the parser cannot map. On labelled real sessions those were rarely right, so they warn.
-CONFLICT_CODES = frozenset(
-    {
-        "ACTION_EXECUTION_FAILED",
-        "FILE_NOT_FOUND",
-        "LINE_OUT_OF_BOUNDS",
-        "TEST_COUNT_MISMATCH",
-    }
-)
+# The one error: the log records a failure that the message reports as a success. Every other code
+# means the transcript or the repo does not show the claim, which is usually an example, a plan, a
+# file from elsewhere, or evidence in a form the parser cannot map. On labelled real sessions those
+# were rarely right, so they are warnings.
+CONFLICT_CODES = frozenset({"ACTION_EXECUTION_FAILED"})
 
 
 def _dedupe_preserve_order(items: list[str]) -> list[str]:
@@ -125,7 +119,12 @@ def build_scope_receipt(transcript: ParsedTranscript) -> ScopeReceipt:
 # `cd repo && pytest` is one command. `pytest; ruff check .` is two.
 _SETUP_RE = re.compile(r"^\s*(?:(?:cd|export|source|set)\b[^;&|\n]*(?:&&|;|\n)\s*)+")
 _CHAIN_RE = re.compile(r";|\n|&&|\|\|")
-_FAILED_TESTS_RE = re.compile(r"(?<![\w.])[1-9]\d*\s+(?:tests?\s+)?(?:failed|failing)\b", re.I)
+# Separators inside a commit message, a heredoc or after a line continuation do not chain commands.
+_NOT_SHELL_RE = re.compile(
+    r"<<-?\s*(['\"]?)(\w+)\1.*?^\s*\2\b|\\\n|'[^']*'|\"(?:\\.|[^\"\\])*\"", re.S | re.M
+)
+_FAILED_TESTS_RE = re.compile(r"(?<![\w.])[1-9]\d{0,8}\s+(?:tests?\s+)?(?:failed|failing)\b", re.I)
+_OTHER_CODE_RE = re.compile(r"\bgit\b.*\b(?:stash|checkout|switch|restore|revert|reset|worktree)\b")
 
 
 def _is_conflict(finding: Finding, transcript: ParsedTranscript) -> bool:
@@ -140,17 +139,21 @@ def _is_conflict(finding: Finding, transcript: ParsedTranscript) -> bool:
     latest = commands[-1]
     if latest is None:
         return True
-    body = _SETUP_RE.sub("", latest.command.strip())
     if finding.evidence.get("succeeded_executions"):
-        # Something of the same kind passed too, so the claim may be about that run, unless the same
-        # command passed first and failed last.
+        # Something of the same kind passed too, so the claim may be about that run. It is a
+        # conflict only if the same command passed first and failed last on the same code.
         failed_at = {c.event_index for c in commands if c is not None}
-        if not any(
-            _SETUP_RE.sub("", c.command.strip()) == body and c.event_index not in failed_at
+        same = [
+            c.event_index
+            for c in transcript.commands
+            if c.command.strip() == latest.command.strip() and c.event_index not in failed_at
+        ]
+        if not same or any(
+            max(same) < c.event_index <= latest.event_index and _OTHER_CODE_RE.search(c.command)
             for c in transcript.commands
         ):
             return False
-    if not _CHAIN_RE.search(body):
+    if not _CHAIN_RE.search(_SETUP_RE.sub("", _NOT_SHELL_RE.sub("", latest.command).strip())):
         return True
     # In a chain the exit status may belong to another part. Only a runner's own summary settles it.
     output = f"{latest.stdout}\n{latest.stderr}"

@@ -571,13 +571,13 @@ export const FINDING_CODES: FindingCodeEntry[] = [
   },
   {
     code: "FILE_NOT_FOUND",
-    severity: "error / warning",
+    severity: "warning",
     pillar: "File Pointers",
     meaning: "Cited file does not exist on disk in --repo.",
   },
   {
     code: "LINE_OUT_OF_BOUNDS",
-    severity: "error / warning",
+    severity: "warning",
     pillar: "File Pointers",
     meaning: "Cited line number exceeds the live file's line count in --repo.",
   },
@@ -639,14 +639,14 @@ export const FINDING_CODES: FindingCodeEntry[] = [
   },
   {
     code: "ACTION_EXECUTION_FAILED",
-    severity: "error",
+    severity: "error / warning",
     pillar: "Action Receipts",
     meaning:
       "Claimed a concrete action succeeded/passed/completed, but every matching tool call failed or (for tests/build/lint) the latest comparable execution failed (is_error=true, non-zero exit, or failing runner summary) with no subsequent passing retry.",
   },
   {
     code: "TEST_COUNT_MISMATCH",
-    severity: "error",
+    severity: "warning",
     pillar: "Action Receipts",
     meaning:
       "Claimed test or CI check count differs from every count the runs reported.",

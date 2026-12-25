@@ -407,15 +407,15 @@ $ handoff-verify check evals/cases/fail_11_claude_subagent_fabricated.jsonl --st
 
 ### Finding codes
 
-An `error` means a recorded result, or the repo on disk, conflicts with the message. A `warning` means the transcript does not show the claim. On real sessions most warnings are not false claims: the message was giving an example, a plan, or evidence in a form the parser cannot map. Warnings do not fail the check unless you pass `--strict`, and the hook stays silent on them unless you pass `--include-warnings` or `--strict`.
+There is one `error`: the log records a failed command and the message reports it as a success. A `warning` means the transcript or the repo does not show the claim. On real sessions most warnings are not false claims: the message was giving an example, a plan, or evidence in a form the parser cannot map. Warnings do not fail the check unless you pass `--strict`, and the hook stays silent on them unless you pass `--include-warnings` or `--strict`.
 
 | Code | Severity | Meaning |
 | --- | --- | --- |
 | `UNREAD_FILE` | `warning` | Cited `path:line` was never read/observed in the transcript |
 | `LINE_OUT_OF_READ_WINDOW` | `warning` | Cited line range falls outside the transcript's observed `Read` line windows |
 | `STALE_FILE_READ` | `warning` | File was edited or deleted after the last read (or changed on disk with `--repo`) without re-reading |
-| `FILE_NOT_FOUND` | `error` / `warning` | Cited file does not exist on disk in `--repo`. An error only for a cited line of a file that neither the transcript nor the repo has |
-| `LINE_OUT_OF_BOUNDS` | `error` / `warning` | Cited line number exceeds the live file's line count in `--repo` (`warning` when the transcript shows the file was longer) |
+| `FILE_NOT_FOUND` | `warning` | Cited file does not exist on disk in `--repo` |
+| `LINE_OUT_OF_BOUNDS` | `warning` | Cited line number exceeds the live file's line count in `--repo` |
 | `QUOTE_NOT_FOUND` | `warning` | Quoted code or command output snippet does not appear in observed evidence |
 | `QUOTE_MISMATCH` | `warning` | Quoted snippet was attributed to file A, but was only observed in file B |
 | `NO_SEARCH_EVIDENCE` | `warning` | Absence/completeness claim made with no matching repository search |
@@ -425,7 +425,7 @@ An `error` means a recorded result, or the repo on disk, conflicts with the mess
 | `EXCLUDED_SEARCH_DIRS` | `warning` | Search explicitly excluded non-trivial directories not acknowledged in the claim |
 | `UNBACKED_ACTION_CLAIM` | `warning` | Claimed a concrete tool-backed action (tests, build, lint, message/email, git commit/push, PR create/merge, deploy, migration, file edit/delete, command, or external tool) with zero completed matching tool calls in the transcript |
 | `ACTION_EXECUTION_FAILED` | `error` | Claimed a concrete action succeeded/passed/completed, but every matching tool call failed or (for tests/build/lint) the latest comparable execution failed (`is_error=true`, non-zero exit code, or failing runner summary) with no subsequent passing retry (`warning` when the call chained several commands or another run of the same kind passed) |
-| `TEST_COUNT_MISMATCH` | `error` | Claimed test or CI check count differs from every count the runs reported (`warning` when a test run's output was cut) |
+| `TEST_COUNT_MISMATCH` | `warning` | Claimed test or CI check count is not a count, or a sum of counts, that the test runs printed |
 | `COMMIT_ID_NOT_OBSERVED` | `warning` | Commit id in the message never appears in the transcript |
 | `MEASUREMENT_NOT_OBSERVED` | `warning` | A decimal time or size in the message matches no number in the transcript |
 
@@ -528,7 +528,7 @@ with tempfile.TemporaryDirectory() as td:
 {"type": "assistant", "text": "Verified `src/auth.py:1-2` (`return bool(tok)`). No other callers of `verify` in the repository."}
 ```
 
-Supported generic record types: `meta`, `file_read`, `file_edit`, `search`, `command`, `pagination`, `tool_call` / `tool_result`, and `assistant`.
+Supported generic record types: `meta`, `file_read`, `file_edit`, `search`, `command`, `pagination`, `tool_call` / `tool_result`, `user`, and `assistant`.
 
 ---
 

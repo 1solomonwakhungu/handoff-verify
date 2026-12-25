@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import contextlib
-import os
 import posixpath
 import re
 import shlex
@@ -857,27 +856,6 @@ def _collect_moved_paths(
     return sources, dests
 
 
-_ELSEWHERE_RE = re.compile(
-    r"\b(?:upstream|repo(?:sitory)?|branch|fork|on `?(?:main|master))\b", re.I
-)
-_MAX_WALK_ENTRIES = 50_000
-
-
-def _repo_may_contain(repo_root: Path, path: str) -> bool:
-    """True if a repo file ends with `path`, or if the repo is too large to say."""
-    suffix = "/" + path.strip("/")
-    seen = 0
-    for folder, dirs, files in os.walk(repo_root):
-        dirs[:] = [d for d in dirs if d not in (".git", "node_modules", ".venv", "__pycache__")]
-        seen += len(dirs) + len(files)
-        if seen > _MAX_WALK_ENTRIES:
-            return True
-        base = folder.replace(os.sep, "/")
-        if any(f"{base}/{name}".endswith(suffix) for name in files):
-            return True
-    return False
-
-
 def _file_mentioned_in_commands_or_tools(
     transcript: ParsedTranscript,
     claimed_path: str,
@@ -1456,7 +1434,6 @@ def verify_pointers(
             # B6: Never emit FILE_NOT_FOUND for a file deleted in the transcript
             if is_deleted_in_transcript:
                 continue
-            elsewhere = bool(_ELSEWHERE_RE.search(claim.context or ""))
 
             observed_paths = [r.file_path for r in reads] + [e.file_path for e in edits]
             resolved = resolve_in_repo(
@@ -1471,19 +1448,9 @@ def verify_pointers(
 
             live_lines = _read_live_lines(resolved)
             if live_lines is None:
-                # An error only for a cited line of a file that neither the log nor the repo has. A
-                # bare path may be a proposal, a build output or an optional file.
-                made_up = (
-                    c_start is not None
-                    and not (reads or edits or in_searches or elsewhere)
-                    and not _file_mentioned_in_commands_or_tools(
-                        transcript, claimed_path, base_dirs, text_blob=cmd_text_blob
-                    )
-                    and not _repo_may_contain(repo_root, norm_path)
-                )
                 findings.append(
                     Finding(
-                        severity="error" if made_up else "warning",
+                        severity="error",
                         code="FILE_NOT_FOUND",
                         claim=claim,
                         evidence={
@@ -1504,15 +1471,9 @@ def verify_pointers(
                         line_label = (
                             f"line {c_start}" if c_start == c_end else f"lines {c_start}-{c_end}"
                         )
-                        # The file may have been longer when the agent read it.
-                        was_read = any(
-                            w[0] <= c_start and c_end <= w[1]
-                            for w in map(_read_event_window, reads)
-                            if w is not None
-                        )
                         findings.append(
                             Finding(
-                                severity="warning" if was_read or elsewhere else "error",
+                                severity="error",
                                 code="LINE_OUT_OF_BOUNDS",
                                 claim=claim,
                                 evidence={

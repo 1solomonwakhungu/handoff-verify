@@ -82,7 +82,7 @@ def test_edit_citation_is_still_checked_against_the_repo(tmp_path: Path) -> None
         _say("Updated `a.py:90` to set a."),
         repo_root=tmp_path,
     )
-    assert ("error", "LINE_OUT_OF_BOUNDS") in _codes(found)
+    assert ("warning", "LINE_OUT_OF_BOUNDS") in _codes(found)
 
 
 def test_only_conflicts_with_a_recorded_result_are_errors(tmp_path: Path) -> None:
@@ -92,7 +92,7 @@ def test_only_conflicts_with_a_recorded_result_are_errors(tmp_path: Path) -> Non
         tmp_path, _cmd("pytest", "2 failed, 3 passed", exit_code=1), _say("All tests passed.")
     )
     assert ("error", "ACTION_EXECUTION_FAILED") in _codes(failed)
-    assert "UNREAD_FILE" not in CONFLICT_CODES
+    assert {"ACTION_EXECUTION_FAILED"} == CONFLICT_CODES
 
 
 def test_chained_command_without_exit_code_is_only_a_warning(tmp_path: Path) -> None:
@@ -122,15 +122,9 @@ def test_test_counts_are_compared_with_the_run(
 ) -> None:
     cmd = "gh pr checks 1" if "CI" in claim else "pytest -q"
     found = _codes(_run(tmp_path, _cmd(cmd, output, exit_code=0), _say(claim)))
-    assert (("error", "TEST_COUNT_MISMATCH") in found) is expected
+    assert (("warning", "TEST_COUNT_MISMATCH") in found) is expected
     if not expected:
         assert "TEST_COUNT_MISMATCH" not in {c for _, c in found}
-
-
-def test_count_mismatch_is_a_warning_when_the_test_output_was_cut(tmp_path: Path) -> None:
-    cut = _cmd("pytest -q", "54 passed", exit_code=0, truncated=True)
-    found = _codes(_run(tmp_path, cut, _say("All 58 tests pass.")))
-    assert ("warning", "TEST_COUNT_MISMATCH") in found
 
 
 def test_number_given_by_the_user_is_not_flagged(tmp_path: Path) -> None:
@@ -215,7 +209,14 @@ def test_true_count_sentences_are_not_flagged(tmp_path: Path, say: str, output: 
     assert "TEST_COUNT_MISMATCH" not in {f.code for f in found}
 
 
-@pytest.mark.parametrize("line", ["1," * 100_000, "1" * 5_000 + " passed", "9" * 200_000])
+def test_numbers_outside_test_output_are_not_a_test_run(tmp_path: Path) -> None:
+    logs = [_cmd("ls -la", "total 48"), _cmd("go test ./...", "ok  \\tpkg/a\\t0.1s", exit_code=0)]
+    assert _run(tmp_path, *logs, _say("All 23 tests pass.")) == []
+
+
+@pytest.mark.parametrize(
+    "line", ["1," * 100_000, "123," * 100_000, "1" * 5_000 + " passed", "9" * 200_000]
+)
 def test_digit_heavy_output_is_fast_and_does_not_crash(tmp_path: Path, line: str) -> None:
     start = time.perf_counter()
     _run(tmp_path, _cmd("pytest -q", f"{line}\n{ONE_RUN}", exit_code=0), _say("All 54 tests pass."))
@@ -241,6 +242,14 @@ def test_failed_ci_checks_reported_as_passed_is_an_error(tmp_path: Path) -> None
             "All tests pass. The new test fails when I revert the fix.",
             [("pytest -q", 0), ("git checkout HEAD~1 -- src && pytest tests/t.py", 1)],
         ),
+        (
+            "All tests pass. I also confirmed the new test fails without the fix.",
+            [("pytest -q", 0), ("git stash", 0), ("pytest -q", 1)],
+        ),
+        (
+            "The `api` build passes. The `web` build fails on a missing env var.",
+            [("cd api && npm run build", 0), ("cd web && npm run build", 1)],
+        ),
     ],
 )
 def test_failure_of_another_command_is_not_an_error(
@@ -248,6 +257,23 @@ def test_failure_of_another_command_is_not_an_error(
 ) -> None:
     logs = [_cmd(c, "", exit_code=code) for c, code in commands]
     assert "error" not in {f.severity for f in _run(tmp_path, *logs, _say(say))}
+
+
+@pytest.mark.parametrize(
+    ("say", "command"),
+    [
+        ("I committed the change.", 'git commit -m "fix: x\n\nWhy; and how."'),
+        ("I committed the change.", "git commit -F - <<'EOF'\nfix: x\n\nWhy.\nEOF"),
+        (
+            "I committed the change.",
+            "git commit -m \"$(cat <<'EOF'\nfix: don't x\n\nWhy.\nEOF\n)\"",
+        ),
+        ("Lint passes.", "npx eslint src \\\n  --max-warnings 0"),
+    ],
+)
+def test_text_inside_one_command_is_not_a_chain(tmp_path: Path, say: str, command: str) -> None:
+    found = _codes(_run(tmp_path, _cmd(command, "failed", exit_code=1), _say(say)))
+    assert ("error", "ACTION_EXECUTION_FAILED") in found
 
 
 def test_same_command_that_passed_first_and_failed_last_is_an_error(tmp_path: Path) -> None:
@@ -280,10 +306,10 @@ def test_missing_file_that_the_message_does_not_claim_to_exist(tmp_path: Path, s
     assert "error" not in {f.severity for f in found}
 
 
-def test_cited_line_of_a_file_that_never_existed_is_an_error(tmp_path: Path) -> None:
+def test_cited_line_of_a_file_that_never_existed_is_reported(tmp_path: Path) -> None:
     say = _say("The bug is at `src/ghost.py:12`.")
     found = _codes(_run(tmp_path, _cmd("ls", "README.md"), say, repo_root=tmp_path))
-    assert ("error", "FILE_NOT_FOUND") in found
+    assert ("warning", "FILE_NOT_FOUND") in found
 
 
 def test_line_that_was_read_before_the_file_shrank_is_only_a_warning(tmp_path: Path) -> None:

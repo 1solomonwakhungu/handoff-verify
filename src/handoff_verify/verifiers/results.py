@@ -16,11 +16,11 @@ _FENCE_RE = re.compile(r"^[ \t]*(```|~~~).*?^[ \t]*\1[^\n]*$", re.S | re.M)
 _QUOTED_RE = re.compile('["\u201c][^"\u201c\u201d\n]{0,300}["\u201d]')
 
 # A count, with a length limit so that a long run of digits cannot slow the search down or overflow.
-_N = r"(?<!\d,)(?<![\w.])(\d{1,3}(?:,\d{3})+|\d{1,9})(?![\d,]*\d)"
+_N = r"(?<!\d,)(?<![\w.])(\d{1,3}(?:,\d{3})+|\d{1,9})(?!,?\d)"
 # Only the plain form is compared: "54 tests pass", "All 54 tests pass", "13/13 CI checks passed".
 # "12 new tests", "52 of 54" or "Node 20 tests" may be true whatever the run printed.
 _COUNT_CLAIM_RE = re.compile(
-    r"(?:^|[.;:!(]|[-*]|\b(?:all|and|with))[ \t*]*(?<![\d,./])(?P<n>\d{1,3}(?:,\d{3})+|\d{1,9})"
+    r"(?:^|[.;:!(]|[-*]|\b(?:all|and|with))[ \t*]{0,8}(?<![\d,./])(?P<n>\d{1,3}(?:,\d{3})+|\d{1,9})"
     r"(?:/(?P=n))?\s+(?:(?P<checks>(?:ci|github) checks)|(?:unit )?(?:tests?|specs?))"
     r"\s+(?:(?:are|now|all|still)\s+)*(?:pass(?:ed|es|ing)?|green)\b",
     re.I | re.M,
@@ -128,7 +128,13 @@ def _check_counts(prose: str, texts: list[str], transcript: ParsedTranscript) ->
         for g in m.groups()
         if g
     ]
-    if not any(printed):
+    ran_tests = any(
+        any(int(g.replace(",", "")) for g in m.groups() if g)
+        for c in transcript.commands
+        if _TEST_COMMAND_RE.search(c.command)
+        for m in _RESULT_RE.finditer(c.stdout)
+    )
+    if not ran_tests:
         return []
     # One suite per package or binary is normal, so any sum of printed numbers is a fair claim.
     # Bit n of `sums` says whether n can be reached.
@@ -139,8 +145,6 @@ def _check_counts(prose: str, texts: list[str], transcript: ParsedTranscript) ->
     for x in printed:
         if x <= largest:
             sums |= (sums << x) & mask
-    # If a test run's output was cut, the matching count may have been in the missing part.
-    cut = any(c.truncated and _TEST_COMMAND_RE.search(c.command) for c in transcript.commands)
     shown = ", ".join(str(x) for x in sorted({x for x in printed if x})[-5:])
     findings = []
     for m in claims:
@@ -159,8 +163,6 @@ def _check_counts(prose: str, texts: list[str], transcript: ParsedTranscript) ->
                 "test_run",
             )
         )
-        if cut:
-            findings[-1].severity = "warning"
     return findings
 
 

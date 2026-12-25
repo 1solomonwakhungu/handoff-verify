@@ -40,7 +40,7 @@ Prefer `--format markdown --quiet-on-pass` (or `--format md`) for compact findin
 - Exit `1`: at least one error-level finding (or warning under `--strict`)
 - Exit `2`: usage, missing file, or parse error
 
-Errors (`ACTION_EXECUTION_FAILED`, `FILE_NOT_FOUND`, `LINE_OUT_OF_BOUNDS`, `TEST_COUNT_MISMATCH`) mean a recorded result or the repo on disk conflicts with the message. Everything else is a warning: the transcript does not show the claim, which is often harmless.
+The one error is `ACTION_EXECUTION_FAILED`: the log records a failed command and the message reports a success. Everything else is a warning: the transcript or the repo does not show the claim, which is often harmless.
 
 | Finding Code | Meaning | Fix |
 | --- | --- | --- |
