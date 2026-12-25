@@ -590,7 +590,7 @@ def test_documented_finding_codes_match_verifier_source() -> None:
             r'^\s+"([A-Z]+(?:_[A-Z]+)+)",$', (verifiers_dir / "results.py").read_text("utf-8"), re.M
         )
     )
-    assert len(actual_codes) == 18
+    assert len(actual_codes) == 17
     assert actual_codes >= CONFLICT_CODES
 
     readme_text = (REPO_ROOT / "README.md").read_text(encoding="utf-8")

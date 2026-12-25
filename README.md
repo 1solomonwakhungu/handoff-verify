@@ -414,8 +414,8 @@ An `error` means a recorded result, or the repo on disk, conflicts with the mess
 | `UNREAD_FILE` | `warning` | Cited `path:line` was never read/observed in the transcript |
 | `LINE_OUT_OF_READ_WINDOW` | `warning` | Cited line range falls outside the transcript's observed `Read` line windows |
 | `STALE_FILE_READ` | `warning` | File was edited or deleted after the last read (or changed on disk with `--repo`) without re-reading |
-| `FILE_NOT_FOUND` | `error` | Cited file does not exist on disk in `--repo` |
-| `LINE_OUT_OF_BOUNDS` | `error` | Cited line number exceeds the live file's line count in `--repo` |
+| `FILE_NOT_FOUND` | `error` / `warning` | Cited file does not exist on disk in `--repo`. An error only for a cited line of a file that neither the transcript nor the repo has |
+| `LINE_OUT_OF_BOUNDS` | `error` / `warning` | Cited line number exceeds the live file's line count in `--repo` (`warning` when the transcript shows the file was longer) |
 | `QUOTE_NOT_FOUND` | `warning` | Quoted code or command output snippet does not appear in observed evidence |
 | `QUOTE_MISMATCH` | `warning` | Quoted snippet was attributed to file A, but was only observed in file B |
 | `NO_SEARCH_EVIDENCE` | `warning` | Absence/completeness claim made with no matching repository search |
@@ -424,9 +424,8 @@ An `error` means a recorded result, or the repo on disk, conflicts with the mess
 | `UNREAD_PAGINATION_CURSOR` | `warning` | Completeness/absence claim made while a tool returned `has_more` / `nextCursor` that was never followed |
 | `EXCLUDED_SEARCH_DIRS` | `warning` | Search explicitly excluded non-trivial directories not acknowledged in the claim |
 | `UNBACKED_ACTION_CLAIM` | `warning` | Claimed a concrete tool-backed action (tests, build, lint, message/email, git commit/push, PR create/merge, deploy, migration, file edit/delete, command, or external tool) with zero completed matching tool calls in the transcript |
-| `ACTION_EXECUTION_FAILED` | `error` | Claimed a concrete action succeeded/passed/completed, but every matching tool call failed or (for tests/build/lint) the latest comparable execution failed (`is_error=true`, non-zero exit code, or failing runner summary) with no subsequent passing retry (`warning` when the call chained several commands and recorded no exit code) |
+| `ACTION_EXECUTION_FAILED` | `error` | Claimed a concrete action succeeded/passed/completed, but every matching tool call failed or (for tests/build/lint) the latest comparable execution failed (`is_error=true`, non-zero exit code, or failing runner summary) with no subsequent passing retry (`warning` when the call chained several commands or another run of the same kind passed) |
 | `TEST_COUNT_MISMATCH` | `error` | Claimed test or CI check count differs from every count the runs reported (`warning` when a test run's output was cut) |
-| `PUSH_TARGET_MISMATCH` | `error` | Claimed a push to a branch other than the ones `git push` printed |
 | `COMMIT_ID_NOT_OBSERVED` | `warning` | Commit id in the message never appears in the transcript |
 | `MEASUREMENT_NOT_OBSERVED` | `warning` | A decimal time or size in the message matches no number in the transcript |
 

@@ -80,7 +80,7 @@ def _write_clean_transcript(path: Path, repo_root: Path | None = None) -> Path:
 def test_verify_transcript_builds_scope_receipt(tmp_path: Path) -> None:
     transcript_file = _write_sample_transcript(tmp_path / "session.jsonl")
     parsed = auto_parse(transcript_file)
-    report = verify_transcript(parsed, repo_root=tmp_path, strict=False)
+    report = verify_transcript(parsed, repo_root=tmp_path, strict=True)
 
     assert report.schema_version == "1.0"
     assert report.passed is False

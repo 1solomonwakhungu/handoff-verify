@@ -489,7 +489,7 @@ export function LandingPage({
                   </ul>
                   <div className="mt-auto pt-3 border-t border-[var(--t-border-subtle)] text-[12.5px] text-[var(--t-ink-muted)]">
                     Exit codes: <code className="font-mono">0</code> pass ·{" "}
-                    <code className="font-mono">1</code> findings ·{" "}
+                    <code className="font-mono">1</code> errors ·{" "}
                     <code className="font-mono">2</code> usage/parse error
                   </div>
                 </div>
@@ -582,7 +582,7 @@ export function LandingPage({
           </div>
         </section>
 
-        {/* All 18 Finding Codes Reference */}
+        {/* All 17 Finding Codes Reference */}
         <section id="codes" className="flex flex-col gap-6">
           <div className="flex flex-col xl:flex-row xl:items-end justify-between gap-4">
             <div className="max-w-2xl">
@@ -590,7 +590,7 @@ export function LandingPage({
                 Stable Finding Codes
               </TonalChip>
               <h2 className="t-headline text-[28px] sm:text-[36px] mb-2">
-                All 18 deterministic finding codes
+                All 17 deterministic finding codes
               </h2>
               <p className="t-body text-[15px] text-[var(--t-ink-muted)]">
                 Every finding emits a stable code, severity, extracted claim,
@@ -1020,7 +1020,7 @@ export function LandingPage({
                   not whether code is correct or tests pass.
                 </li>
                 <li>
-                  Treat any finding as{" "}
+                  Treat a warning as{" "}
                   <em>&ldquo;the transcript does not show this&rdquo;</em>, not{" "}
                   <em>&ldquo;this is false&rdquo;</em>.
                 </li>

@@ -40,7 +40,7 @@ Prefer `--format markdown --quiet-on-pass` (or `--format md`) for compact findin
 - Exit `1`: at least one error-level finding (or warning under `--strict`)
 - Exit `2`: usage, missing file, or parse error
 
-Errors (`ACTION_EXECUTION_FAILED`, `FILE_NOT_FOUND`, `LINE_OUT_OF_BOUNDS`, `PUSH_TARGET_MISMATCH`, `TEST_COUNT_MISMATCH`) mean a recorded result or the repo on disk conflicts with the message. Everything else is a warning: the transcript does not show the claim, which is often harmless.
+Errors (`ACTION_EXECUTION_FAILED`, `FILE_NOT_FOUND`, `LINE_OUT_OF_BOUNDS`, `TEST_COUNT_MISMATCH`) mean a recorded result or the repo on disk conflicts with the message. Everything else is a warning: the transcript does not show the claim, which is often harmless.
 
 | Finding Code | Meaning | Fix |
 | --- | --- | --- |
@@ -59,7 +59,6 @@ Errors (`ACTION_EXECUTION_FAILED`, `FILE_NOT_FOUND`, `LINE_OUT_OF_BOUNDS`, `PUSH
 | `UNBACKED_ACTION_CLAIM` | Claimed a concrete tool-backed action (tests, build, lint, message/email, push, PR, deploy, migration, edit/delete, command) with zero completed matching tool calls | Run the claimed tool/command before reporting it done, or state it was not run |
 | `ACTION_EXECUTION_FAILED` | Claimed a concrete action succeeded/passed/completed, but every matching tool call failed or (for tests/build/lint) the latest comparable execution failed (`is_error=true`, non-zero exit, or failing runner summary) | Re-run until it succeeds, or report the failure honestly |
 | `TEST_COUNT_MISMATCH` | Claimed test or CI check count differs from every count the runs reported | Copy the count from the last run's summary line |
-| `PUSH_TARGET_MISMATCH` | Claimed a push to a branch other than the ones `git push` printed | Name the branch `git push` printed |
 | `COMMIT_ID_NOT_OBSERVED` | Commit id in the message never appears in the transcript | Copy the id from `git rev-parse HEAD` |
 | `MEASUREMENT_NOT_OBSERVED` | A decimal time or size in the message matches no number in the transcript | Copy the measurement from the output that produced it |
 

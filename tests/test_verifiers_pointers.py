@@ -263,7 +263,8 @@ def test_pointer_live_repo_checks_not_found_out_of_bounds_and_drift(tmp_path: Pa
     findings_missing = verify_pointers(
         extract_claims(tr_missing, repo_root=tmp_path), tr_missing, repo_root=tmp_path
     )
-    assert any(f.code == "FILE_NOT_FOUND" and f.severity == "error" for f in findings_missing)
+    # The transcript shows a read of the file, so it existed then: a warning.
+    assert any(f.code == "FILE_NOT_FOUND" and f.severity == "warning" for f in findings_missing)
 
     # 2. Line out of bounds on live file (file only has 3 lines, claim cites line 10)
     tr_oob = _make_transcript(
@@ -283,7 +284,7 @@ def test_pointer_live_repo_checks_not_found_out_of_bounds_and_drift(tmp_path: Pa
     findings_oob = verify_pointers(
         extract_claims(tr_oob, repo_root=tmp_path), tr_oob, repo_root=tmp_path
     )
-    assert any(f.code == "LINE_OUT_OF_BOUNDS" and f.severity == "error" for f in findings_oob)
+    assert any(f.code == "LINE_OUT_OF_BOUNDS" and f.severity == "warning" for f in findings_oob)
 
     # 3. Live file content differs from transcript read (external modification)
     tr_drift = _make_transcript(

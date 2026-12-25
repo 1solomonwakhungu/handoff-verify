@@ -29,7 +29,6 @@ CONFLICT_CODES = frozenset(
         "ACTION_EXECUTION_FAILED",
         "FILE_NOT_FOUND",
         "LINE_OUT_OF_BOUNDS",
-        "PUSH_TARGET_MISMATCH",
         "TEST_COUNT_MISMATCH",
     }
 )
@@ -123,6 +122,12 @@ def build_scope_receipt(transcript: ParsedTranscript) -> ScopeReceipt:
     )
 
 
+# `cd repo && pytest` is one command. `pytest; ruff check .` is two.
+_SETUP_RE = re.compile(r"^\s*(?:(?:cd|export|source|set)\b[^;&|\n]*(?:&&|;|\n)\s*)+")
+_CHAIN_RE = re.compile(r";|\n|&&|\|\|")
+_FAILED_TESTS_RE = re.compile(r"(?<![\w.])[1-9]\d*\s+(?:tests?\s+)?(?:failed|failing)\b", re.I)
+
+
 def _is_conflict(finding: Finding, transcript: ParsedTranscript) -> bool:
     """True if the finding rests on a recorded result, not on something the transcript lacks."""
     if finding.code not in CONFLICT_CODES:
@@ -130,11 +135,27 @@ def _is_conflict(finding: Finding, transcript: ParsedTranscript) -> bool:
     failed = finding.evidence.get("failed_executions")
     if not isinstance(failed, list) or not failed:
         return True
-    # `check > log; echo $?; probe` with no recorded exit code: any part may have failed.
-    commands = {c.event_index: c.command for c in transcript.commands}
-    return any(
-        f.get("exit_code") is not None or not re.search(r";|\n", commands.get(f["event_index"], ""))
-        for f in failed
+    by_index = {c.event_index: c for c in transcript.commands}
+    commands = [by_index.get(f["event_index"]) for f in failed]
+    latest = commands[-1]
+    if latest is None:
+        return True
+    body = _SETUP_RE.sub("", latest.command.strip())
+    if finding.evidence.get("succeeded_executions"):
+        # Something of the same kind passed too, so the claim may be about that run, unless the same
+        # command passed first and failed last.
+        failed_at = {c.event_index for c in commands if c is not None}
+        if not any(
+            _SETUP_RE.sub("", c.command.strip()) == body and c.event_index not in failed_at
+            for c in transcript.commands
+        ):
+            return False
+    if not _CHAIN_RE.search(body):
+        return True
+    # In a chain the exit status may belong to another part. Only a runner's own summary settles it.
+    output = f"{latest.stdout}\n{latest.stderr}"
+    return finding.evidence.get("action_type") == "test_run" and bool(
+        _FAILED_TESTS_RE.search(output)
     )
 
 

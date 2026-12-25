@@ -48,7 +48,7 @@ export function buildSoftwareApplicationSchema(pageUrl: string = SITE_URL) {
       "Zero LLM calls, deterministic read-only execution, no network requests, no API key required",
       "Claude Code Stop and SubagentStop hooks with stop_hook_active infinite-loop guard",
       "Codex CLI rollout transcript auditing and Generic JSONL schema support",
-      "18 stable finding codes with text, Markdown, and JSON schema_version 1.0 outputs",
+      "17 stable finding codes with text, Markdown, and JSON schema_version 1.0 outputs",
     ],
   };
 }

@@ -70,13 +70,13 @@ export const SPEC_TABLE_ROWS: SpecRow[] = [
     category: "Eval & Calibration Coverage",
     specification: "100.0% precision / recall on 44-case seeded suite",
     details:
-      "22 TP, 0 FP, 0.0% FPR, 100.0% expected code match across 18 stable finding codes. Calibrated against 1,571 real Claude Code sessions plus 122 non-empty local Claude Code & Codex transcripts (26 action claims across 20 transcripts, 0/122 action findings).",
+      "22 TP, 0 FP, 0.0% FPR, 100.0% expected code match across 17 stable finding codes. Calibrated against 1,571 real Claude Code sessions plus 122 non-empty local Claude Code & Codex transcripts (26 action claims across 20 transcripts, 0/122 action findings).",
   },
   {
     category: "Honest Scope Boundary",
     specification: "Transcript grounding only (read-only)",
     details:
-      "Does not judge code correctness, security, or architecture, and does not run unit tests. Treat any finding as 'the transcript does not show this'.",
+      "Does not judge code correctness, security, or architecture, and does not run unit tests. Treat a warning as 'the transcript does not show this'.",
   },
   {
     category: "Release & Freshness",
@@ -571,13 +571,13 @@ export const FINDING_CODES: FindingCodeEntry[] = [
   },
   {
     code: "FILE_NOT_FOUND",
-    severity: "error",
+    severity: "error / warning",
     pillar: "File Pointers",
     meaning: "Cited file does not exist on disk in --repo.",
   },
   {
     code: "LINE_OUT_OF_BOUNDS",
-    severity: "error",
+    severity: "error / warning",
     pillar: "File Pointers",
     meaning: "Cited line number exceeds the live file's line count in --repo.",
   },
@@ -650,13 +650,6 @@ export const FINDING_CODES: FindingCodeEntry[] = [
     pillar: "Action Receipts",
     meaning:
       "Claimed test or CI check count differs from every count the runs reported.",
-  },
-  {
-    code: "PUSH_TARGET_MISMATCH",
-    severity: "error",
-    pillar: "Action Receipts",
-    meaning:
-      "Claimed a push to a branch other than the ones git push printed.",
   },
   {
     code: "COMMIT_ID_NOT_OBSERVED",
@@ -879,7 +872,7 @@ export const FAQ_ITEMS: AccordionItemData[] = [
   {
     question: "Does handoff-verify check whether the code or tests are correct?",
     answer:
-      "No. handoff-verify is strictly read-only and checks grounding against the transcript — whether cited files, line windows, verbatim quotes, and search/pagination completeness claims are actually backed by observed tool outputs. It does not judge code correctness, security, or architecture, and it does not run unit tests. Treat any finding as 'the transcript does not show this', not 'this is false'.",
+      "No. handoff-verify is strictly read-only and checks grounding against the transcript — whether cited files, line windows, verbatim quotes, and search/pagination completeness claims are actually backed by observed tool outputs. It does not judge code correctness, security, or architecture, and it does not run unit tests. Treat a warning as 'the transcript does not show this', not 'this is false'.",
   },
   {
     question: "What does handoff-verify cost, and does it require an API key or network access?",
@@ -889,7 +882,7 @@ export const FAQ_ITEMS: AccordionItemData[] = [
   {
     question: "Should I start with advise mode or block mode in Claude Code Stop and SubagentStop hooks?",
     answer:
-      "Start with the default --mode advise (installed in under 60 seconds via handoff-verify init --write). On error-level findings, advise mode exits 0 and emits structured JSON (systemMessage + hookSpecificOutput.additionalContext), which lets the agent fix ungrounded claims while staying loop-guarded by stop_hook_active. Once you have observed how it behaves on your workflows — especially if your agents read files via custom inline scripts — you can opt into --mode block (exit 2 on findings).",
+      "Start with the default --mode advise (installed in under 60 seconds via handoff-verify init --write). On error-level findings, advise mode exits 0 and emits structured JSON (systemMessage + hookSpecificOutput.additionalContext), which lets the agent fix ungrounded claims while staying loop-guarded by stop_hook_active. Once you have observed how it behaves on your workflows — especially if your agents read files via custom inline scripts — you can opt into --mode block (exit 2 on errors).",
   },
   {
     question: "Can a Stop or SubagentStop hook cause an infinite retry loop?",
@@ -904,7 +897,7 @@ export const FAQ_ITEMS: AccordionItemData[] = [
   {
     question: "What exit codes does the CLI return?",
     answer:
-      "For check: exit 0 means verification passed (no error-level findings; pass --strict to fail on warnings too), exit 1 means one or more findings were detected, and exit 2 means a usage error, unreadable transcript, or internal error. For eval: exit 0 when all targets pass, exit 1 if targets are missed, and exit 2 on a missing or invalid manifest. For hook claude-code: exit 0 when clean or in advise mode, exit 2 on findings in block mode, and exit 1 (fail-open with one stderr diagnostic) on parse/I/O errors unless --fail-closed is set.",
+      "For check: exit 0 means verification passed (no error-level findings; pass --strict to fail on warnings too), exit 1 means at least one error-level finding, and exit 2 means a usage error, unreadable transcript, or internal error. For eval: exit 0 when all targets pass, exit 1 if targets are missed, and exit 2 on a missing or invalid manifest. For hook claude-code: exit 0 when clean or in advise mode, exit 2 on error-level findings in block mode, and exit 1 (fail-open with one stderr diagnostic) on parse/I/O errors unless --fail-closed is set.",
   },
 ];
 
