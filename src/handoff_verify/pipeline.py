@@ -22,6 +22,7 @@ from handoff_verify.verifiers import (
     verify_results,
     verify_scope,
 )
+from handoff_verify.verifiers.actions import _SUBAGENT_LEAF_NAMES
 
 # The one error: the log records a failure that the message reports as a success. Every other code
 # means the transcript or the repo does not show the claim, which is usually an example, a plan, a
@@ -145,20 +146,38 @@ _OTHER_CODE_RE = re.compile(
 _INNER_SHELL_RE = re.compile(r"(?:^|\s)(?:\S*/)?(?:(?:ba|z)?sh\s+(?:-\S+\s+)*?-\w*c|ssh)\s")
 _ALREADY_DONE_RE = {
     "pr_create": re.compile(r"already exists"),
-    "git_commit": re.compile(r"nothing to commit"),
+    "git_commit": re.compile(r"nothing (?:added )?to commit"),
     "pr_merge": re.compile(r"[Mm]erged pull request|was (?:already )?merged"),
 }
-_DISCLOSED_RE = re.compile(
-    r"(?<!no longer )(?<!never )\bfails?\b|\bstill (?:fail|report|ha[sv])|\btimes? out\b"
-    r"|\b(?:older|existing) (?:\w+ )?errors?\b|\bexits [1-9]",
+_FAILURE_WORDS_RE = re.compile(
+    r"(?<!no longer )(?<!never )(?<!\bno )(?<!\b0 )(?<!zero )(?<!without )"
+    r"\bfail(?:s|ed|ing|ures?)?\b|\bstill (?:report|ha[sv])|\btimes? out\b|\bbroken\b"
+    r"|\bnot (?:yet )?pass(?:ing)?\b|\berrors? out\b|\bexits (?:[1-9]|non-?zero)"
+    r"|(?<!\bno )(?<!\b0 )\b(?:older|existing|type|build|compile|lint|syntax) (?:\w+ )?errors?\b",
+    re.I,
+)
+# "Fixed the failing test" says the failure is gone.
+_FAILURE_GONE_RE = re.compile(
+    r"(?<!not )(?<!n't )(?<!not been )(?<!n't been )(?<!not yet )"
+    r"\b(?:fix(?:ed|es)|resolve[sd]|repaired|corrected|now pass(?:es)?)\b",
     re.I,
 )
 # One command that runs a script in several packages, so its exit status covers all of them.
 _MANY_PACKAGES_RE = re.compile(
-    r"\bpnpm\b[^;&|\n]* (?:-r|--recursive)\b|\b(?:turbo|lerna) run\b|\bnx run-many\b"
-    r"|\bnpm\b[^;&|\n]* (?:-ws|--workspaces)\b|\byarn workspaces\b"
+    r"\bpnpm\b[^;&|\n]* (?:-r|--recursive)\b|(?<![-\w])turbo [a-z]|\blerna run\b"
+    r"|\bnx (?:run-many|affected)\b|\byarn workspaces\b| --workspaces\b| -ws\b"
+    r"|\bcargo\b[^;&|\n]* --workspace\b|\bpnpm\b[^;&|\n]* (?:-F|--filter)[ =][^\s;&|]*\*"
+    r"|(?: (?:-F|--filter|-w|--workspace)[ =][^\s;&|]+[^;&|\n]*?){2}"
 )
 _ERROR_COUNT_RE = re.compile(r"\b[1-9]\d{0,8} errors?\b")
+
+
+def _reports_a_failure(message: str) -> bool:
+    """True if a sentence of the message says that something failed and was not fixed."""
+    return any(
+        _FAILURE_WORDS_RE.search(sentence) and not _FAILURE_GONE_RE.search(sentence)
+        for sentence in re.split(r"(?<=[.!?])\s+|\n", message)
+    )
 
 
 def _unwrap_shell(command: str) -> str:
@@ -197,7 +216,7 @@ def _is_conflict(finding: Finding, transcript: ParsedTranscript) -> bool:
     action = str(finding.evidence.get("action_type"))
     if action in _ALREADY_DONE_RE and _ALREADY_DONE_RE[action].search(output):
         return False
-    if _DISCLOSED_RE.search(transcript.final_text):
+    if _reports_a_failure(transcript.final_text):
         return False
     if (
         action == "test_run"
@@ -209,7 +228,7 @@ def _is_conflict(finding: Finding, transcript: ParsedTranscript) -> bool:
     # A subagent that ran after the failure may have fixed it. Its commands are in its own log.
     if any(
         e.event_index > latest.event_index
-        and e.tool_name.lower() in ("task", "agent")
+        and e.tool_name.lower().rsplit("__", 1)[-1] in _SUBAGENT_LEAF_NAMES
         and e.has_result
         and not e.is_error
         for e in transcript.events
@@ -236,9 +255,12 @@ def _is_conflict(finding: Finding, transcript: ParsedTranscript) -> bool:
         ):
             return False
     script = _unwrap_shell(latest.command[:20_000])
-    body = script if _INNER_SHELL_RE.search(script) else _NOT_SHELL_RE.sub("", script)
+    body = _NOT_SHELL_RE.sub("", script)
+    if _INNER_SHELL_RE.search(f"{body} "):
+        body = script
     chained = _CHAIN_RE.search(_SETUP_RE.sub("", body).strip().rstrip(";"))
-    if not chained and not _MANY_PACKAGES_RE.search(body):
+    many = action in ("test_run", "build", "lint") and _MANY_PACKAGES_RE.search(script)
+    if not chained and not many:
         return True
     # In a chain the exit status may belong to another part. Only a runner's own summary settles it.
     return finding.evidence.get("action_type") == "test_run" and _last_test_summary_failed(output)

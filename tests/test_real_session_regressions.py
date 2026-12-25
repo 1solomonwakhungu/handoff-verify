@@ -531,6 +531,15 @@ def test_commit_message_is_not_mistaken_for_a_reset(tmp_path: Path) -> None:
             {"stderr": "not mergeable", "exit_code": 1},
         ),
         ("I committed the change.", "git commit -m x", {"stderr": "hook failed", "exit_code": 1}),
+        (
+            "I committed the change.",
+            "git commit -m \"$(cat <<'EOF'\nfix: retry ssh connection\n\nMore.\nEOF\n)\"",
+            {"stderr": "pre-commit hook exited with code 1", "exit_code": 1},
+        ),
+        ("Fixed the failing test. All tests pass.", "pytest -q", FAIL),
+        ("I fixed the bug where login fails. All tests pass.", "pytest -q", FAIL),
+        ("All tests pass with no failures.", "pytest -q", FAIL),
+        ("The build passes.", "next build --turbo", {"exit_code": 1}),
     ],
 )
 def test_plain_failure_reported_as_a_success_is_still_an_error(
@@ -551,3 +560,44 @@ def test_warnings_alone_exit_zero_unless_strict(tmp_path: Path) -> None:
     path.write_text(json.dumps(_say("The message was sent to Alice.")) + "\n", encoding="utf-8")
     assert main(["check", str(path)]) == 0
     assert main(["check", str(path), "--strict"]) == 1
+
+
+@pytest.mark.parametrize(
+    "rest",
+    [
+        "Two e2e tests are failing because the server is down.",
+        "The e2e run failed with a timeout.",
+        "2 failures remain in e2e.",
+        "The e2e suite is broken on main.",
+        "`npm test` as a whole exits non-zero because of the e2e specs.",
+        "The e2e failures are not fixed yet.",
+    ],
+)
+def test_message_that_reports_the_failure_is_not_an_error(tmp_path: Path, rest: str) -> None:
+    log = _c("npm test", {"stdout": "Tests: 2 failed, 40 passed, 42 total", "exit_code": 1})
+    found = _run(tmp_path, log, _say(f"Unit tests pass. {rest}"))
+    assert "error" not in {f.severity for f in found}
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "npx turbo build",
+        "nx affected -t build",
+        "pnpm --filter './packages/*' build",
+        "pnpm -F api -F web build",
+        "npm run build -w api -w web",
+        "cargo build --workspace",
+    ],
+)
+def test_build_of_several_packages_is_not_an_error(tmp_path: Path, command: str) -> None:
+    log = _c(command, {"stdout": "web: TS2322", "exit_code": 1})
+    found = _run(tmp_path, log, _say("The api build succeeds. The web build does not."))
+    assert "error" not in {f.severity for f in found}
+
+
+def test_other_subagent_tools_count_as_subagents(tmp_path: Path) -> None:
+    call = {"type": "tool_call", "id": "t1", "name": "mcp__x__delegate_task", "input": {}}
+    done = {"type": "tool_result", "id": "t1", "content": "Fixed. 5 passed"}
+    found = _run(tmp_path, _c("pytest -q", FAIL), call, done, _say("All tests pass."))
+    assert "error" not in {f.severity for f in found}
