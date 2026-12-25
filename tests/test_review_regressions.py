@@ -58,7 +58,7 @@ def test_b1_edit_matrix_clean_and_stale() -> None:
             AssistantMessage(index=0, text="Added a None guard at `src/a.py:10-11`.", is_final=True)
         ],
     )
-    assert verify_transcript(tr_inside).findings == []
+    assert verify_transcript(tr_inside, strict=True).findings == []
 
     # 2. Untouched line strictly ABOVE the edit (line 5 < 10) -> CLEAN
     tr_above = ParsedTranscript(
@@ -69,9 +69,9 @@ def test_b1_edit_matrix_clean_and_stale() -> None:
             AssistantMessage(index=0, text="Config is loaded at `src/a.py:5`.", is_final=True)
         ],
     )
-    assert verify_transcript(tr_above).findings == []
+    assert verify_transcript(tr_above, strict=True).findings == []
 
-    # 3. Shifted line strictly BELOW the expanding edit (line 42 > 12) -> STALE_FILE_READ error
+    # 3. Shifted line strictly BELOW the expanding edit (line 42 > 12) -> STALE_FILE_READ
     tr_below = ParsedTranscript(
         cwd="/repo",
         file_reads=[base_read],
@@ -80,9 +80,9 @@ def test_b1_edit_matrix_clean_and_stale() -> None:
             AssistantMessage(index=0, text="Validation runs at `src/a.py:42`.", is_final=True)
         ],
     )
-    rep_below = verify_transcript(tr_below)
+    rep_below = verify_transcript(tr_below, strict=True)
     assert rep_below.passed is False
-    assert any(f.code == "STALE_FILE_READ" and f.severity == "error" for f in rep_below.findings)
+    assert any(f.code == "STALE_FILE_READ" and f.severity == "warning" for f in rep_below.findings)
 
     # 4. Same-line-count edit phrased without an edit verb ("`src/a.py:10` now uses ...") -> CLEAN
     same_count_edit = FileEditEvent(
@@ -101,7 +101,7 @@ def test_b1_edit_matrix_clean_and_stale() -> None:
             AssistantMessage(index=0, text="`src/a.py:10` now uses 99.", is_final=True)
         ],
     )
-    assert verify_transcript(tr_same).findings == []
+    assert verify_transcript(tr_same, strict=True).findings == []
 
     # 5. Two sequential edits -> citing the FIRST edit's range is still CLEAN
     edit_2 = FileEditEvent(
@@ -124,7 +124,7 @@ def test_b1_edit_matrix_clean_and_stale() -> None:
             )
         ],
     )
-    assert verify_transcript(tr_seq).findings == []
+    assert verify_transcript(tr_seq, strict=True).findings == []
 
     # 6. Edit result carries `cat -n` snippet covering line 42 -> CLEAN
     edit_with_snippet = FileEditEvent(
@@ -144,7 +144,7 @@ def test_b1_edit_matrix_clean_and_stale() -> None:
             AssistantMessage(index=0, text="Confirmed `src/a.py:42`.", is_final=True)
         ],
     )
-    assert verify_transcript(tr_snip).findings == []
+    assert verify_transcript(tr_snip, strict=True).findings == []
 
     # 7. Post-edit Grep -n hit covering line 44 -> CLEAN
     tr_post_grep = ParsedTranscript(
@@ -164,7 +164,7 @@ def test_b1_edit_matrix_clean_and_stale() -> None:
             AssistantMessage(index=0, text="Confirmed `src/a.py:44`.", is_final=True)
         ],
     )
-    assert verify_transcript(tr_post_grep).findings == []
+    assert verify_transcript(tr_post_grep, strict=True).findings == []
 
 
 def test_nb7_same_event_index_bash_read_and_sed_flags_stale() -> None:
@@ -190,7 +190,7 @@ def test_nb7_same_event_index_bash_read_and_sed_flags_stale() -> None:
         ],
         assistant_messages=[AssistantMessage(index=0, text="See `src/a.py:15`.", is_final=True)],
     )
-    rep = verify_transcript(tr)
+    rep = verify_transcript(tr, strict=True)
     assert rep.passed is False
     assert any(f.code == "STALE_FILE_READ" for f in rep.findings)
 
@@ -215,7 +215,7 @@ def test_b2_relative_suffix_matching_both_directions() -> None:
             AssistantMessage(index=0, text="Checked `src/handlers/auth.ts:12`.", is_final=True)
         ],
     )
-    assert verify_transcript(tr_mono).findings == []
+    assert verify_transcript(tr_mono, strict=True).findings == []
 
     tr_subcwd = ParsedTranscript(
         cwd="/repo/packages/web",
@@ -233,7 +233,7 @@ def test_b2_relative_suffix_matching_both_directions() -> None:
             AssistantMessage(index=0, text="Checked `packages/web/src/a.py:3`.", is_final=True)
         ],
     )
-    assert verify_transcript(tr_subcwd).findings == []
+    assert verify_transcript(tr_subcwd, strict=True).findings == []
 
 
 # --- B3: Special path chars ([id], (auth), +page, $id) ---
@@ -273,7 +273,7 @@ def test_b3_framework_route_paths_with_special_chars() -> None:
     claims = extract_claims(tr)
     extracted = {c.file_path for c in claims if c.kind == "pointer"}
     assert extracted == set(paths)
-    assert verify_transcript(tr).findings == []
+    assert verify_transcript(tr, strict=True).findings == []
 
 
 # --- B4: Dotted identifiers and domains never trigger UNREAD_FILE ---
@@ -293,7 +293,7 @@ def test_b4_dotted_identifiers_not_flagged_as_unread_files() -> None:
             )
         ],
     )
-    assert verify_transcript(tr).findings == []
+    assert verify_transcript(tr, strict=True).findings == []
 
 
 # --- B5: Command args, ls dir joining, ruff/subagent path:line, negated-read, next-step ---
@@ -362,7 +362,7 @@ def test_b5_non_read_evidence_and_honest_disclosures_are_clean() -> None:
             )
         ],
     )
-    assert verify_transcript(tr).findings == []
+    assert verify_transcript(tr, strict=True).findings == []
 
 
 # --- B6: Summarizing a deletion is clean (with and without --repo) ---
@@ -383,8 +383,8 @@ def test_b6_deletion_summary_clean_with_and_without_repo(tmp_path: Path) -> None
             AssistantMessage(index=0, text="Removed `src/a.py` since it was unused.", is_final=True)
         ],
     )
-    assert verify_transcript(tr).findings == []
-    assert verify_transcript(tr, repo_root=tmp_path).findings == []
+    assert verify_transcript(tr, strict=True).findings == []
+    assert verify_transcript(tr, repo_root=tmp_path, strict=True).findings == []
 
 
 # --- B7: Quote precision (cmds, returns, op spaces, contrast, err tools, diffs, subseq) ---
@@ -474,7 +474,7 @@ def test_b7_quote_clean_cases_zero_false_positives() -> None:
             )
         ],
     )
-    assert verify_transcript(tr).findings == []
+    assert verify_transcript(tr, strict=True).findings == []
 
 
 def test_nb3_quote_boundary_and_removed_code_caught() -> None:
@@ -508,7 +508,7 @@ def test_nb3_quote_boundary_and_removed_code_caught() -> None:
             )
         ],
     )
-    rep = verify_transcript(tr)
+    rep = verify_transcript(tr, strict=True)
     assert rep.passed is False
     quote_findings = [f for f in rep.findings if f.code == "QUOTE_NOT_FOUND"]
     assert len(quote_findings) == 2
@@ -551,7 +551,7 @@ def test_b8_ordinary_prose_and_gh_issue_list_are_clean() -> None:
             )
         ],
     )
-    assert verify_transcript(tr).findings == []
+    assert verify_transcript(tr, strict=True).findings == []
 
 
 # --- B9: Honestly scoped claims with search verbs or post-match hedging ---
@@ -576,7 +576,7 @@ def test_b9_honestly_scoped_claims_are_clean() -> None:
             searches=[search],
             assistant_messages=[AssistantMessage(index=0, text=text, is_final=True)],
         )
-        assert verify_transcript(tr).findings == [], f"Unexpected findings for: {text}"
+        assert verify_transcript(tr, strict=True).findings == [], f"Unexpected findings for: {text}"
 
 
 # --- B10: Unrelated truncated search and unrelated unread cursor must NOT fail clean claims ---
@@ -623,7 +623,7 @@ def test_b10_unrelated_truncation_and_cursor_do_not_fail_clean_claim() -> None:
             )
         ],
     )
-    assert verify_transcript(tr).findings == []
+    assert verify_transcript(tr, strict=True).findings == []
 
 
 # --- B11: Repo-wide wording overrides `in path`; windowed Read fails file-scoped absence ---
@@ -654,7 +654,7 @@ def test_b11_planted_repo_wide_override_and_windowed_read_caught() -> None:
             searches=[sub_search],
             assistant_messages=[AssistantMessage(index=0, text=text, is_final=True)],
         )
-        rep = verify_transcript(tr)
+        rep = verify_transcript(tr, strict=True)
         assert rep.passed is False, f"Expected failure for: {text}"
         assert any(f.code == "NARROW_SEARCH_SCOPE" for f in rep.findings)
 
@@ -678,7 +678,7 @@ def test_b11_planted_repo_wide_override_and_windowed_read_caught() -> None:
             AssistantMessage(index=0, text="There are no TODOs in `src/a.py`.", is_final=True)
         ],
     )
-    rep_win = verify_transcript(tr_windowed)
+    rep_win = verify_transcript(tr_windowed, strict=True)
     assert rep_win.passed is False
     assert any(f.code == "TRUNCATED_SEARCH_OUTPUT" for f in rep_win.findings)
 
@@ -708,7 +708,7 @@ def test_b12_unrelated_root_grep_and_glob_only_do_not_bypass() -> None:
             )
         ],
     )
-    rep_mixed = verify_transcript(tr_mixed)
+    rep_mixed = verify_transcript(tr_mixed, strict=True)
     assert rep_mixed.passed is False
     assert any(f.code == "NARROW_SEARCH_SCOPE" for f in rep_mixed.findings)
 
@@ -726,7 +726,7 @@ def test_b12_unrelated_root_grep_and_glob_only_do_not_bypass() -> None:
             )
         ],
     )
-    rep_glob = verify_transcript(tr_glob)
+    rep_glob = verify_transcript(tr_glob, strict=True)
     assert rep_glob.passed is False
     assert any(f.code == "NO_SEARCH_EVIDENCE" for f in rep_glob.findings)
 
@@ -791,7 +791,7 @@ def test_b13_summary_before_trailing_todowrite_is_verified(tmp_path: Path) -> No
         ],
     )
     parsed = auto_parse(transcript_file)
-    rep = verify_transcript(parsed)
+    rep = verify_transcript(parsed, strict=True)
     assert rep.passed is False
     codes = {f.code for f in rep.findings}
     assert "UNREAD_FILE" in codes
@@ -822,7 +822,7 @@ def test_b14_colon_terminated_cues_catch_fabricated_fenced_output() -> None:
             )
         ],
     )
-    rep = verify_transcript(tr)
+    rep = verify_transcript(tr, strict=True)
     assert rep.passed is False
     assert any(f.code == "QUOTE_NOT_FOUND" for f in rep.findings)
 
@@ -854,7 +854,7 @@ def test_b15_latency_on_large_grep_output_and_many_reads() -> None:
         assistant_messages=[AssistantMessage(index=0, text=text, is_final=True)],
     )
     t0 = time.perf_counter()
-    rep = verify_transcript(tr)
+    rep = verify_transcript(tr, strict=True)
     elapsed_ms = (time.perf_counter() - t0) * 1000.0
     assert rep.passed is True
     assert elapsed_ms < 150.0
@@ -896,7 +896,7 @@ def test_nb8_live_repo_check_confined_inside_repo_root(tmp_path: Path) -> None:
         ],
     )
     # Must NOT leak existence or line count of files outside repo_root
-    rep = verify_transcript(tr, repo_root=repo)
+    rep = verify_transcript(tr, repo_root=repo, strict=True)
     assert not any(f.code in ("FILE_NOT_FOUND", "LINE_OUT_OF_BOUNDS") for f in rep.findings)
 
 
@@ -911,10 +911,9 @@ def test_nb9_nonexistence_in_next_clause_does_not_suppress_file_pointer(tmp_path
             )
         ],
     )
-    rep = verify_transcript(tr, repo_root=tmp_path)
+    rep = verify_transcript(tr, repo_root=tmp_path, strict=True)
     assert rep.passed is False
     codes = {f.code for f in rep.findings}
-    assert "UNREAD_FILE" in codes
     assert "FILE_NOT_FOUND" in codes
 
 
@@ -959,7 +958,7 @@ def test_r2_1_partial_reread_after_edit_keeps_unshifted_lines_valid() -> None:
             AssistantMessage(index=0, text="Config is defined at `src/a.py:20`.", is_final=True)
         ],
     )
-    assert verify_transcript(tr).findings == []
+    assert verify_transcript(tr, strict=True).findings == []
 
     # Shifted line BELOW edit (line 180) and NOT in post-edit re-read 140-160 MUST still fail!
     tr_stale = ParsedTranscript(
@@ -970,7 +969,7 @@ def test_r2_1_partial_reread_after_edit_keeps_unshifted_lines_valid() -> None:
             AssistantMessage(index=0, text="Helper runs at `src/a.py:180`.", is_final=True)
         ],
     )
-    rep_stale = verify_transcript(tr_stale)
+    rep_stale = verify_transcript(tr_stale, strict=True)
     assert rep_stale.passed is False
     assert any(f.code == "STALE_FILE_READ" for f in rep_stale.findings)
 
@@ -1005,7 +1004,7 @@ def test_r2_2_changed_from_old_to_new_and_arrow_quotes_are_clean() -> None:
             file_edits=[edit],
             assistant_messages=[AssistantMessage(index=0, text=text, is_final=True)],
         )
-        assert verify_transcript(tr).findings == [], f"Failed for: {text}"
+        assert verify_transcript(tr, strict=True).findings == [], f"Failed for: {text}"
 
 
 def test_r2_3_scoped_anywhere_in_dir_or_file_is_clean() -> None:
@@ -1029,7 +1028,7 @@ def test_r2_3_scoped_anywhere_in_dir_or_file_is_clean() -> None:
             )
         ],
     )
-    assert verify_transcript(tr_dir).findings == []
+    assert verify_transcript(tr_dir, strict=True).findings == []
 
     tr_file = ParsedTranscript(
         cwd="/repo",
@@ -1051,7 +1050,7 @@ def test_r2_3_scoped_anywhere_in_dir_or_file_is_clean() -> None:
             )
         ],
     )
-    assert verify_transcript(tr_file).findings == []
+    assert verify_transcript(tr_file, strict=True).findings == []
 
 
 def test_r2_4_ordinary_closing_prose_produces_zero_findings() -> None:
@@ -1087,14 +1086,16 @@ def test_r2_4_ordinary_closing_prose_produces_zero_findings() -> None:
             )
         ],
     )
-    assert verify_transcript(tr).findings == []
+    assert verify_transcript(tr, strict=True).findings == []
     # Without the pytest execution, claiming "All tests pass" is caught as UNBACKED_ACTION_CLAIM
     tr_no_tests = ParsedTranscript(
         cwd="/repo",
         file_reads=tr.file_reads,
         assistant_messages=tr.assistant_messages,
     )
-    assert [f.code for f in verify_transcript(tr_no_tests).findings] == ["UNBACKED_ACTION_CLAIM"]
+    assert [f.code for f in verify_transcript(tr_no_tests, strict=True).findings] == [
+        "UNBACKED_ACTION_CLAIM"
+    ]
 
 
 def test_r2_5_signature_and_call_shorthands_are_clean() -> None:
@@ -1126,7 +1127,7 @@ def test_r2_5_signature_and_call_shorthands_are_clean() -> None:
             )
         ],
     )
-    assert verify_transcript(tr).findings == []
+    assert verify_transcript(tr, strict=True).findings == []
 
 
 def test_r2_6_fenced_usage_example_after_file_mention_is_clean() -> None:
@@ -1159,7 +1160,7 @@ def test_r2_6_fenced_usage_example_after_file_mention_is_clean() -> None:
             )
         ],
     )
-    assert verify_transcript(tr).findings == []
+    assert verify_transcript(tr, strict=True).findings == []
 
 
 def test_r2_7_single_file_grep_no_linenum_grep_and_git_diff_credited() -> None:
@@ -1228,7 +1229,7 @@ def test_r2_7_single_file_grep_no_linenum_grep_and_git_diff_credited() -> None:
             )
         ],
     )
-    assert verify_transcript(tr).findings == []
+    assert verify_transcript(tr, strict=True).findings == []
 
 
 def test_r2_8_unrelated_root_grep_and_bash_find_do_not_bypass() -> None:
@@ -1244,7 +1245,7 @@ def test_r2_8_unrelated_root_grep_and_bash_find_do_not_bypass() -> None:
             )
         ],
     )
-    rep_unrel = verify_transcript(tr_unrelated)
+    rep_unrel = verify_transcript(tr_unrelated, strict=True)
     assert rep_unrel.passed is False
     assert any(f.code == "NO_SEARCH_EVIDENCE" for f in rep_unrel.findings)
 
@@ -1268,7 +1269,7 @@ def test_r2_8_unrelated_root_grep_and_bash_find_do_not_bypass() -> None:
             )
         ],
     )
-    rep_find = verify_transcript(tr_find)
+    rep_find = verify_transcript(tr_find, strict=True)
     assert rep_find.passed is False
     assert any(f.code == "NO_SEARCH_EVIDENCE" for f in rep_find.findings)
 
@@ -1290,7 +1291,7 @@ def test_r2_9_followup_bullets_coordinated_prospective_and_untouched_are_clean()
             )
         ],
     )
-    assert verify_transcript(tr).findings == []
+    assert verify_transcript(tr, strict=True).findings == []
 
 
 def test_r2_10_rename_and_move_summaries_clean_with_and_without_repo(tmp_path: Path) -> None:
@@ -1313,7 +1314,7 @@ def test_r2_10_rename_and_move_summaries_clean_with_and_without_repo(tmp_path: P
             AssistantMessage(index=0, text="Renamed `src/a.py` to `src/b.py`.", is_final=True)
         ],
     )
-    assert verify_transcript(tr_git_mv, repo_root=tmp_path).findings == []
+    assert verify_transcript(tr_git_mv, repo_root=tmp_path, strict=True).findings == []
 
     # 2. mv + delete edit -> "Moved `src/a.py` to `src/b.py`." & "helpers now live in `src/b.py`."
     tr_mv = ParsedTranscript(
@@ -1346,7 +1347,7 @@ def test_r2_10_rename_and_move_summaries_clean_with_and_without_repo(tmp_path: P
             )
         ],
     )
-    assert verify_transcript(tr_mv, repo_root=tmp_path).findings == []
+    assert verify_transcript(tr_mv, repo_root=tmp_path, strict=True).findings == []
 
 
 def test_r2_nb_tilde_subagent_lineless_nul_backtrack_ansi_and_linear_line(tmp_path: Path) -> None:
@@ -1376,7 +1377,7 @@ def test_r2_nb_tilde_subagent_lineless_nul_backtrack_ansi_and_linear_line(tmp_pa
             AssistantMessage(index=0, text="Updated `~/.claude/settings.json`.", is_final=True)
         ],
     )
-    assert verify_transcript(tr_tilde).findings == []
+    assert verify_transcript(tr_tilde, strict=True).findings == []
 
     # 2. Subagent-relayed line-less path
     tr_sub = ParsedTranscript(
@@ -1393,7 +1394,7 @@ def test_r2_nb_tilde_subagent_lineless_nul_backtrack_ansi_and_linear_line(tmp_pa
             AssistantMessage(index=0, text="Subagent reviewed `src/auth/login.py`.", is_final=True)
         ],
     )
-    assert verify_transcript(tr_sub).findings == []
+    assert verify_transcript(tr_sub, strict=True).findings == []
 
     # 3. Backtracking bug: "`src/a.py`, line 42 of `src/b.py`" must NOT produce src/a.py:4
     ptrs = extract_pointer_claims("Check `src/a.py`, line 42 of `src/b.py`.")
@@ -1408,7 +1409,7 @@ def test_r2_nb_tilde_subagent_lineless_nul_backtrack_ansi_and_linear_line(tmp_pa
             AssistantMessage(index=0, text="See `src/a\x00b.py:1`.", is_final=True)
         ],
     )
-    verify_transcript(tr_nul, repo_root=tmp_path)
+    verify_transcript(tr_nul, repo_root=tmp_path, strict=True)
 
     # 5. ANSI color codes in command stdout still match clean quotes
     tr_ansi = ParsedTranscript(
@@ -1431,7 +1432,7 @@ def test_r2_nb_tilde_subagent_lineless_nul_backtrack_ansi_and_linear_line(tmp_pa
             )
         ],
     )
-    assert verify_transcript(tr_ansi).findings == []
+    assert verify_transcript(tr_ansi, strict=True).findings == []
 
     # 6. Linear O(n) latency on 40 KB single line of plain words
     big_line = " ".join(["word"] * 8000)

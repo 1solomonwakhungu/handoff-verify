@@ -14,7 +14,7 @@ from handoff_verify.doctor import run_doctor
 from handoff_verify.hooks import run_claude_code_hook
 from handoff_verify.parsers import auto_parse
 from handoff_verify.parsers._common import MAX_PARSE_WARNINGS
-from handoff_verify.pipeline import verify_transcript
+from handoff_verify.pipeline import CONFLICT_CODES, verify_transcript
 from handoff_verify.verifiers._paths import (
     build_base_dirs,
     is_abs_posix,
@@ -123,7 +123,9 @@ def test_windows_drive_paths_normalize_grep_and_scope(tmp_path: Path) -> None:
             },
         },
     ]
-    report = verify_transcript(auto_parse(_write_jsonl(tmp_path / "win.jsonl", records)))
+    report = verify_transcript(
+        auto_parse(_write_jsonl(tmp_path / "win.jsonl", records)), strict=True
+    )
     assert report.passed is True
     assert report.findings == []
 
@@ -172,7 +174,7 @@ def test_windows_drive_paths_normalize_grep_and_scope(tmp_path: Path) -> None:
         },
     ]
     narrow_report = verify_transcript(
-        auto_parse(_write_jsonl(tmp_path / "win_narrow.jsonl", narrow_records))
+        auto_parse(_write_jsonl(tmp_path / "win_narrow.jsonl", narrow_records)), strict=True
     )
     assert narrow_report.passed is False
     assert [f.code for f in narrow_report.findings] == ["NARROW_SEARCH_SCOPE"]
@@ -233,8 +235,7 @@ def test_unicode_paths_and_code_quotes_verify_cleanly(tmp_path: Path) -> None:
         },
     ]
     report = verify_transcript(
-        auto_parse(_write_jsonl(tmp_path / "unicode.jsonl", records)),
-        repo_root=repo,
+        auto_parse(_write_jsonl(tmp_path / "unicode.jsonl", records)), repo_root=repo, strict=True
     )
     assert report.passed is True
     assert report.findings == []
@@ -504,8 +505,7 @@ def test_live_repo_symlink_confinement_and_broken_symlinks(tmp_path: Path) -> No
         },
     ]
     report = verify_transcript(
-        auto_parse(_write_jsonl(tmp_path / "sym.jsonl", records)),
-        repo_root=repo,
+        auto_parse(_write_jsonl(tmp_path / "sym.jsonl", records)), repo_root=repo, strict=True
     )
     # Inside symlink passes, escaping symlink is safely skipped (never opened),
     # and broken in-repo symlink reports FILE_NOT_FOUND.
@@ -584,7 +584,14 @@ def test_documented_finding_codes_match_verifier_source() -> None:
     actual_codes: set[str] = set()
     for py_file in verifiers_dir.glob("*.py"):
         actual_codes.update(code_re.findall(py_file.read_text(encoding="utf-8")))
-    assert len(actual_codes) == 14
+    # results.py passes its codes as plain arguments, one per line
+    actual_codes.update(
+        re.findall(
+            r'^\s+"([A-Z]+(?:_[A-Z]+)+)",$', (verifiers_dir / "results.py").read_text("utf-8"), re.M
+        )
+    )
+    assert len(actual_codes) == 18
+    assert actual_codes >= CONFLICT_CODES
 
     readme_text = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
     skill_text = (REPO_ROOT / "skills" / "handoff-verify" / "SKILL.md").read_text(encoding="utf-8")
@@ -673,7 +680,7 @@ def test_windows_drive_grep_without_line_numbers_claude_codex_and_shell(tmp_path
         r"C:\repo\src\billing.py",
         r"C:\repo\src\cache.pyc",
     ]
-    rep_claude = verify_transcript(parsed_claude)
+    rep_claude = verify_transcript(parsed_claude, strict=True)
     assert rep_claude.passed is True
     assert rep_claude.findings == []
 
@@ -721,7 +728,7 @@ def test_windows_drive_grep_without_line_numbers_claude_codex_and_shell(tmp_path
         r"C:\repo\src\billing.py",
         r"C:\repo\src\only_path.py",
     ]
-    rep_codex = verify_transcript(parsed_codex)
+    rep_codex = verify_transcript(parsed_codex, strict=True)
     assert rep_codex.passed is True
     assert rep_codex.findings == []
 

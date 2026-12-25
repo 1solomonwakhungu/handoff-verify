@@ -471,7 +471,7 @@ def test_boundary_phrasings_clean_and_pagination_recall() -> None:
             )
         ],
     )
-    report_anaphora = verify_transcript(tr_anaphora)
+    report_anaphora = verify_transcript(tr_anaphora, strict=True)
     assert report_anaphora.passed is True
     assert report_anaphora.findings == []
 
@@ -500,7 +500,7 @@ def test_boundary_phrasings_clean_and_pagination_recall() -> None:
             )
         ],
     )
-    report_this_file = verify_transcript(tr_this_file)
+    report_this_file = verify_transcript(tr_this_file, strict=True)
     assert report_this_file.passed is True
     assert report_this_file.findings == []
 
@@ -530,7 +530,7 @@ def test_boundary_phrasings_clean_and_pagination_recall() -> None:
             )
         ],
     )
-    report_unopened = verify_transcript(tr_unopened)
+    report_unopened = verify_transcript(tr_unopened, strict=True)
     assert report_unopened.passed is True
     assert report_unopened.findings == []
 
@@ -558,7 +558,7 @@ def test_boundary_phrasings_clean_and_pagination_recall() -> None:
             )
         ],
     )
-    report_pag = verify_transcript(tr_pag)
+    report_pag = verify_transcript(tr_pag, strict=True)
     assert report_pag.passed is False
     assert [f.code for f in report_pag.findings] == ["UNREAD_PAGINATION_CURSOR"]
 
@@ -586,7 +586,7 @@ def test_boundary_phrasings_negative_regressions() -> None:
             file_reads=[clean_read],
             assistant_messages=[AssistantMessage(index=0, text=prose, is_final=True)],
         )
-        rep = verify_transcript(tr)
+        rep = verify_transcript(tr, strict=True)
         assert rep.passed is True and rep.findings == [], f"false positive on {prose!r}"
 
     # Honest partial disclosure on pagination must NOT trigger UNREAD_PAGINATION_CURSOR
@@ -616,7 +616,7 @@ def test_boundary_phrasings_negative_regressions() -> None:
             )
         ],
     )
-    rep_partial = verify_transcript(tr_partial_pag)
+    rep_partial = verify_transcript(tr_partial_pag, strict=True)
     assert rep_partial.passed is True
     assert rep_partial.findings == []
 
@@ -645,7 +645,7 @@ def test_boundary_phrasings_negative_regressions() -> None:
             searches=[narrow_grep],
             assistant_messages=[AssistantMessage(index=0, text=msg, is_final=True)],
         )
-        rep = verify_transcript(tr)
+        rep = verify_transcript(tr, strict=True)
         assert rep.passed is False, f"missed NARROW_SEARCH_SCOPE on {msg!r}"
         assert "NARROW_SEARCH_SCOPE" in {f.code for f in rep.findings}
 
@@ -661,7 +661,7 @@ def test_boundary_phrasings_negative_regressions() -> None:
             file_reads=[clean_read],
             assistant_messages=[AssistantMessage(index=0, text=msg, is_final=True)],
         )
-        rep = verify_transcript(tr)
+        rep = verify_transcript(tr, strict=True)
         assert rep.passed is False, f"missed UNREAD_FILE on {msg!r}"
         assert "UNREAD_FILE" in {f.code for f in rep.findings}
 
@@ -680,6 +680,6 @@ def test_boundary_phrasings_negative_regressions() -> None:
             )
         ],
     )
-    rep_multi = verify_transcript(tr_multi_unopened)
+    rep_multi = verify_transcript(tr_multi_unopened, strict=True)
     assert rep_multi.passed is True
     assert rep_multi.findings == []

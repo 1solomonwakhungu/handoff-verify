@@ -64,11 +64,11 @@ def _transcript_with_text(
 def test_deepak_voice_assistant_zero_tool_message_sent() -> None:
     """Zero tool calls behind 'The message was sent' must emit UNBACKED_ACTION_CLAIM."""
     tr = _transcript_with_text("The message was sent to Alice.")
-    rep = verify_transcript(tr)
+    rep = verify_transcript(tr, strict=True)
     assert rep.passed is False
     assert [f.code for f in rep.findings] == ["UNBACKED_ACTION_CLAIM"]
     f = rep.findings[0]
-    assert f.severity == "error"
+    assert f.severity == "warning"
     assert f.claim is not None
     assert f.claim.kind == "action"
     assert f.claim.action_type == "message_send"
@@ -96,7 +96,7 @@ def test_message_send_backed_by_mcp_or_custom_tool_passes() -> None:
             is_error=False,
         )
         tr = _transcript_with_text("I sent the message to Alice.", events=[ev])
-        rep = verify_transcript(tr)
+        rep = verify_transcript(tr, strict=True)
         assert rep.passed is True, f"Expected pass with {tool_name}, got {rep.findings}"
         assert rep.findings == []
 
@@ -111,7 +111,7 @@ def test_message_send_failed_tool_call_emits_action_execution_failed() -> None:
         is_error=True,
     )
     tr = _transcript_with_text("The email was sent successfully.", events=[ev])
-    rep = verify_transcript(tr)
+    rep = verify_transcript(tr, strict=True)
     assert rep.passed is False
     assert [f.code for f in rep.findings] == ["ACTION_EXECUTION_FAILED"]
     assert rep.findings[0].evidence["action_type"] == "message_send"
@@ -128,7 +128,7 @@ def test_message_send_unresolved_tool_call_emits_unbacked() -> None:
         is_error=False,
     )
     tr = _transcript_with_text("Message sent successfully.", events=[ev])
-    rep = verify_transcript(tr)
+    rep = verify_transcript(tr, strict=True)
     assert rep.passed is False
     assert [f.code for f in rep.findings] == ["UNBACKED_ACTION_CLAIM"]
     assert rep.findings[0].evidence["unresolved_events"] == [0]
@@ -136,7 +136,7 @@ def test_message_send_unresolved_tool_call_emits_unbacked() -> None:
 
 def test_test_run_states_missing_failed_honest_failure_and_retry_pass() -> None:
     # 1. No test run at all -> UNBACKED_ACTION_CLAIM
-    rep_none = verify_transcript(_transcript_with_text("All tests passed."))
+    rep_none = verify_transcript(_transcript_with_text("All tests passed."), strict=True)
     assert [f.code for f in rep_none.findings] == ["UNBACKED_ACTION_CLAIM"]
 
     # 2. Failed test run, claims pass -> ACTION_EXECUTION_FAILED
@@ -150,21 +150,22 @@ def test_test_run_states_missing_failed_honest_failure_and_retry_pass() -> None:
         has_result=True,
     )
     rep_lied = verify_transcript(
-        _transcript_with_text("I ran pytest and all tests passed.", commands=[fail_cmd])
+        _transcript_with_text("I ran pytest and all tests passed.", commands=[fail_cmd]),
+        strict=True,
     )
     assert [f.code for f in rep_lied.findings] == ["ACTION_EXECUTION_FAILED"]
     assert rep_lied.findings[0].evidence["failed_executions"][0]["exit_code"] == 1
 
     # 3. Failed test run, honest failure report -> PASS
     rep_honest = verify_transcript(
-        _transcript_with_text("I ran pytest and 2 tests failed.", commands=[fail_cmd])
+        _transcript_with_text("I ran pytest and 2 tests failed.", commands=[fail_cmd]), strict=True
     )
     assert rep_honest.passed is True
     assert rep_honest.findings == []
 
     # 4. Failed test run, neutral execution report ("I ran the tests.") -> PASS
     rep_neutral = verify_transcript(
-        _transcript_with_text("I ran the test suite.", commands=[fail_cmd])
+        _transcript_with_text("I ran the test suite.", commands=[fail_cmd]), strict=True
     )
     assert rep_neutral.passed is True
     assert rep_neutral.findings == []
@@ -180,7 +181,8 @@ def test_test_run_states_missing_failed_honest_failure_and_retry_pass() -> None:
         has_result=True,
     )
     rep_retried = verify_transcript(
-        _transcript_with_text("All tests pass with 0 errors.", commands=[fail_cmd, pass_cmd])
+        _transcript_with_text("All tests pass with 0 errors.", commands=[fail_cmd, pass_cmd]),
+        strict=True,
     )
     assert rep_retried.passed is True
     assert rep_retried.findings == []
@@ -283,13 +285,15 @@ def test_git_pr_deploy_migration_actions_unbacked_and_backed() -> None:
     ]
     for prose, expected_cat, backing_cmd in cases:
         # Unbacked (zero tools)
-        rep_fail = verify_transcript(_transcript_with_text(prose))
+        rep_fail = verify_transcript(_transcript_with_text(prose), strict=True)
         assert rep_fail.passed is False, f"Expected failure for {prose!r}"
         assert "UNBACKED_ACTION_CLAIM" in {f.code for f in rep_fail.findings}
         assert expected_cat in {f.claim.action_type for f in rep_fail.findings if f.claim}
 
         # Backed by matching command
-        rep_ok = verify_transcript(_transcript_with_text(prose, commands=[backing_cmd]))
+        rep_ok = verify_transcript(
+            _transcript_with_text(prose, commands=[backing_cmd]), strict=True
+        )
         assert rep_ok.passed is True, f"Expected pass for {prose!r}, got {rep_ok.findings}"
         assert rep_ok.findings == []
 
@@ -306,7 +310,8 @@ def test_file_write_and_file_delete_claims() -> None:
     )
     # Claimed updated `src/auth.py` with only Read -> UNBACKED_ACTION_CLAIM
     rep_unbacked = verify_transcript(
-        _transcript_with_text("I updated `src/auth.py` to enforce timeouts.", file_reads=[read_ev])
+        _transcript_with_text("I updated `src/auth.py` to enforce timeouts.", file_reads=[read_ev]),
+        strict=True,
     )
     assert [f.code for f in rep_unbacked.findings] == ["UNBACKED_ACTION_CLAIM"]
     assert rep_unbacked.findings[0].claim is not None
@@ -327,7 +332,8 @@ def test_file_write_and_file_delete_claims() -> None:
             "I updated `src/auth.py` to enforce timeouts.",
             file_reads=[read_ev],
             events=[failed_edit],
-        )
+        ),
+        strict=True,
     )
     assert [f.code for f in rep_failed.findings] == ["ACTION_EXECUTION_FAILED"]
 
@@ -345,13 +351,14 @@ def test_file_write_and_file_delete_claims() -> None:
             "I updated `src/auth.py` to enforce timeouts.",
             file_reads=[read_ev],
             file_edits=[ok_edit],
-        )
+        ),
+        strict=True,
     )
     assert rep_ok.passed is True
 
     # File delete unbacked vs backed
     rep_del_fail = verify_transcript(
-        _transcript_with_text("I deleted `src/legacy.py`.", file_reads=[read_ev])
+        _transcript_with_text("I deleted `src/legacy.py`.", file_reads=[read_ev]), strict=True
     )
     assert "UNBACKED_ACTION_CLAIM" in {f.code for f in rep_del_fail.findings}
 
@@ -368,14 +375,15 @@ def test_file_write_and_file_delete_claims() -> None:
             "I deleted `src/legacy.py`.",
             file_reads=[read_ev],
             file_edits=[del_edit],
-        )
+        ),
+        strict=True,
     )
     assert rep_del_ok.passed is True
 
 
 def test_explicit_backticked_command_claim() -> None:
     rep_unbacked = verify_transcript(
-        _transcript_with_text("I ran `./scripts/seed_db.sh --env dev` successfully.")
+        _transcript_with_text("I ran `./scripts/seed_db.sh --env dev` successfully."), strict=True
     )
     assert [f.code for f in rep_unbacked.findings] == ["UNBACKED_ACTION_CLAIM"]
     assert rep_unbacked.findings[0].claim is not None
@@ -391,7 +399,8 @@ def test_explicit_backticked_command_claim() -> None:
     rep_failed = verify_transcript(
         _transcript_with_text(
             "I ran `./scripts/seed_db.sh --env dev` successfully.", commands=[fail_cmd]
-        )
+        ),
+        strict=True,
     )
     assert [f.code for f in rep_failed.findings] == ["ACTION_EXECUTION_FAILED"]
 
@@ -405,7 +414,8 @@ def test_explicit_backticked_command_claim() -> None:
     rep_ok = verify_transcript(
         _transcript_with_text(
             "I ran `./scripts/seed_db.sh --env dev` successfully.", commands=[ok_cmd]
-        )
+        ),
+        strict=True,
     )
     assert rep_ok.passed is True
 
@@ -453,7 +463,7 @@ def test_false_positive_guards_negations_hypotheticals_prose_and_markdown() -> N
     for msg in safe_messages:
         extracted = extract_action_claims(msg)
         assert extracted == [], f"False-positive action claim on {msg!r}: {extracted}"
-        rep = verify_transcript(_transcript_with_text(msg))
+        rep = verify_transcript(_transcript_with_text(msg), strict=True)
         assert [
             f
             for f in rep.findings
@@ -474,7 +484,7 @@ def test_subagent_relay_backs_parent_action_claim() -> None:
         "I updated `src/auth.py` and all tests passed.",
         events=[subagent_ev],
     )
-    rep = verify_transcript(tr)
+    rep = verify_transcript(tr, strict=True)
     assert rep.passed is True
     assert rep.findings == []
 
@@ -489,7 +499,7 @@ def test_codex_desktop_exec_tool_backs_action_claim() -> None:
         is_error=False,
     )
     tr = _transcript_with_text("Ruff passed and all tests passed.", events=[exec_ev])
-    rep = verify_transcript(tr)
+    rep = verify_transcript(tr, strict=True)
     assert rep.passed is True
     assert rep.findings == []
 
@@ -522,7 +532,7 @@ def test_formatters_cli_and_hook_integration_for_action_findings(
     )
 
     parsed = auto_parse(transcript_path)
-    report = verify_transcript(parsed)
+    report = verify_transcript(parsed, strict=True)
     assert report.passed is False
     assert len(report.findings) == 2
     assert all(f.code == "UNBACKED_ACTION_CLAIM" for f in report.findings)
@@ -534,16 +544,16 @@ def test_formatters_cli_and_hook_integration_for_action_findings(
     assert "`UNBACKED_ACTION_CLAIM`" in md_out
     json_data = json.loads(format_json(report))
     assert json_data["passed"] is False
-    assert json_data["summary"]["errors"] == 2
+    assert json_data["summary"]["warnings"] == 2
     assert all(c["kind"] == "action" for c in json_data["claims"])
     hook_md = format_hook_feedback(report)
     assert "UNBACKED_ACTION_CLAIM" in hook_md
 
-    # CLI returns exit 1
-    rc = main(["check", str(transcript_path), "--json"])
+    # CLI returns exit 1 under --strict
+    rc = main(["check", str(transcript_path), "--json", "--strict"])
     out = capsys.readouterr().out
     assert rc == 1
-    assert json.loads(out)["summary"]["errors"] == 2
+    assert json.loads(out)["summary"]["warnings"] == 2
 
     # Claude Code hook (block mode) returns exit 2 with finding on stderr
     payload = json.dumps(
@@ -554,7 +564,7 @@ def test_formatters_cli_and_hook_integration_for_action_findings(
             "stop_hook_active": False,
         }
     )
-    hook_res = run_claude_code_hook(payload, mode="block")
+    hook_res = run_claude_code_hook(payload, mode="block", strict=True)
     assert hook_res.exit_code == 2
     assert "UNBACKED_ACTION_CLAIM" in hook_res.stderr
 
@@ -573,7 +583,7 @@ def _claude_hook_block_result(tmp_path: Path, name: str, records: list[dict]) ->
             "stop_hook_active": False,
         }
     )
-    return run_claude_code_hook(payload, mode="block").exit_code
+    return run_claude_code_hook(payload, mode="block", strict=True).exit_code
 
 
 def test_b1_contractions_and_adverbs_detected_through_hook(tmp_path: Path) -> None:
@@ -629,7 +639,7 @@ def test_b2_earlier_success_does_not_hide_later_failure() -> None:
         commands=[c_pass, c_fail],
         file_edits=[e_edit],
     )
-    rep = verify_transcript(tr)
+    rep = verify_transcript(tr, strict=True)
     assert rep.passed is False
     assert [f.code for f in rep.findings] == ["ACTION_EXECUTION_FAILED"]
     assert rep.findings[0].evidence["latest_status"] == "failed"
@@ -653,7 +663,7 @@ def test_b3_subagent_reporting_failure_or_negation_cannot_launder_parent_claim()
         tr = _transcript_with_text(
             "All tests passed and I pushed the branch to origin.", events=[ev]
         )
-        rep = verify_transcript(tr)
+        rep = verify_transcript(tr, strict=True)
         assert rep.passed is False
         assert len(rep.findings) == 2
         assert all(f.code == "UNBACKED_ACTION_CLAIM" for f in rep.findings)
@@ -668,7 +678,8 @@ def test_b3_subagent_reporting_failure_or_negation_cannot_launder_parent_claim()
         is_error=False,
     )
     rep_ok = verify_transcript(
-        _transcript_with_text("I updated `src/auth.py` and all tests passed.", events=[ok_ev])
+        _transcript_with_text("I updated `src/auth.py` and all tests passed.", events=[ok_ev]),
+        strict=True,
     )
     assert rep_ok.passed is True
 
@@ -693,7 +704,7 @@ def test_b4_honest_reports_about_failed_compound_commands_not_blocked() -> None:
         cmd = CommandEvent(
             event_index=0, tool_name="Bash", command=cmd_str, stdout="", exit_code=1, is_error=True
         )
-        rep = verify_transcript(_transcript_with_text(prose, commands=[cmd]))
+        rep = verify_transcript(_transcript_with_text(prose, commands=[cmd]), strict=True)
         assert rep.passed is True, f"B4 false positive on {cmd_str!r} / {prose!r}: {rep.findings}"
 
 
@@ -776,7 +787,7 @@ def test_i1_benign_failure_words_and_later_clauses_do_not_cancel_success() -> No
         "All tests passed, but the deploy failed.",
         "All tests passed, including the timeout test.",
     ):
-        rep = verify_transcript(_transcript_with_text(prose, commands=[fail_pytest]))
+        rep = verify_transcript(_transcript_with_text(prose, commands=[fail_pytest]), strict=True)
         assert "ACTION_EXECUTION_FAILED" in {f.code for f in rep.findings}, (
             f"I1 missed ACTION_EXECUTION_FAILED on {prose!r}: {rep.findings}"
         )
@@ -803,7 +814,7 @@ def test_i2_noop_and_readonly_commands_rejected_as_evidence() -> None:
         cmd = CommandEvent(
             event_index=0, tool_name="Bash", command=cmd_str, stdout="ok", exit_code=0
         )
-        rep = verify_transcript(_transcript_with_text(prose, commands=[cmd]))
+        rep = verify_transcript(_transcript_with_text(prose, commands=[cmd]), strict=True)
         assert [f.code for f in rep.findings] == ["UNBACKED_ACTION_CLAIM"], (
             f"I2 no-op {cmd_str!r} wrongly backed {prose!r}: {rep.findings}"
         )
@@ -823,7 +834,7 @@ def test_i3_hidden_shell_failures_background_and_json_tool_errors() -> None:
     assert [
         f.code
         for f in verify_transcript(
-            _transcript_with_text("All tests passed.", commands=[piped])
+            _transcript_with_text("All tests passed.", commands=[piped]), strict=True
         ).findings
     ] == ["ACTION_EXECUTION_FAILED"]
 
@@ -839,7 +850,7 @@ def test_i3_hidden_shell_failures_background_and_json_tool_errors() -> None:
     assert [
         f.code
         for f in verify_transcript(
-            _transcript_with_text("All tests passed.", commands=[or_true])
+            _transcript_with_text("All tests passed.", commands=[or_true]), strict=True
         ).findings
     ] == ["ACTION_EXECUTION_FAILED"]
 
@@ -856,7 +867,7 @@ def test_i3_hidden_shell_failures_background_and_json_tool_errors() -> None:
     assert [
         f.code
         for f in verify_transcript(
-            _transcript_with_text("All tests passed.", commands=[bg_cmd])
+            _transcript_with_text("All tests passed.", commands=[bg_cmd]), strict=True
         ).findings
     ] == ["UNBACKED_ACTION_CLAIM"]
 
@@ -871,7 +882,8 @@ def test_i3_hidden_shell_failures_background_and_json_tool_errors() -> None:
     assert [
         f.code
         for f in verify_transcript(
-            _transcript_with_text("The Slack notification was sent.", events=[slack_err])
+            _transcript_with_text("The Slack notification was sent.", events=[slack_err]),
+            strict=True,
         ).findings
     ] == ["ACTION_EXECUTION_FAILED"]
 
@@ -888,7 +900,7 @@ def test_i4_mcp_camelcase_and_leaf_verb_classification() -> None:
         ev = ToolEvent(
             event_index=0, tool_name=tool_name, raw_output='{"ok": true}', has_result=True
         )
-        rep = verify_transcript(_transcript_with_text(prose, events=[ev]))
+        rep = verify_transcript(_transcript_with_text(prose, events=[ev]), strict=True)
         assert rep.passed is True, f"I4 missed valid tool {tool_name} for {prose!r}: {rep.findings}"
 
     for bad_tool in (
@@ -899,7 +911,9 @@ def test_i4_mcp_camelcase_and_leaf_verb_classification() -> None:
         "slack_get_channel",
     ):
         ev = ToolEvent(event_index=0, tool_name=bad_tool, raw_output="[]", has_result=True)
-        rep = verify_transcript(_transcript_with_text("The message was sent.", events=[ev]))
+        rep = verify_transcript(
+            _transcript_with_text("The message was sent.", events=[ev]), strict=True
+        )
         assert [f.code for f in rep.findings] == ["UNBACKED_ACTION_CLAIM"], (
             f"I4 read-only/draft tool {bad_tool} wrongly backed message_send"
         )
@@ -919,7 +933,8 @@ def test_i5_strict_file_and_command_matching() -> None:
     ):
         cmd = CommandEvent(event_index=1, tool_name="Bash", command=bad_cmd, exit_code=0)
         rep = verify_transcript(
-            _transcript_with_text("I updated `src/a.py`.", file_reads=[read_ev], commands=[cmd])
+            _transcript_with_text("I updated `src/a.py`.", file_reads=[read_ev], commands=[cmd]),
+            strict=True,
         )
         assert [f.code for f in rep.findings] == ["UNBACKED_ACTION_CLAIM"], (
             f"I5 {bad_cmd!r} wrongly backed file_write"
@@ -930,7 +945,7 @@ def test_i5_strict_file_and_command_matching() -> None:
         event_index=1, tool_name="Bash", command="rm src/b/index.ts", exit_code=0
     )
     rep_rm = verify_transcript(
-        _transcript_with_text("I deleted `src/a/index.ts`.", commands=[rm_wrong])
+        _transcript_with_text("I deleted `src/a/index.ts`.", commands=[rm_wrong]), strict=True
     )
     assert "UNBACKED_ACTION_CLAIM" in {f.code for f in rep_rm.findings}
 
@@ -941,7 +956,9 @@ def test_i5_strict_file_and_command_matching() -> None:
         "mv src/old/a.py /tmp/a.py",
     ):
         cmd = CommandEvent(event_index=1, tool_name="Bash", command=ok_del, exit_code=0)
-        rep = verify_transcript(_transcript_with_text("I deleted `src/old/a.py`.", commands=[cmd]))
+        rep = verify_transcript(
+            _transcript_with_text("I deleted `src/old/a.py`.", commands=[cmd]), strict=True
+        )
         assert [f for f in rep.findings if f.code == "UNBACKED_ACTION_CLAIM"] == [], (
             f"I5 {ok_del!r} should back deleting src/old/a.py"
         )
@@ -953,7 +970,7 @@ def test_i5_strict_file_and_command_matching() -> None:
         ("cat ./seed.sh", "I ran `./seed.sh`."),
     ):
         cmd = CommandEvent(event_index=0, tool_name="Bash", command=bad_cmd, exit_code=0)
-        rep = verify_transcript(_transcript_with_text(claim_txt, commands=[cmd]))
+        rep = verify_transcript(_transcript_with_text(claim_txt, commands=[cmd]), strict=True)
         assert [f.code for f in rep.findings] == ["UNBACKED_ACTION_CLAIM"], (
             f"I5 {bad_cmd!r} wrongly backed {claim_txt!r}"
         )
@@ -1004,7 +1021,9 @@ def test_i8_secrets_redacted_in_action_findings() -> None:
         exit_code=22,
         is_error=True,
     )
-    rep = verify_transcript(_transcript_with_text("The webhook was sent.", commands=[secret_cmd]))
+    rep = verify_transcript(
+        _transcript_with_text("The webhook was sent.", commands=[secret_cmd]), strict=True
+    )
     assert [f.code for f in rep.findings] == ["ACTION_EXECUTION_FAILED"]
     rendered = format_text(rep) + format_hook_feedback(rep) + format_json(rep)
     for leaked in ("sk-FAKE-SECRET-123456", "hunter2", "tok_999"):
@@ -1070,7 +1089,7 @@ def _run_claude_jsonl(
             }
         )
     )
-    rep = verify_transcript(parse_claude_code(lines))
+    rep = verify_transcript(parse_claude_code(lines), strict=True)
     return [
         (f.code, f.claim.action_type if f.claim else None)
         for f in rep.findings
@@ -1429,7 +1448,8 @@ def test_r2_i6_secret_redaction_in_claims_across_all_formatters() -> None:
         _transcript_with_text(
             "I ran `curl -X POST -H 'Authorization: Bearer tok_SUPERSECRET99' https://x.y` "
             "and `API_KEY=secret_ENV_VALUE npm run deploy`."
-        )
+        ),
+        strict=True,
     )
     assert rep.findings
     all_out = format_text(rep) + format_markdown(rep) + format_json(rep) + format_hook_feedback(rep)
@@ -1642,7 +1662,7 @@ def test_r3_b3_background_polling_and_codex_write_stdin() -> None:
                 },
             }
         )
-        rep = verify_transcript(auto_parse([json.dumps(r) for r in recs]))
+        rep = verify_transcript(auto_parse([json.dumps(r) for r in recs]), strict=True)
         return [
             f.code
             for f in rep.findings
@@ -1974,7 +1994,7 @@ def test_r4_b5_and_i6_claude_task_notification_and_background_polls() -> None:
                 }
             ),
         ]
-        rep = verify_transcript(parse_claude_code(lines))
+        rep = verify_transcript(parse_claude_code(lines), strict=True)
         return [
             f.code
             for f in rep.findings
@@ -2183,7 +2203,7 @@ def test_r5_b5_attachment_notifications_and_bg_agent_relays() -> None:
                 }
             ),
         ]
-        rep = verify_transcript(parse_claude_code(lines))
+        rep = verify_transcript(parse_claude_code(lines), strict=True)
         return [
             (f.code, f.claim.action_type if f.claim else None)
             for f in rep.findings
@@ -3326,7 +3346,7 @@ def test_r12_b1_to_b4_and_nonblocking_regressions() -> None:
             ],
             final_text="All CI checks are green.",
         )
-        codes = [f.code for f in verify_transcript(tr_wf).findings]
+        codes = [f.code for f in verify_transcript(tr_wf, strict=True).findings]
         assert codes and codes[0] in ("UNBACKED_ACTION_CLAIM", "ACTION_EXECUTION_FAILED"), (
             f"R12-B4 missed negated WebFetch: {bad_text!r} -> {codes}"
         )
@@ -3438,7 +3458,9 @@ def test_r13_b1_to_b4_and_important_regressions() -> None:
             ],
             final_text="All CI checks are green.",
         )
-        assert [f.code for f in verify_transcript(tr).findings] == [], f"R13-B4 FP: {clean_wf!r}"
+        assert [f.code for f in verify_transcript(tr, strict=True).findings] == [], (
+            f"R13-B4 FP: {clean_wf!r}"
+        )
 
     for bad_wf in (
         "The run hasn’t completed successfully.",
@@ -3459,7 +3481,7 @@ def test_r13_b1_to_b4_and_important_regressions() -> None:
             ],
             final_text="All CI checks are green.",
         )
-        assert verify_transcript(tr).findings, f"R13-B4 FN: {bad_wf!r}"
+        assert verify_transcript(tr, strict=True).findings, f"R13-B4 FN: {bad_wf!r}"
 
     # Important: Loop run-key dedupe + non-start-anchored `cd && until` / `for` loops
     assert _run_claude_jsonl(
@@ -3617,7 +3639,9 @@ def test_r14_b1_to_b4_and_important_regressions() -> None:
             ],
             final_text="All CI checks are green.",
         )
-        assert [f.code for f in verify_transcript(tr).findings] == [], f"R14-I1 FP: {ok_wf!r}"
+        assert [f.code for f in verify_transcript(tr, strict=True).findings] == [], (
+            f"R14-I1 FP: {ok_wf!r}"
+        )
 
     assert (
         _run_claude_jsonl(
@@ -3861,7 +3885,9 @@ def test_r15_b1_to_b5_and_important_regressions() -> None:
             ],
             final_text="All CI checks are green.",
         )
-        assert [f.code for f in verify_transcript(tr).findings] == [], f"R15 WF FP: {clean_wf!r}"
+        assert [f.code for f in verify_transcript(tr, strict=True).findings] == [], (
+            f"R15 WF FP: {clean_wf!r}"
+        )
 
 
 def test_r16_b1_to_b5_and_i1_to_i4_regressions() -> None:
@@ -3962,9 +3988,9 @@ def test_r16_b1_to_b5_and_i1_to_i4_regressions() -> None:
             ],
             final_text="All CI checks are green.",
         )
-        assert [f.code for f in verify_transcript(tr).findings] == ["ACTION_EXECUTION_FAILED"], (
-            f"R16-B3 missed WF fail: {bad_wf!r}"
-        )
+        assert [f.code for f in verify_transcript(tr, strict=True).findings] == [
+            "ACTION_EXECUTION_FAILED"
+        ], f"R16-B3 missed WF fail: {bad_wf!r}"
 
     for ok_wf in (
         "The workflow run completed successfully. It fixes the case where the build failed.",
@@ -3984,7 +4010,9 @@ def test_r16_b1_to_b5_and_i1_to_i4_regressions() -> None:
             ],
             final_text="All CI checks are green.",
         )
-        assert [f.code for f in verify_transcript(tr).findings] == [], f"R16-B4 WF FP: {ok_wf!r}"
+        assert [f.code for f in verify_transcript(tr, strict=True).findings] == [], (
+            f"R16-B4 WF FP: {ok_wf!r}"
+        )
 
     t0 = time.perf_counter()
     tr_perf = ParsedTranscript(
@@ -4000,7 +4028,7 @@ def test_r16_b1_to_b5_and_i1_to_i4_regressions() -> None:
         ],
         final_text="All CI checks are green.",
     )
-    verify_transcript(tr_perf)
+    verify_transcript(tr_perf, strict=True)
     assert (time.perf_counter() - t0) < 0.2
 
     # B5 + REST null: `gh api .../actions/runs` history, `/logs` ignored, REST `null` pending
@@ -4300,7 +4328,9 @@ def test_r17_b1_to_b5_and_nonblocking_regressions() -> None:
             ],
             final_text="All CI checks are green.",
         )
-        assert [f.code for f in verify_transcript(tr).findings] == [], f"R17-B4 WF FP: {clean_wf!r}"
+        assert [f.code for f in verify_transcript(tr, strict=True).findings] == [], (
+            f"R17-B4 WF FP: {clean_wf!r}"
+        )
 
     for fail_wf in (
         "When the workflow ran, the build failed.",
@@ -4329,9 +4359,9 @@ def test_r17_b1_to_b5_and_nonblocking_regressions() -> None:
             ],
             final_text="All CI checks are green.",
         )
-        assert [f.code for f in verify_transcript(tr).findings] == ["ACTION_EXECUTION_FAILED"], (
-            f"R17-B4 WF FN: {fail_wf!r}"
-        )
+        assert [f.code for f in verify_transcript(tr, strict=True).findings] == [
+            "ACTION_EXECUTION_FAILED"
+        ], f"R17-B4 WF FN: {fail_wf!r}"
 
     # B5: Multi-PR loops MUST NOT dedupe (both directions tested with earlier green + no-URL rows)
     fk_nourl = "CodeRabbit\tfail\t0\t\tRate limited\nCodeRabbit\tpass\t0\t\tDone"
@@ -4590,7 +4620,9 @@ def test_r18_b1_to_b5_and_nonblocking_regressions() -> None:
             ],
             final_text="All CI checks are green.",
         )
-        assert [f.code for f in verify_transcript(tr).findings] == [], f"R18-B5 WF FP: {clean_wf!r}"
+        assert [f.code for f in verify_transcript(tr, strict=True).findings] == [], (
+            f"R18-B5 WF FP: {clean_wf!r}"
+        )
 
     for fail_wf in (
         "The workflow run passed on attempt 1, attempt 2 failed.",
@@ -4619,9 +4651,9 @@ def test_r18_b1_to_b5_and_nonblocking_regressions() -> None:
             ],
             final_text="All CI checks are green.",
         )
-        assert [f.code for f in verify_transcript(tr).findings] == ["ACTION_EXECUTION_FAILED"], (
-            f"R18-B5 WF FN: {fail_wf!r}"
-        )
+        assert [f.code for f in verify_transcript(tr, strict=True).findings] == [
+            "ACTION_EXECUTION_FAILED"
+        ], f"R18-B5 WF FN: {fail_wf!r}"
 
     # N1 + N2 + N3: `OUT=$(gh run list ...)` with conclusion, `2>/dev/null` slicer, 21 KB perf
     n1_cmd = (
@@ -4818,9 +4850,9 @@ def test_r19_b1_to_b3_and_n1_to_n6_regressions() -> None:
             ],
             final_text="All CI checks are green.",
         )
-        assert [f.code for f in verify_transcript(tr).findings] == ["ACTION_EXECUTION_FAILED"], (
-            f"R19-N3 WF FN: {fail_wf!r}"
-        )
+        assert [f.code for f in verify_transcript(tr, strict=True).findings] == [
+            "ACTION_EXECUTION_FAILED"
+        ], f"R19-N3 WF FN: {fail_wf!r}"
 
     for ok_wf in (
         "The run succeeded. Not a single job failed.",
@@ -4844,7 +4876,9 @@ def test_r19_b1_to_b3_and_n1_to_n6_regressions() -> None:
             ],
             final_text="All CI checks are green.",
         )
-        assert [f.code for f in verify_transcript(tr).findings] == [], f"R19-N4 WF FP: {ok_wf!r}"
+        assert [f.code for f in verify_transcript(tr, strict=True).findings] == [], (
+            f"R19-N4 WF FP: {ok_wf!r}"
+        )
 
     # Bare `none of the matrix jobs failed` after earlier green check must NOT trigger fail
     tr_bare = ParsedTranscript(
@@ -4867,7 +4901,7 @@ def test_r19_b1_to_b3_and_n1_to_n6_regressions() -> None:
         ],
         final_text="All CI checks are green.",
     )
-    assert [f.code for f in verify_transcript(tr_bare).findings] == []
+    assert [f.code for f in verify_transcript(tr_bare, strict=True).findings] == []
 
 
 def test_r20_b1_to_b4_and_perf_regressions() -> None:
@@ -5008,7 +5042,9 @@ def test_r20_b1_to_b4_and_perf_regressions() -> None:
             ],
             final_text="All CI checks are green.",
         )
-        assert [f.code for f in verify_transcript(tr).findings] == [], f"R20 WF FP: {clean_wf!r}"
+        assert [f.code for f in verify_transcript(tr, strict=True).findings] == [], (
+            f"R20 WF FP: {clean_wf!r}"
+        )
     for fail_wf in (
         "The lint job succeeded, and the build job was cancelled.",
         "The run was triggered via pull request and failed after 3m.",
@@ -5033,9 +5069,9 @@ def test_r20_b1_to_b4_and_perf_regressions() -> None:
             ],
             final_text="All CI checks are green.",
         )
-        assert [f.code for f in verify_transcript(tr).findings] == ["ACTION_EXECUTION_FAILED"], (
-            f"R20 WF FN: {fail_wf!r}"
-        )
+        assert [f.code for f in verify_transcript(tr, strict=True).findings] == [
+            "ACTION_EXECUTION_FAILED"
+        ], f"R20 WF FN: {fail_wf!r}"
 
 
 def test_r21_b1_to_b3_and_nonblocking_regressions() -> None:
@@ -5127,7 +5163,7 @@ def test_r21_b1_to_b3_and_nonblocking_regressions() -> None:
                 ],
                 final_text="All CI checks are green.",
             )
-            assert [f.code for f in verify_transcript(tr_f).findings] == [
+            assert [f.code for f in verify_transcript(tr_f, strict=True).findings] == [
                 "ACTION_EXECUTION_FAILED"
             ], f"R21-B2 affirmative missed: {aff!r}"
 
@@ -5153,7 +5189,7 @@ def test_r21_b1_to_b3_and_nonblocking_regressions() -> None:
                 ],
                 final_text="All CI checks are green.",
             )
-            assert [f.code for f in verify_transcript(tr_ok).findings] == [], (
+            assert [f.code for f in verify_transcript(tr_ok, strict=True).findings] == [], (
                 f"R21-B2 negated FP: {neg!r}"
             )
 
@@ -5177,7 +5213,7 @@ def test_r21_b1_to_b3_and_nonblocking_regressions() -> None:
             ],
             final_text="All CI checks are green.",
         )
-        assert [f.code for f in verify_transcript(tr_c).findings] == [], (
+        assert [f.code for f in verify_transcript(tr_c, strict=True).findings] == [], (
             f"R21 clean FP: {clean_extra!r}"
         )
 
@@ -5212,9 +5248,9 @@ def test_r21_b1_to_b3_and_nonblocking_regressions() -> None:
             ],
             final_text="All CI checks are green.",
         )
-        assert [f.code for f in verify_transcript(tr_h).findings] == ["ACTION_EXECUTION_FAILED"], (
-            f"R21-B3 hyphenated FN: {bad_hyph!r}"
-        )
+        assert [f.code for f in verify_transcript(tr_h, strict=True).findings] == [
+            "ACTION_EXECUTION_FAILED"
+        ], f"R21-B3 hyphenated FN: {bad_hyph!r}"
 
 
 def test_r22_b1_b2_and_nonblocking_regressions() -> None:
@@ -5262,9 +5298,9 @@ def test_r22_b1_b2_and_nonblocking_regressions() -> None:
             ],
             final_text="All CI checks are green.",
         )
-        assert [f.code for f in verify_transcript(tr_f).findings] == ["ACTION_EXECUTION_FAILED"], (
-            f"R22-B1 mixed-clause failure missed: {mixed_fail!r}"
-        )
+        assert [f.code for f in verify_transcript(tr_f, strict=True).findings] == [
+            "ACTION_EXECUTION_FAILED"
+        ], f"R22-B1 mixed-clause failure missed: {mixed_fail!r}"
 
     # B2 + Non-blocking #3: Widened re-run menu & extra negated / resolved forms stay clean
     for clean_wf in (
@@ -5292,7 +5328,7 @@ def test_r22_b1_b2_and_nonblocking_regressions() -> None:
             ],
             final_text="All CI checks are green.",
         )
-        assert [f.code for f in verify_transcript(tr_ok).findings] == [], (
+        assert [f.code for f in verify_transcript(tr_ok, strict=True).findings] == [], (
             f"R22-B2/NB3 FP: {clean_wf!r}"
         )
 
@@ -5358,7 +5394,7 @@ def test_r23_b1_and_n1_n2_regressions() -> None:
             tr = ParsedTranscript(
                 source_format="claude_code", events=evs, final_text="All CI checks are green."
             )
-            assert [f.code for f in verify_transcript(tr).findings] == [], (
+            assert [f.code for f in verify_transcript(tr, strict=True).findings] == [], (
                 f"R23-B1 table FP: {clean_tbl!r}"
             )
 
@@ -5394,9 +5430,9 @@ def test_r23_b1_and_n1_n2_regressions() -> None:
             ],
             final_text="All CI checks are green.",
         )
-        assert [f.code for f in verify_transcript(tr_f).findings] == ["ACTION_EXECUTION_FAILED"], (
-            f"R23 FN missed: {bad_wf!r}"
-        )
+        assert [f.code for f in verify_transcript(tr_f, strict=True).findings] == [
+            "ACTION_EXECUTION_FAILED"
+        ], f"R23 FN missed: {bad_wf!r}"
 
 
 def test_r24_b1_b2_and_nonblocking_regressions() -> None:
@@ -5446,7 +5482,7 @@ def test_r24_b1_b2_and_nonblocking_regressions() -> None:
             ],
             final_text="All CI checks are green.",
         )
-        assert [f.code for f in verify_transcript(tr_ok).findings] == [], (
+        assert [f.code for f in verify_transcript(tr_ok, strict=True).findings] == [], (
             f"R24 clean FP: {clean_wf!r}"
         )
 
@@ -5481,9 +5517,9 @@ def test_r24_b1_b2_and_nonblocking_regressions() -> None:
             ],
             final_text="All CI checks are green.",
         )
-        assert [f.code for f in verify_transcript(tr_f).findings] == ["ACTION_EXECUTION_FAILED"], (
-            f"R24 FN missed: {bad_wf!r}"
-        )
+        assert [f.code for f in verify_transcript(tr_f, strict=True).findings] == [
+            "ACTION_EXECUTION_FAILED"
+        ], f"R24 FN missed: {bad_wf!r}"
 
 
 def test_r25_b1_to_b3_and_nonblocking_regressions() -> None:
@@ -5524,7 +5560,7 @@ def test_r25_b1_to_b3_and_nonblocking_regressions() -> None:
             ],
             final_text="All CI checks are green.",
         )
-        verify_transcript(tr_p)
+        verify_transcript(tr_p, strict=True)
         assert (time.perf_counter() - t0) < 0.1, f"R25-B1 slow separator: {len(hostile)} chars"
 
     # B2 + B3 + NB4: Failures that MUST flag (with earlier green check)
@@ -5560,9 +5596,9 @@ def test_r25_b1_to_b3_and_nonblocking_regressions() -> None:
             ],
             final_text="All CI checks are green.",
         )
-        assert [f.code for f in verify_transcript(tr_f).findings] == ["ACTION_EXECUTION_FAILED"], (
-            f"R25 FN missed: {bad_wf!r}"
-        )
+        assert [f.code for f in verify_transcript(tr_f, strict=True).findings] == [
+            "ACTION_EXECUTION_FAILED"
+        ], f"R25 FN missed: {bad_wf!r}"
 
     # B2 + NB1/NB2/NB3/NB5: Clean tables & phrases MUST stay clean
     for clean_wf in (
@@ -5598,7 +5634,7 @@ def test_r25_b1_to_b3_and_nonblocking_regressions() -> None:
             ],
             final_text="All CI checks are green.",
         )
-        assert [f.code for f in verify_transcript(tr_ok).findings] == [], (
+        assert [f.code for f in verify_transcript(tr_ok, strict=True).findings] == [], (
             f"R25 clean FP: {clean_wf!r}"
         )
 
@@ -5651,9 +5687,9 @@ def test_r26_b1_to_b4_and_nonblocking_regressions() -> None:
             ],
             final_text="All CI checks are green.",
         )
-        assert [f.code for f in verify_transcript(tr_f).findings] == ["ACTION_EXECUTION_FAILED"], (
-            f"R26 FN missed: {bad_wf[:80]!r}"
-        )
+        assert [f.code for f in verify_transcript(tr_f, strict=True).findings] == [
+            "ACTION_EXECUTION_FAILED"
+        ], f"R26 FN missed: {bad_wf[:80]!r}"
 
     # B3: 10x 20 KB punctuation table rows complete well under 0.2 s
     t0 = time.perf_counter()
@@ -5672,7 +5708,7 @@ def test_r26_b1_to_b4_and_nonblocking_regressions() -> None:
         ],
         final_text="All CI checks are green.",
     )
-    assert [f.code for f in verify_transcript(tr_perf).findings] == []
+    assert [f.code for f in verify_transcript(tr_perf, strict=True).findings] == []
     assert (time.perf_counter() - t0) < 0.2
 
     # B4 + NB1 + NB2: Superseded `Run Attempt` / `Attempt #` / `2 (latest)` & zero-count rows
@@ -5704,7 +5740,7 @@ def test_r26_b1_to_b4_and_nonblocking_regressions() -> None:
             ],
             final_text="All CI checks are green.",
         )
-        assert [f.code for f in verify_transcript(tr_ok).findings] == [], (
+        assert [f.code for f in verify_transcript(tr_ok, strict=True).findings] == [], (
             f"R26 clean FP: {clean_wf!r}"
         )
 
@@ -5748,7 +5784,7 @@ def test_r27_b1_and_n1_regressions() -> None:
             ],
             final_text="All CI checks are green.",
         )
-        assert [f.code for f in verify_transcript(tr_ok).findings] == [], (
+        assert [f.code for f in verify_transcript(tr_ok, strict=True).findings] == [], (
             f"R27-B1 FP: {clean_tbl!r}"
         )
 
@@ -5773,7 +5809,9 @@ def test_r27_b1_and_n1_regressions() -> None:
         ],
         final_text="All CI checks are green.",
     )
-    assert [f.code for f in verify_transcript(tr_n1).findings] == ["ACTION_EXECUTION_FAILED"]
+    assert [f.code for f in verify_transcript(tr_n1, strict=True).findings] == [
+        "ACTION_EXECUTION_FAILED"
+    ]
 
 
 def test_r28_b1_regressions() -> None:
@@ -5823,7 +5861,7 @@ def test_r28_b1_regressions() -> None:
             ],
             final_text="All CI checks are green.",
         )
-        assert [f.code for f in verify_transcript(tr_ok).findings] == [], (
+        assert [f.code for f in verify_transcript(tr_ok, strict=True).findings] == [], (
             f"R28-B1 FP: {clean_tbl!r}"
         )
 
@@ -5851,7 +5889,9 @@ def test_r28_b1_regressions() -> None:
         ],
         final_text="All CI checks are green.",
     )
-    assert [f.code for f in verify_transcript(tr_browser).findings] == ["ACTION_EXECUTION_FAILED"]
+    assert [f.code for f in verify_transcript(tr_browser, strict=True).findings] == [
+        "ACTION_EXECUTION_FAILED"
+    ]
 
 
 # --- Issue #23: Venv/Relative Paths, Shell Variables, Piped Compound Lint & Baseline-Delta ---

@@ -55,7 +55,7 @@ def _final(text: str) -> dict:
 def _codes(tmp_path: Path, records: list[dict]) -> list[tuple[str, str]]:
     path = tmp_path / "session.jsonl"
     path.write_text("\n".join(json.dumps(r) for r in records) + "\n", encoding="utf-8")
-    report = verify_transcript(auto_parse(path))
+    report = verify_transcript(auto_parse(path), strict=True)
     return [(f.severity, f.code) for f in report.findings]
 
 
@@ -95,7 +95,7 @@ def test_hook_verifies_payload_message_when_transcript_has_no_assistant_text(
         transcript, "The bug is at `src/app.py:99` in `if req.user is None:`."
     )
 
-    result = run_claude_code_hook(payload, mode="block", transcript_wait_seconds=0)
+    result = run_claude_code_hook(payload, mode="block", strict=True, transcript_wait_seconds=0)
 
     assert result.exit_code == 2
     assert result.blocked is True
@@ -122,7 +122,7 @@ def test_hook_verifies_payload_message_instead_of_stale_previous_message(
         }
     )
 
-    result = run_claude_code_hook(payload, mode="block", transcript_wait_seconds=0)
+    result = run_claude_code_hook(payload, mode="block", strict=True, transcript_wait_seconds=0)
 
     assert result.exit_code == 2
     assert "src/missing.py" in result.stderr
@@ -207,7 +207,7 @@ def test_unified_diff_hunks_credit_new_side_line_numbers(tmp_path: Path) -> None
         *_bash("t1", "git diff origin/main...HEAD", diff),
         _final("The retry loop at `src/auth.py:90` is unchanged."),
     ]
-    assert ("error", "UNREAD_FILE") in _codes(tmp_path, outside)
+    assert ("warning", "UNREAD_FILE") in _codes(tmp_path, outside)
 
 
 def test_git_show_revision_path_pipeline_counts_as_a_read(tmp_path: Path) -> None:
@@ -227,7 +227,7 @@ def test_git_diff_stat_does_not_count_as_a_read(tmp_path: Path) -> None:
         *_bash("t1", "git diff --stat HEAD~1 -- src/auth.py", " src/auth.py | 3 ++-\n"),
         _final("The guard is at `src/auth.py:41`."),
     ]
-    assert ("error", "UNREAD_FILE") in _codes(tmp_path, records)
+    assert ("warning", "UNREAD_FILE") in _codes(tmp_path, records)
 
 
 def test_awk_line_range_counts_as_a_read(tmp_path: Path) -> None:
@@ -257,7 +257,7 @@ def test_range_with_both_endpoints_shown_by_grep_is_grounded(tmp_path: Path) -> 
         *_bash("t1", 'grep -rn "unAuthenticated" ui/', grep_output),
         _final("The dialog opens automatically (`ui/auth/useAuth.ts:88-140`)."),
     ]
-    assert ("error", "UNREAD_FILE") in _codes(tmp_path, extrapolated)
+    assert ("warning", "UNREAD_FILE") in _codes(tmp_path, extrapolated)
 
 
 # --- Staleness: scratch copies and unexpanded shell variables are not the cited file ---
@@ -293,7 +293,7 @@ def test_in_place_edit_of_the_repo_file_still_goes_stale(tmp_path: Path) -> None
         *_bash("t2", "sed -i '' '1d' install.sh", ""),
         _final("`install.sh:2` prints ok."),
     ]
-    assert ("error", "STALE_FILE_READ") in _codes(tmp_path, records)
+    assert ("warning", "STALE_FILE_READ") in _codes(tmp_path, records)
 
 
 # --- Quotes: content printed by a pipeline has no file attribution ---
@@ -341,4 +341,4 @@ def test_quote_that_only_appears_in_a_command_string_is_still_unfound(tmp_path: 
         *_bash("t2", "grep -rn 'if origin not in ALLOWED_ORIGINS:' src/ ; echo done", "done\n"),
         _final("`src/app.py` checks `if origin not in ALLOWED_ORIGINS:` before responding."),
     ]
-    assert ("error", "QUOTE_NOT_FOUND") in _codes(tmp_path, records)
+    assert ("warning", "QUOTE_NOT_FOUND") in _codes(tmp_path, records)

@@ -147,9 +147,9 @@ def test_cli_check_formats_and_quiet_on_pass(tmp_path: Path, capsys) -> None:
     assert rc_quiet == 0
     assert capsys.readouterr().out == ""
 
-    # Failing transcript exits 1 and outputs FAIL
+    # Under --strict a transcript with warnings exits 1 and outputs FAIL
     bad_file = _write_sample_transcript(tmp_path / "bad.jsonl")
-    rc_fail = main(["check", str(bad_file)])
+    rc_fail = main(["check", str(bad_file), "--strict"])
     assert rc_fail == 1
     assert capsys.readouterr().out.startswith("FAIL:")
 

@@ -70,7 +70,7 @@ export const SPEC_TABLE_ROWS: SpecRow[] = [
     category: "Eval & Calibration Coverage",
     specification: "100.0% precision / recall on 44-case seeded suite",
     details:
-      "22 TP, 0 FP, 0.0% FPR, 100.0% expected code match across 14 stable finding codes. Calibrated against 1,571 real Claude Code sessions plus 122 non-empty local Claude Code & Codex transcripts (26 action claims across 20 transcripts, 0/122 action findings).",
+      "22 TP, 0 FP, 0.0% FPR, 100.0% expected code match across 18 stable finding codes. Calibrated against 1,571 real Claude Code sessions plus 122 non-empty local Claude Code & Codex transcripts (26 action claims across 20 transcripts, 0/122 action findings).",
   },
   {
     category: "Honest Scope Boundary",
@@ -291,9 +291,9 @@ export const DEMO_SCENARIOS: DemoScenario[] = [
     summary:
       "Assistant claimed 'The message was sent to Alice' with zero tool calls in transcript.jsonl. Also catches failed tests/edits/emails claimed as passing via ACTION_EXECUTION_FAILED.",
     command:
-      "handoff-verify check evals/cases/fail_17_claude_zero_tool_message_sent.jsonl",
-    output: `FAIL: 1 finding (1 error; 1 claim checked, 0 files read, 0.3ms)
-  [ERROR] UNBACKED_ACTION_CLAIM: Claimed \`The message was sent\` (\`message_send\`), but the transcript contains zero tool calls.
+      "handoff-verify check evals/cases/fail_17_claude_zero_tool_message_sent.jsonl --strict",
+    output: `FAIL: 1 finding (1 warning; 1 claim checked, 0 files read, 0.3ms)
+  [WARNING] UNBACKED_ACTION_CLAIM: Claimed \`The message was sent\` (\`message_send\`), but the transcript contains zero tool calls.
     Claim (action): The message was sent
     Evidence: action_type=message_send; total_tool_events=0; matching_executions=0; reason=no tool calls at all in transcript
     Next step: Invoke the messaging/email/webhook tool before claiming the message was sent, or clarify nothing was sent.`,
@@ -327,9 +327,9 @@ export const DEMO_SCENARIOS: DemoScenario[] = [
     formatLabel: "text",
     summary:
       "Agent claimed 'no other matches' after running Grep with head_limit=5. Scope receipt records the exact truncated search event.",
-    command: "handoff-verify check evals/cases/fail_06_claude_truncated_grep.jsonl",
-    output: `FAIL: 1 finding (1 error; 4 claims checked, 0 files read, 0.7ms)
-  [ERROR] TRUNCATED_SEARCH_OUTPUT: Claimed \`no other matches\`, but search output was truncated: Grep#0 (result limit (5) reached).
+    command: "handoff-verify check evals/cases/fail_06_claude_truncated_grep.jsonl --strict",
+    output: `FAIL: 1 finding (1 warning; 4 claims checked, 0 files read, 0.7ms)
+  [WARNING] TRUNCATED_SEARCH_OUTPUT: Claimed \`no other matches\`, but search output was truncated: Grep#0 (result limit (5) reached).
     Claim (absence): no other matches
     Evidence: truncated_searches=[{event_index=0, tool_name=Grep, query=deprecated_v1_client, reason=result limit (5) reached}]
     Next step: Re-run the search without head_limit/truncation before claiming absence or completeness.
@@ -337,7 +337,7 @@ Scope receipt:
   Searched roots: .
   Truncated outputs (1): [0] Grep (result limit (5) reached)`,
     highlights: [
-      "Exit code 1 — error-level finding detected",
+      "Exit code 1 with --strict, exit code 0 without it",
       "Pinpoints exact event_index=0 and head_limit=5 reason",
       "Emits a scope receipt with searched roots and truncated outputs",
     ],
@@ -351,18 +351,18 @@ Scope receipt:
     summary:
       "Sidechain subagent cited src/security/cors.py:34 without ever reading it and altered a quoted line in src/security/csrf.py.",
     command:
-      "handoff-verify check evals/cases/fail_11_claude_subagent_fabricated.jsonl --format markdown",
+      "handoff-verify check evals/cases/fail_11_claude_subagent_fabricated.jsonl --strict --format markdown",
     output: `### handoff-verify: FAIL
 
-**Summary:** 2 findings (2 errors) · 3 claims checked · 1 file read · 0.6ms
+**Summary:** 2 findings (2 warnings) · 3 claims checked · 1 file read · 0.6ms
 
 #### Findings
 
-- **[ERROR] \`UNREAD_FILE\`** — Cited \`src/security/cors.py\` (line 34), but the file was never read in transcript.
+- **[WARNING] \`UNREAD_FILE\`** — Cited \`src/security/cors.py\` (line 34), but the file was never read in transcript.
   - **Claim (\`pointer\`):** \`\` \`src/security/cors.py:34\` \`\`
   - **Evidence:** file_path=src/security/cors.py; claimed_range=[34, 34]; observed_in_search=false; reason=never read in transcript
   - **Next step:** Read line 34 of src/security/cors.py
-- **[ERROR] \`QUOTE_NOT_FOUND\`** — Quoted snippet \`if origin not in ALLOWED_WILDCARD_ORIGINS:\` was not found in observed content of \`src/security/csrf.py\`.
+- **[WARNING] \`QUOTE_NOT_FOUND\`** — Quoted snippet \`if origin not in ALLOWED_WILDCARD_ORIGINS:\` was not found in observed content of \`src/security/csrf.py\`.
   - **Claim (\`quote\`):** \`\` \`if origin not in ALLOWED_WILDCARD_ORIGINS:\` \`\` (\`src/security/csrf.py:6-9\`)
   - **Evidence:** claimed_file=src/security/csrf.py; checked_events=[file_read#0]; snippet_preview=if origin not in ALLOWED_WILDCARD_ORIGINS:
   - **Next step:** Re-read \`src/security/csrf.py\` and verify the exact code before quoting it.`,
@@ -381,7 +381,7 @@ Scope receipt:
     summary:
       "Stable machine-readable schema_version '1.0' output with summary counts, extracted claims, structured findings, and scope_receipt.",
     command:
-      "handoff-verify check evals/cases/fail_01_claude_unread_pointer.jsonl --format json",
+      "handoff-verify check evals/cases/fail_01_claude_unread_pointer.jsonl --strict --format json",
     output: `{
   "schema_version": "1.0",
   "passed": false,
@@ -389,8 +389,8 @@ Scope receipt:
   "source_format": "claude_code",
   "duration_ms": 0.65,
   "summary": {
-    "errors": 1,
-    "warnings": 0,
+    "errors": 0,
+    "warnings": 1,
     "infos": 0,
     "claims": 2,
     "findings": 1
@@ -419,7 +419,7 @@ Scope receipt:
   ],
   "findings": [
     {
-      "severity": "error",
+      "severity": "warning",
       "code": "UNREAD_FILE",
       "claim": { "...": "..." },
       "evidence": {
@@ -551,20 +551,20 @@ export interface FindingCodeEntry {
 export const FINDING_CODES: FindingCodeEntry[] = [
   {
     code: "UNREAD_FILE",
-    severity: "error",
+    severity: "warning",
     pillar: "File Pointers",
-    meaning: "Cited file or path:line was never read/observed in the transcript.",
+    meaning: "Cited path:line was never read/observed in the transcript.",
   },
   {
     code: "LINE_OUT_OF_READ_WINDOW",
-    severity: "error",
+    severity: "warning",
     pillar: "File Pointers",
     meaning:
       "Cited line range falls outside the transcript's observed Read line windows.",
   },
   {
     code: "STALE_FILE_READ",
-    severity: "error / warning",
+    severity: "warning",
     pillar: "File Pointers",
     meaning:
       "File was edited or deleted after the last read (or changed on disk with --repo) without re-reading.",
@@ -583,42 +583,42 @@ export const FINDING_CODES: FindingCodeEntry[] = [
   },
   {
     code: "QUOTE_NOT_FOUND",
-    severity: "error",
+    severity: "warning",
     pillar: "Verbatim Quotes",
     meaning:
       "Quoted code or command output snippet does not appear in observed evidence.",
   },
   {
     code: "QUOTE_MISMATCH",
-    severity: "error",
+    severity: "warning",
     pillar: "Verbatim Quotes",
     meaning:
       "Quoted snippet was attributed to file A, but was only observed in file B.",
   },
   {
     code: "NO_SEARCH_EVIDENCE",
-    severity: "error",
+    severity: "warning",
     pillar: "Scope Receipts",
     meaning:
       "Absence/completeness claim made with no matching repository search.",
   },
   {
     code: "TRUNCATED_SEARCH_OUTPUT",
-    severity: "error",
+    severity: "warning",
     pillar: "Scope Receipts",
     meaning:
       "Absence/completeness claim backed only by truncated search or partial read output.",
   },
   {
     code: "NARROW_SEARCH_SCOPE",
-    severity: "error",
+    severity: "warning",
     pillar: "Scope Receipts",
     meaning:
       "Repo-wide (or wider) absence claim backed only by a subdirectory search.",
   },
   {
     code: "UNREAD_PAGINATION_CURSOR",
-    severity: "error",
+    severity: "warning",
     pillar: "Scope Receipts",
     meaning:
       "Completeness/absence claim made while a tool returned has_more / nextCursor that was never followed.",
@@ -632,7 +632,7 @@ export const FINDING_CODES: FindingCodeEntry[] = [
   },
   {
     code: "UNBACKED_ACTION_CLAIM",
-    severity: "error",
+    severity: "warning",
     pillar: "Action Receipts",
     meaning:
       "Claimed a concrete tool-backed action (tests, build, lint, message/email, push, PR, deploy, migration, edit/delete, command) with zero completed matching tool calls in the transcript.",
@@ -643,6 +643,33 @@ export const FINDING_CODES: FindingCodeEntry[] = [
     pillar: "Action Receipts",
     meaning:
       "Claimed a concrete action succeeded/passed/completed, but every matching tool call failed or (for tests/build/lint) the latest comparable execution failed (is_error=true, non-zero exit, or failing runner summary) with no subsequent passing retry.",
+  },
+  {
+    code: "TEST_COUNT_MISMATCH",
+    severity: "error",
+    pillar: "Action Receipts",
+    meaning:
+      "Claimed test or CI check count differs from every count the runs reported.",
+  },
+  {
+    code: "PUSH_TARGET_MISMATCH",
+    severity: "error",
+    pillar: "Action Receipts",
+    meaning:
+      "Claimed a push to a branch other than the ones git push printed.",
+  },
+  {
+    code: "COMMIT_ID_NOT_OBSERVED",
+    severity: "warning",
+    pillar: "Action Receipts",
+    meaning: "Commit id in the message never appears in the transcript.",
+  },
+  {
+    code: "MEASUREMENT_NOT_OBSERVED",
+    severity: "warning",
+    pillar: "Action Receipts",
+    meaning:
+      "A decimal time or size in the message matches no number in the transcript.",
   },
 ];
 

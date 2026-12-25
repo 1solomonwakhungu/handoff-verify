@@ -218,7 +218,7 @@ def _parse_grep_context_line(line: str, seen_files: set[str]) -> tuple[str, int]
     """Parse `path/to/file-42-content`, supporting hyphens/digits inside filenames."""
     if not line or line[0] in ("-", " ", "\t", ":") or _ISO_DATE_PREFIX_RE.match(line):
         return None
-    head = line.split(None, 1)[0]
+    head = next(iter(line.split(None, 1)), "")  # a line of only form feeds or \x1c has no words
     for m in _DASH_NUM_DASH_RE.finditer(head):
         cand = head[: m.start()]
         if ":" in cand:
@@ -1179,35 +1179,13 @@ def verify_pointers(
                     )
                 )
         else:
-            in_commands = (
-                False
-                if (reads or edits or in_searches)
-                else _file_mentioned_in_commands_or_tools(
-                    transcript, claimed_path, base_dirs, text_blob=cmd_text_blob
-                )
-            )
-            if not reads and not edits and not in_searches and not in_commands:
-                unread_fired = True
-                findings.append(
-                    Finding(
-                        severity="error",
-                        code="UNREAD_FILE",
-                        claim=claim,
-                        evidence={
-                            "file_path": norm_path,
-                            "observed_in_search": False,
-                            "reason": "never read or observed in transcript",
-                        },
-                        message=(
-                            f"Referenced `{norm_path}`, but it was never read, edited, or observed "
-                            f"in the transcript."
-                        ),
-                        suggestion=f"Read {norm_path} before referencing it in your summary.",
-                    )
-                )
+            # Naming a path is not a claim to have read it: messages list files to create, config
+            # locations and patterns. No such flag was right on labelled real runs.
+            unread_fired = not reads and not edits and not in_searches
 
         # --- 2. Stale read & Line window checks ---
         stale_fired = False
+        cites_edit = False
         last_edit = edits[-1] if edits else None
         last_read = reads[-1] if reads else None
         is_deleted_in_transcript = (
@@ -1265,7 +1243,9 @@ def verify_pointers(
                         )
                 elif c_start is not None:
                     assert c_end is not None
-                    if _is_line_range_stale(sim, c_start, c_end):
+                    # "Updated `a.py:22`" cites the edit itself, not the earlier read
+                    cites_edit = bool(_EDIT_SUMMARY_VERB_RE.search(claim.context or ""))
+                    if not cites_edit and _is_line_range_stale(sim, c_start, c_end):
                         stale_fired = True
                         line_label = (
                             f"line {c_start}" if c_start == c_end else f"lines {c_start}-{c_end}"
@@ -1296,37 +1276,9 @@ def verify_pointers(
                                 ),
                             )
                         )
-                else:
-                    # File-level mention after edit: clean for `write` or edit-summary verbs
-                    last_ed = edits_after_read[-1]
-                    if last_ed.operation != "write" and not _EDIT_SUMMARY_VERB_RE.search(
-                        claim.context or ""
-                    ):
-                        stale_fired = True
-                        findings.append(
-                            Finding(
-                                severity="warning",
-                                code="STALE_FILE_READ",
-                                claim=claim,
-                                evidence={
-                                    "file_path": norm_path,
-                                    "last_read_event_index": last_read.event_index
-                                    if last_read
-                                    else None,
-                                    "last_edit_event_index": last_ed.event_index,
-                                    "edit_operation": last_ed.operation,
-                                },
-                                message=(
-                                    f"Referenced `{norm_path}` after modifying it at event "
-                                    f"#{last_ed.event_index} ({last_ed.operation}) without "
-                                    f"re-reading."
-                                ),
-                                suggestion=f"Re-read {norm_path} to confirm its post-edit state.",
-                            )
-                        )
 
             # Check line window coverage when a line range is cited
-            if c_start is not None:
+            if c_start is not None and not cites_edit:
                 assert c_end is not None
                 post_edit_reads = (
                     [r for r in reads if r.event_index > last_edit.event_index]

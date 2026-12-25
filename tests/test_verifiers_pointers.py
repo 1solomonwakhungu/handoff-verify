@@ -76,7 +76,8 @@ def test_pointer_unread_file_and_glob_only_with_line() -> None:
     findings = verify_pointers(claims, tr)
     codes_by_file = {(f.claim.file_path, f.code) for f in findings if f.claim}
     assert ("src/listed.py", "UNREAD_FILE") in codes_by_file
-    assert ("src/never_seen.py", "UNREAD_FILE") in codes_by_file
+    # Naming a file without a line is not a claim to have read it.
+    assert ("src/never_seen.py", "UNREAD_FILE") not in codes_by_file
     assert all(f.severity == "error" for f in findings)
 
 

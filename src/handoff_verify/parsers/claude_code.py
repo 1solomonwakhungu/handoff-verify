@@ -287,6 +287,7 @@ def parse_claude_code(
                         continue
                     btype = block.get("type")
                     if btype == "text" and isinstance(block.get("text"), str):
+                        transcript.user_texts.append(block["text"])
                         if "<task-notification>" in block["text"]:
                             note_texts.append(block["text"])
                         continue
@@ -307,8 +308,10 @@ def parse_claude_code(
                     call.is_error = bool(block.get("is_error", False))
                     call.tool_use_result = tool_use_result
                     call.has_result = True
-            elif isinstance(content, str) and "<task-notification>" in content:
-                note_texts.append(content)
+            elif isinstance(content, str):
+                transcript.user_texts.append(content)
+                if "<task-notification>" in content:
+                    note_texts.append(content)
 
             for ntext in note_texts:
                 m_tid = re.search(r"<task-id>\s*([^<\s]+)\s*</task-id>", ntext)

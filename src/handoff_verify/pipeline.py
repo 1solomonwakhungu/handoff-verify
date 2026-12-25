@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import time
 from pathlib import Path
 
@@ -12,7 +13,26 @@ from handoff_verify.models import (
     ScopeReceipt,
     VerificationReport,
 )
-from handoff_verify.verifiers import verify_actions, verify_pointers, verify_quotes, verify_scope
+from handoff_verify.verifiers import (
+    verify_actions,
+    verify_pointers,
+    verify_quotes,
+    verify_results,
+    verify_scope,
+)
+
+# Only these findings mean the log, or the repo on disk, conflicts with the message. Every other
+# code means the transcript does not show the claim, which is usually an example, a plan or evidence
+# in a form the parser cannot map. On labelled real sessions those were rarely right, so they warn.
+CONFLICT_CODES = frozenset(
+    {
+        "ACTION_EXECUTION_FAILED",
+        "FILE_NOT_FOUND",
+        "LINE_OUT_OF_BOUNDS",
+        "PUSH_TARGET_MISMATCH",
+        "TEST_COUNT_MISMATCH",
+    }
+)
 
 
 def _dedupe_preserve_order(items: list[str]) -> list[str]:
@@ -103,6 +123,21 @@ def build_scope_receipt(transcript: ParsedTranscript) -> ScopeReceipt:
     )
 
 
+def _is_conflict(finding: Finding, transcript: ParsedTranscript) -> bool:
+    """True if the finding rests on a recorded result, not on something the transcript lacks."""
+    if finding.code not in CONFLICT_CODES:
+        return False
+    failed = finding.evidence.get("failed_executions")
+    if not isinstance(failed, list) or not failed:
+        return True
+    # `check > log; echo $?; probe` with no recorded exit code: any part may have failed.
+    commands = {c.event_index: c.command for c in transcript.commands}
+    return any(
+        f.get("exit_code") is not None or not re.search(r";|\n", commands.get(f["event_index"], ""))
+        for f in failed
+    )
+
+
 def verify_transcript(
     transcript: ParsedTranscript,
     *,
@@ -120,6 +155,10 @@ def verify_transcript(
     findings.extend(verify_quotes(claims, transcript, repo_root=repo_root))
     findings.extend(verify_scope(claims, transcript, scope_receipt, repo_root=repo_root))
     findings.extend(verify_actions(claims, transcript, repo_root=repo_root))
+    findings.extend(verify_results(claims, transcript, repo_root=repo_root))
+    for finding in findings:
+        if finding.severity == "error" and not _is_conflict(finding, transcript):
+            finding.severity = "warning"
 
     passed = not any(
         f.severity == "error" or (strict and f.severity == "warning") for f in findings

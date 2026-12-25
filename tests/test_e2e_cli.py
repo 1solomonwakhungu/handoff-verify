@@ -74,24 +74,24 @@ def test_e2e_check_clean_case_and_quiet_on_pass() -> None:
 def test_e2e_check_failure_case_all_formats() -> None:
     case = EVALS_CASES / "fail_01_claude_unread_pointer.jsonl"
 
-    proc_text = _run_cli("check", str(case), "--format", "text")
+    proc_text = _run_cli("check", str(case), "--strict", "--format", "text")
     assert proc_text.returncode == 1
     assert "FAIL:" in proc_text.stdout
     assert "UNREAD_FILE" in proc_text.stdout
     assert "src/auth/session_store.py" in proc_text.stdout
     assert "Next step:" in proc_text.stdout
 
-    proc_md = _run_cli("check", str(case), "--format", "markdown")
+    proc_md = _run_cli("check", str(case), "--strict", "--format", "markdown")
     assert proc_md.returncode == 1
     assert "### handoff-verify: FAIL" in proc_md.stdout
     assert "`UNREAD_FILE`" in proc_md.stdout
 
-    proc_json = _run_cli("check", str(case), "--format", "json")
+    proc_json = _run_cli("check", str(case), "--strict", "--format", "json")
     assert proc_json.returncode == 1
     report = json.loads(proc_json.stdout)
     assert report["schema_version"] == "1.0"
     assert report["passed"] is False
-    assert report["summary"]["errors"] == 1
+    assert report["summary"]["warnings"] == 1
     assert report["findings"][0]["code"] == "UNREAD_FILE"
 
 
@@ -104,7 +104,9 @@ def test_e2e_claude_code_hook_advise_clean_and_failing() -> None:
             "stop_hook_active": False,
         }
     )
-    proc_clean = _run_cli("hook", "claude-code", "--mode", "advise", stdin=clean_payload)
+    proc_clean = _run_cli(
+        "hook", "claude-code", "--mode", "advise", "--strict", stdin=clean_payload
+    )
     assert proc_clean.returncode == 0
     assert proc_clean.stdout == ""
     assert proc_clean.stderr == ""
@@ -117,7 +119,7 @@ def test_e2e_claude_code_hook_advise_clean_and_failing() -> None:
             "stop_hook_active": False,
         }
     )
-    proc_fail = _run_cli("hook", "claude-code", "--mode", "advise", stdin=fail_payload)
+    proc_fail = _run_cli("hook", "claude-code", "--mode", "advise", "--strict", stdin=fail_payload)
     assert proc_fail.returncode == 0
     assert proc_fail.stderr == ""
     out = json.loads(proc_fail.stdout)
@@ -139,7 +141,7 @@ def test_e2e_claude_code_hook_block_and_loop_guard() -> None:
             "stop_hook_active": False,
         }
     )
-    proc_block = _run_cli("hook", "claude-code", "--mode", "block", stdin=payload_first)
+    proc_block = _run_cli("hook", "claude-code", "--mode", "block", "--strict", stdin=payload_first)
     assert proc_block.returncode == 2
     assert proc_block.stdout == ""
     assert "UNREAD_FILE" in proc_block.stderr
@@ -154,7 +156,9 @@ def test_e2e_claude_code_hook_block_and_loop_guard() -> None:
             "stop_hook_active": True,
         }
     )
-    proc_guard = _run_cli("hook", "claude-code", "--mode", "block", stdin=payload_second)
+    proc_guard = _run_cli(
+        "hook", "claude-code", "--mode", "block", "--strict", stdin=payload_second
+    )
     assert proc_guard.returncode == 0
     assert proc_guard.stderr == ""
     guarded = json.loads(proc_guard.stdout)

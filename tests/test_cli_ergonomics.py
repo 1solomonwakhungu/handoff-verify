@@ -17,7 +17,7 @@ FAILING = str(CASES / "fail_01_claude_unread_pointer.jsonl")
 
 
 def test_json_flag_is_shorthand_for_format_json(capsys: pytest.CaptureFixture[str]) -> None:
-    assert main(["check", FAILING, "--json"]) == 1
+    assert main(["check", FAILING, "--json", "--strict"]) == 1
     report = json.loads(capsys.readouterr().out)
     assert report["passed"] is False
     assert report["findings"][0]["code"] == "UNREAD_FILE"
@@ -27,7 +27,7 @@ def test_json_flag_is_shorthand_for_format_json(capsys: pytest.CaptureFixture[st
 
 
 def test_md_is_accepted_for_markdown(capsys: pytest.CaptureFixture[str]) -> None:
-    assert main(["check", FAILING, "--format", "md"]) == 1
+    assert main(["check", FAILING, "--format", "md", "--strict"]) == 1
     assert capsys.readouterr().out.startswith("### handoff-verify: FAIL")
 
     assert main(["check", FAILING, "--format", "yaml"]) == 2
@@ -88,7 +88,7 @@ def test_latest_picks_newest_session_for_the_current_directory(
     found, _ = find_latest_claude_code_transcript(Path.cwd())
     assert found is not None and found.name == "newer.jsonl"
 
-    assert main(["check", "--latest", "--json"]) == 1
+    assert main(["check", "--latest", "--json", "--strict"]) == 1
     assert json.loads(capsys.readouterr().out)["transcript_path"].endswith("newer.jsonl")
 
 

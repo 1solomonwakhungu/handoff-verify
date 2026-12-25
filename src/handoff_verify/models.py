@@ -139,6 +139,7 @@ class ParsedTranscript(_SerializableMixin):
           unreturned calls as observed evidence).
         - `commands` contains completed shell command executions (`has_result=True`),
           preserving non-zero `exit_code` and `is_error` for command-output verification.
+        - `user_texts` holds what the user wrote, so a value from the request is never flagged.
     """
 
     source_format: str = "unknown"
@@ -152,6 +153,7 @@ class ParsedTranscript(_SerializableMixin):
     commands: list[CommandEvent] = field(default_factory=list)
     paginations: list[PaginationEvent] = field(default_factory=list)
     assistant_messages: list[AssistantMessage] = field(default_factory=list)
+    user_texts: list[str] = field(default_factory=list)
     final_text: str = ""
     malformed_lines: int = 0
     parse_warnings: list[str] = field(default_factory=list)

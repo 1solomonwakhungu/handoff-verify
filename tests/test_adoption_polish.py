@@ -104,7 +104,7 @@ def _final(text: str) -> dict:
 def _codes(tmp_path: Path, records: list[dict]) -> list[tuple[str, str]]:
     path = tmp_path / "session.jsonl"
     path.write_text("\n".join(json.dumps(r) for r in records) + "\n", encoding="utf-8")
-    report = verify_transcript(auto_parse(path))
+    report = verify_transcript(auto_parse(path), strict=True)
     return [(f.severity, f.code) for f in report.findings]
 
 
@@ -162,7 +162,7 @@ def test_redirected_sed_and_tee_readback_ground_pointers_and_quotes(tmp_path: Pa
         *_read("r1", "/tmp/slice.log", "     1→line10\n     2→line11\n     3→line12\n"),
         _final("`src/tax.py:90` handles errors."),
     ]
-    assert ("error", "LINE_OUT_OF_READ_WINDOW") in _codes(tmp_path, oob_redir)
+    assert ("warning", "LINE_OUT_OF_READ_WINDOW") in _codes(tmp_path, oob_redir)
 
     # 6. Redirected file overwritten by explicit Write before Read -> does NOT credit old source
     overwritten_redir = [
@@ -171,7 +171,7 @@ def test_redirected_sed_and_tee_readback_ground_pointers_and_quotes(tmp_path: Pa
         *_read("r1", "/tmp/slice.log", "     1→unrelated\n"),
         _final("`src/tax.py:11` handles errors."),
     ]
-    assert ("error", "UNREAD_FILE") in _codes(tmp_path, overwritten_redir)
+    assert ("warning", "UNREAD_FILE") in _codes(tmp_path, overwritten_redir)
 
     # 7. Shell overwrite (`echo ... > /tmp/slice.log`) invalidates earlier redirect provenance
     shell_overwrite = [
@@ -180,7 +180,7 @@ def test_redirected_sed_and_tee_readback_ground_pointers_and_quotes(tmp_path: Pa
         *_read("r1", "/tmp/slice.log", "     1→unrelated\n"),
         _final("`src/tax.py:11` handles errors."),
     ]
-    assert ("error", "UNREAD_FILE") in _codes(tmp_path, shell_overwrite)
+    assert ("warning", "UNREAD_FILE") in _codes(tmp_path, shell_overwrite)
 
     # 8. Same-command tie (`cmd1 > f; cmd2 > f`): later overwrite wins
     same_cmd_tie = [
@@ -192,7 +192,7 @@ def test_redirected_sed_and_tee_readback_ground_pointers_and_quotes(tmp_path: Pa
         *_read("r1", "/tmp/s.log", "     1→o1\n     2→o2\n     3→o3\n"),
         _final("`src/tax.py:11` handles errors."),
     ]
-    assert ("error", "UNREAD_FILE") in _codes(tmp_path, same_cmd_tie)
+    assert ("warning", "UNREAD_FILE") in _codes(tmp_path, same_cmd_tie)
 
     # 9. Append (`>>`) credits both sources without over-extending single-file line mapping
     appended = [
@@ -212,7 +212,7 @@ def test_redirected_sed_and_tee_readback_ground_pointers_and_quotes(tmp_path: Pa
         *_bash("b2", "tail -5 /tmp/big.log", "line396\nline397\nline398\nline399\nline400\n"),
         _final("`src/big.py:10` initializes the cache."),
     ]
-    assert ("error", "UNREAD_FILE") in _codes(tmp_path, tail_readback)
+    assert ("warning", "UNREAD_FILE") in _codes(tmp_path, tail_readback)
 
     # 11. Compound `sed -n '10,12p' ... > /tmp/s.log && cat /tmp/s.log` stays bounded to 10-12
     compound_cat_oob = [
@@ -223,7 +223,7 @@ def test_redirected_sed_and_tee_readback_ground_pointers_and_quotes(tmp_path: Pa
         ),
         _final("`src/tax.py:300` computes discounts."),
     ]
-    assert ("error", "LINE_OUT_OF_READ_WINDOW") in _codes(tmp_path, compound_cat_oob)
+    assert ("warning", "LINE_OUT_OF_READ_WINDOW") in _codes(tmp_path, compound_cat_oob)
 
 
 # --- 1B: grep -n / rg -n context & adjacent lines ---
@@ -263,7 +263,7 @@ def test_grep_context_flags_and_adjacent_lines(tmp_path: Path) -> None:
         ),
         _final("`src/api/limiter.py:20` sets defaults."),
     ]
-    assert ("error", "UNREAD_FILE") in _codes(tmp_path, rg_ctx_tight)
+    assert ("warning", "UNREAD_FILE") in _codes(tmp_path, rg_ctx_tight)
 
     # Glued `-rnC3`, `--context=3`, hyphen-digit filename `docs/adr-0001-x.md-12-...`, and `| head`
     hyphen_ctx = [
@@ -288,7 +288,7 @@ def test_grep_context_flags_and_adjacent_lines(tmp_path: Path) -> None:
         ),
         _final("`src/api/limiter.py:40` sets retry delay."),
     ]
-    assert ("error", "UNREAD_FILE") in _codes(tmp_path, trunc_ctx)
+    assert ("warning", "UNREAD_FILE") in _codes(tmp_path, trunc_ctx)
 
     # 2. Adjacent line (±2) next to `grep -n` hit passes, while far line still fails
     grep_adj = [
@@ -301,7 +301,7 @@ def test_grep_context_flags_and_adjacent_lines(tmp_path: Path) -> None:
         *_bash("b1", "grep -rn 'MAX_ITEMS' src/", "src/cfg.py:30:MAX_ITEMS = 100\n"),
         _final("`src/cfg.py:150` configures the batch bound."),
     ]
-    assert ("error", "UNREAD_FILE") in _codes(tmp_path, grep_far)
+    assert ("warning", "UNREAD_FILE") in _codes(tmp_path, grep_far)
 
     # 3. Single-file `grep -n` joined with `;` credits bare `42:content` lines
     #    (while ISO dates from `&& date` do not credit bogus year line numbers)
@@ -323,7 +323,7 @@ def test_grep_context_flags_and_adjacent_lines(tmp_path: Path) -> None:
         ),
         _final("`src/client.py:2026` is bogus."),
     ]
-    assert ("error", "UNREAD_FILE") in _codes(tmp_path, compound_date_leak)
+    assert ("warning", "UNREAD_FILE") in _codes(tmp_path, compound_date_leak)
 
 
 # --- 1C: Parent relaying subagent citations under different path spellings ---
@@ -361,7 +361,7 @@ def test_parent_relay_subagent_and_unique_basename_matching(tmp_path: Path) -> N
         ),
         _final("Checked `src/x.py:150` and confirmed it returns 0."),
     ]
-    assert ("error", "UNREAD_FILE") in _codes(tmp_path, doc_launder)
+    assert ("warning", "UNREAD_FILE") in _codes(tmp_path, doc_launder)
 
     # 3. Monorepo ambiguous basename (`src/a/app.py` + `src/b/app.py`) does not false-alarm on
     #    covered lines, while ambiguous suffix (`pkg/app.py`) never falls through to root `app.py`.
@@ -378,7 +378,7 @@ def test_parent_relay_subagent_and_unique_basename_matching(tmp_path: Path) -> N
         *_read("r3", "/repo/app.py", "     1→root1\n     2→root2\n     3→root3\n"),
         _final("`pkg/app.py:3` is a different file."),
     ]
-    assert ("error", "UNREAD_FILE") in _codes(tmp_path, suffix_no_wrong_fallback)
+    assert ("warning", "UNREAD_FILE") in _codes(tmp_path, suffix_no_wrong_fallback)
 
 
 # --- 1D: Negated existence mentions ---
@@ -415,7 +415,7 @@ def test_negated_mentions_ignored_while_passive_unread_still_caught(tmp_path: Pa
         ]
         found = _codes(tmp_path, still_caught)
         assert any(
-            sev == "error" and code in ("UNREAD_FILE", "LINE_OUT_OF_READ_WINDOW")
+            sev == "warning" and code in ("UNREAD_FILE", "LINE_OUT_OF_READ_WINDOW")
             for sev, code in found
         ), f"{fabricated!r} -> {found}"
 
@@ -448,7 +448,7 @@ def test_noncode_absence_phrases_ignored_while_code_usage_caught(tmp_path: Path)
             *_read("r1", "/repo/src/app.py", "     1→def main():\n     2→    return 0\n"),
             _final(claim_text),
         ]
-        assert ("error", "NO_SEARCH_EVIDENCE") in _codes(tmp_path, caught), claim_text
+        assert ("warning", "NO_SEARCH_EVIDENCE") in _codes(tmp_path, caught), claim_text
 
     # Listing-framed "`gh pr list` returned no open PRs" with unread pagination cursor -> caught
     pr_pag_unread = [
@@ -460,7 +460,7 @@ def test_noncode_absence_phrases_ignored_while_code_usage_caught(tmp_path: Path)
         ),
         _final("`gh pr list` returned no open PRs."),
     ]
-    assert ("error", "UNREAD_PAGINATION_CURSOR") in _codes(tmp_path, pr_pag_unread)
+    assert ("warning", "UNREAD_PAGINATION_CURSOR") in _codes(tmp_path, pr_pag_unread)
 
 
 # --- 2: Hook UX (warning-only silence + --include-warnings + fail-open exit 1 + hook race) ---

@@ -344,15 +344,15 @@ export function LandingPage({
               <div className="rounded-[18px] bg-[var(--t-elevated)] border border-[var(--t-border-subtle)] p-4 font-mono text-[12px] leading-[1.65] overflow-x-auto whitespace-pre-wrap">
                 <div className="text-[var(--t-ink-muted)]">
                   $ handoff-verify check
-                  evals/cases/fail_06_claude_truncated_grep.jsonl
+                  evals/cases/fail_06_claude_truncated_grep.jsonl --strict
                 </div>
                 <div className="mt-2 font-medium text-[var(--t-danger)]">
-                  FAIL: 1 finding (1 error; 4 claims checked, 0 files read,
+                  FAIL: 1 finding (1 warning; 4 claims checked, 0 files read,
                   0.7ms)
                 </div>
                 <div className="mt-1.5 text-[var(--t-ink)]">
                   {"  "}
-                  <span className="text-[var(--t-danger)]">[ERROR]</span>{" "}
+                  <span className="text-[var(--t-danger)]">[WARNING]</span>{" "}
                   TRUNCATED_SEARCH_OUTPUT: Claimed `no other matches`, but
                   search output was truncated: Grep#0 (result limit (5)
                   reached).
@@ -582,7 +582,7 @@ export function LandingPage({
           </div>
         </section>
 
-        {/* All 14 Finding Codes Reference */}
+        {/* All 18 Finding Codes Reference */}
         <section id="codes" className="flex flex-col gap-6">
           <div className="flex flex-col xl:flex-row xl:items-end justify-between gap-4">
             <div className="max-w-2xl">
@@ -590,7 +590,7 @@ export function LandingPage({
                 Stable Finding Codes
               </TonalChip>
               <h2 className="t-headline text-[28px] sm:text-[36px] mb-2">
-                All 14 deterministic finding codes
+                All 18 deterministic finding codes
               </h2>
               <p className="t-body text-[15px] text-[var(--t-ink-muted)]">
                 Every finding emits a stable code, severity, extracted claim,
