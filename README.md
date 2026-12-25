@@ -254,22 +254,13 @@ Exit `0` means no error-level findings (warnings may still print unless `--stric
 
 ## How it behaves on real sessions
 
-The bundled eval suite below is a deterministic regression benchmark. As a calibration check, the verifier was also run over 1,571 real Claude Code transcripts from one developer's machine (972 main sessions, 599 subagents; mostly code-review and implementation work):
+The tool raises few errors and catches few false claims. We ran it over 530 real agent runs (Claude Code, Codex and others) from one developer's machine, with private topics removed first and the logs converted to the generic JSONL format:
 
-| Stage | Transcripts with an error-level finding |
-| --- | ---: |
-| As first published to PyPI (`0.1.0`) | 512 / 1,571 (32.6%) |
-| After shell-read & scratch-copy fixes | 343 / 1,571 (21.8%) |
+- **Version `0.2.0` (the latest on PyPI):** AI judges read the log behind every error it raised. Nearly all the errors they could decide were false alarms. No person has checked those labels yet.
+- **The code on `main` (not released yet):** it raises no error on any of the 530 runs. That is why findings that only mean "the transcript does not show this" are now warnings.
+- **Planted false claims:** we rewrote 60 true claims so they were false, for example a push that never happened. The code on `main` flagged none of them, as an error or as a warning.
 
-These counts say how often the tool raised an error, not how often it was right: nobody labelled them. Later labelling of a sample of real sessions showed that nearly all of those errors were false alarms, so findings that only mean "the transcript does not show this" are now warnings.
-
-Earlier follow-up fixes addressed these false-alarm classes:
-
-- shell output redirected to a temp/log file (`> /tmp/x.log`, `| tee ...`) and subsequently read back
-- `grep -n` / `rg -n` context lines (`-C`/`-A`/`-B` `file-line-content`) and lines immediately adjacent to matched hits
-- parent agents relaying `Agent`/`Task` subagent `path:line` ranges under alternate path spellings or unambiguous basenames
-- negated existence mentions (*"`src/app.py:99` does not exist"*, *"there is no `foo.py:42`"*, *"`bar.py` wasn't found"*)
-- non-code absence phrases (*"no usage limit"*, *"no open issue"*, *"no open PRs"*, *"no errors"*, *"no warnings"*, *"no changes"*)
+So a clean report says little about whether a message is true. We have not measured how often the remaining error is right on real runs, because it never fired there.
 
 Remaining caveats to keep in mind:
 
@@ -407,6 +398,8 @@ $ handoff-verify check evals/cases/fail_11_claude_subagent_fabricated.jsonl --st
 
 ### Finding codes
 
+This section describes the code on `main`. In `0.2.0`, the latest release on PyPI, most of these codes are still errors.
+
 There is one `error`: the log records a failed command and the message reports it as a success. A `warning` means the transcript or the repo does not show the claim. On real sessions most warnings are not false claims: the message was giving an example, a plan, or evidence in a form the parser cannot map. Warnings do not fail the check unless you pass `--strict`, and the hook stays silent on them unless you pass `--include-warnings` or `--strict`.
 
 | Code | Severity | Meaning |
@@ -435,15 +428,13 @@ There is one `error`: the log records a failed command and the message reports i
 
 ### Seeded evaluation suite (`handoff-verify eval`)
 
-Measured via `uv run handoff-verify eval --format markdown` on macOS (Apple Silicon / `arm64`, Python 3.13.14) across the bundled 44-case **seeded evaluation suite** (`evals/manifest.json` + `evals/cases/`: 22 clean sessions and 22 planted failures across Claude Code, Codex CLI, and Generic JSONL, including 8 real-session-shaped `real_session` regression fixtures and 12 `actions` / false-positive-guard fixtures covering zero-tool messaging claims, failed tests/edits/emails claimed as passing, unbacked git push/PR/deploy claims, and negated/hypothetical/descriptive prose). Additionally calibrated against 128 local transcript files on disk (106 Claude Code + 22 Codex CLI; 126 non-empty parsed): **0 / 39 action claims** flagged across the **26** transcripts containing action claims (**0 / 126** unmodified transcripts), and **26 / 26 (100.0%)** of those transcripts caught under zero-tool ablation. Because the seeded suite was authored alongside the verifier as a deterministic regression benchmark rather than a held-out production corpus, treat the table below as baseline regression coverage rather than a guarantee on arbitrary real-world phrasings. The suite counts warnings as findings, because it measures detection.
+Measured via `uv run handoff-verify eval --format markdown` on macOS (Apple Silicon / `arm64`, Python 3.13.14) across the bundled 44-case **seeded evaluation suite** (`evals/manifest.json` + `evals/cases/`: 22 clean sessions and 22 planted failures across Claude Code, Codex CLI, and Generic JSONL, including 8 real-session-shaped `real_session` regression fixtures and 12 `actions` / false-positive-guard fixtures covering zero-tool messaging claims, failed tests/edits/emails claimed as passing, unbacked git push/PR/deploy claims, and negated/hypothetical/descriptive prose). The suite was written together with the verifier, so passing it shows that known cases still work. It says nothing about accuracy on real sessions (see [How it behaves on real sessions](#how-it-behaves-on-real-sessions)). The suite counts warnings as findings, because it measures detection.
 
 | Metric | Measured (macOS arm64 / Python 3.13.14) | Target |
 | --- | ---: | ---: |
 | Cases | 44 (22 clean / 22 failures) | — |
-| Precision | **100.0%** (22 TP, 0 FP) | 100.0% |
-| Recall | **100.0%** (22/22) | >= 90.0% |
-| False Positive Rate | **0.0%** (0/22) | 0.0% |
-| Expected Code Match | **100.0%** | 100.0% |
+| Planted failures flagged | 22 of 22 | at least 20 |
+| Clean cases left alone | 22 of 22 | 22 |
 | Median Latency | **0.61 ms** | < 50.0 ms |
 | P95 / Max Latency | **1.26 ms / 1.56 ms** | — |
 
@@ -538,7 +529,7 @@ Supported generic record types: `meta`, `file_read`, `file_edit`, `search`, `com
 
 | Approach | Cost | Latency | Zero-LLM & Deterministic | What It Catches | Honest Limitations | Setup Time |
 | --- | --- | --- | --- | --- | --- | --- |
-| **`handoff-verify`** | `$0` / Free / Open Source (MIT, 0 API tokens) | `0.54 ms` verify (`~53 ms` CLI wall time) | Yes — zero LLM calls, read-only, offline, no API key | Hallucinated `path:line` pointers, out-of-window / stale post-edit reads, altered or misattributed code quotes, unbacked *"no other callers"*, truncated grep, unread pagination cursors, and unbacked/failed action-completion claims (*"message was sent"*, *"all tests passed"*, *"pushed to origin"*) | Does **not** judge code correctness, architecture, or run unit tests; inline scripts slicing files may not map back to exact line numbers | `< 60s` (`uvx handoff-verify check --latest` or `init --write`) |
+| **`handoff-verify`** | `$0` / Free / Open Source (MIT, 0 API tokens) | `0.54 ms` verify (`~53 ms` CLI wall time) | Yes — zero LLM calls, read-only, offline, no API key | Unread `path:line` pointers, out-of-window / stale post-edit reads, altered or misattributed code quotes, unbacked *"no other callers"*, truncated grep, unread pagination cursors, and unbacked/failed action-completion claims (*"message was sent"*, *"all tests passed"*, *"pushed to origin"*) | Does **not** judge code correctness, architecture, or run unit tests; inline scripts slicing files may not map back to exact line numbers | `< 60s` (`uvx handoff-verify check --latest` or `init --write`) |
 | **LLM-as-a-judge / critic subagents** | Per-token API cost on every handoff | Seconds to tens of seconds | No — probabilistic verdicts vary across runs and models | Semantic reasoning gaps, architectural trade-offs, code quality, rubric adherence | Expensive on every Stop hook; can hallucinate or miss `offset`/`limit` boundaries, post-edit line shifts, or `head_limit=5` truncation | Minutes to hours |
 | **Ragas / DeepEval / Braintrust** | OSS SDK + LLM judge API fees (or hosted SaaS tiers) | Seconds per eval batch | Mostly LLM-scored metrics; requires external deps / keys | Offline RAG faithfulness, prompt regression suites, dataset scoring, hosted eval dashboards | Built for dataset/CI evaluation rather than parsing Claude Code or Codex CLI `transcript.jsonl` inside a sub-100ms local Stop hook | 15–60+ minutes |
 | **Manual code review of agent reports** | Human engineering time | Minutes to hours | Human judgment (high nuance, fatigue-prone on line numbers) | Business logic correctness, product intent, maintainability, nuanced edge cases | Tedious and error-prone to verify every `path:line`, quote, and grep truncation flag by hand | Immediate (does not scale) |

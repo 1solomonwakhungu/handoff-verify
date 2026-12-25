@@ -4,6 +4,8 @@
 
 All numbers below come directly from the original `v0.1.1` 32-case eval suite (`uv run handoff-verify eval --format markdown`), local scaling measurements on macOS `arm64` / Python 3.13.14, and the 1,571-transcript calibration check documented in `README.md`.
 
+> **Do not reuse these posts.** The precision and real-session numbers below do not hold up. See [How it behaves on real sessions](../README.md#how-it-behaves-on-real-sessions).
+
 ---
 
 ## Show HN

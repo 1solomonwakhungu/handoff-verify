@@ -38,7 +38,7 @@ import {
   HOOK_GUARANTEES,
   INSTALL_METHODS,
   PYPI_URL,
-  REAL_SESSION_FIXES,
+  REAL_SESSION_RESULTS,
   REPO_URL,
   SCALING_ROWS,
   SIBLING_TOOLS,
@@ -261,15 +261,14 @@ export function LandingPage({
                 <strong className="font-medium text-[var(--t-ink)]">
                   handoff-verify
                 </strong>{" "}
-                is a deterministic transcript verifier that catches hallucinated
+                is a deterministic transcript verifier that checks cited
                 file line numbers (
                 <code className="font-mono text-[0.9em] rounded px-1.5 py-0.5 bg-[var(--t-surface-muted)] text-[var(--t-ink)]">
                   path:line
                 </code>
-                ), altered code quotes, unbacked{" "}
-                <em>&ldquo;no other callers&rdquo;</em> claims, and{" "}
-                <em>&ldquo;I sent the message / all tests passed&rdquo;</em>{" "}
-                action claims with zero tool calls behind them. Run it as a
+                ), code quotes, <em>&ldquo;no other callers&rdquo;</em> claims,
+                and <em>&ldquo;I sent the message / all tests passed&rdquo;</em>{" "}
+                claims against what the agent ran. Run it as a
                 Claude Code Stop hook or CLI to audit subagent handoff reports
                 and Codex CLI transcripts locally — zero LLM calls, zero
                 third-party runtime dependencies, no API key.
@@ -829,22 +828,21 @@ export function LandingPage({
         {/* Server-Rendered Honest Incumbent Comparison */}
         {comparisonSlot}
 
-        {/* Measured Benchmarks & Real-Session Calibration */}
+        {/* Measured Performance & Real-Session Results */}
         <section id="benchmarks" className="flex flex-col gap-6">
           <div className="max-w-2xl">
             <TonalChip tone="blue" className="mb-3">
-              Measured Performance & Calibration
+              Measured Performance & Limits
             </TonalChip>
             <h2 className="t-headline text-[28px] sm:text-[36px] mb-2">
-              Sub-millisecond checks on small transcripts, calibrated on 1,571
-              real sessions
+              Sub-millisecond checks on small transcripts, and what they miss
             </h2>
             <p className="t-body text-[15px] text-[var(--t-ink-muted)]">
               Measured on macOS (<code className="font-mono text-[0.9em]">arm64</code>,
               Python 3.13.14) across the bundled 44-case seeded evaluation suite
               (22 clean / 22 planted failures via{" "}
               <code className="font-mono text-[0.9em]">handoff-verify eval</code>
-              ), synthetic multi-megabyte transcripts, and real-world corpora.
+              ), synthetic multi-megabyte transcripts, and 530 real agent runs.
             </p>
           </div>
 
@@ -927,7 +925,7 @@ export function LandingPage({
               </p>
             </SurfaceTile>
 
-            {/* Real-Session Calibration */}
+            {/* Real-Session Results */}
             <SurfaceTile
               tone="warm"
               bordered
@@ -935,63 +933,34 @@ export function LandingPage({
               className="lg:col-span-5 flex flex-col gap-4"
             >
               <div className="flex flex-wrap items-center justify-between gap-2">
-                <h3 className="t-headline text-[20px]">
-                  Real-session calibration
-                </h3>
+                <h3 className="t-headline text-[20px]">On real sessions</h3>
                 <TonalChip tone="neutral" className="text-[11px]">
-                  1,571 transcripts
+                  530 agent runs
                 </TonalChip>
               </div>
 
               <p className="text-[13.5px] leading-[1.55] text-[var(--t-ink-secondary)]">
-                Run over 1,571 real Claude Code sessions from one developer&apos;s
-                machine (972 main sessions, 599 subagents):
+                Run over 530 real agent runs from one developer&apos;s machine,
+                with private topics removed first and logs converted to the
+                generic JSONL format. A clean report says little
+                about whether a message is true.
               </p>
 
-              <div className="grid grid-cols-2 gap-3">
-                <div className="rounded-[16px] bg-[var(--t-elevated)] border border-[var(--t-border-subtle)] p-3.5">
-                  <div className="text-[11.5px] text-[var(--t-ink-muted)] mb-1">
-                    Initial PyPI 0.1.0
+              <dl className="flex flex-col gap-3">
+                {REAL_SESSION_RESULTS.map((result) => (
+                  <div
+                    key={result.label}
+                    className="rounded-[16px] bg-[var(--t-elevated)] border border-[var(--t-border-subtle)] p-3.5"
+                  >
+                    <dt className="text-[11.5px] text-[var(--t-ink-muted)] mb-1">
+                      {result.label}
+                    </dt>
+                    <dd className="text-[13.5px] leading-[1.5] text-[var(--t-ink)]">
+                      {result.text}
+                    </dd>
                   </div>
-                  <div className="text-[24px] font-medium tracking-[-0.03em] text-[var(--t-ink)] tabular-nums">
-                    32.6%
-                  </div>
-                  <div className="text-[11.5px] font-mono text-[var(--t-ink-muted)]">
-                    512 / 1,571 flagged
-                  </div>
-                </div>
-                <div className="rounded-[16px] bg-[var(--t-elevated)] border border-[var(--t-border-subtle)] p-3.5">
-                  <div className="text-[11.5px] text-[var(--t-ink-muted)] mb-1">
-                    After shell-read &amp; scratch-copy fixes
-                  </div>
-                  <div className="text-[24px] font-medium tracking-[-0.03em] text-[var(--t-success)] tabular-nums">
-                    21.8%
-                  </div>
-                  <div className="text-[11.5px] font-mono text-[var(--t-ink-muted)]">
-                    343 / 1,571 flagged
-                  </div>
-                </div>
-              </div>
-
-              <div className="flex flex-col gap-2 pt-1">
-                <span className="text-[12px] font-medium text-[var(--t-ink)]">
-                  Follow-up false-alarm classes fixed:
-                </span>
-                <ul className="flex flex-col gap-1.5">
-                  {REAL_SESSION_FIXES.map((fix) => (
-                    <li
-                      key={fix}
-                      className="flex items-start gap-2 text-[12.5px] leading-[1.45] text-[var(--t-ink-secondary)]"
-                    >
-                      <Check
-                        className="h-3.5 w-3.5 shrink-0 mt-0.5 text-[var(--t-success)]"
-                        aria-hidden="true"
-                      />
-                      <span>{fix}</span>
-                    </li>
-                  ))}
-                </ul>
-              </div>
+                ))}
+              </dl>
             </SurfaceTile>
           </div>
 

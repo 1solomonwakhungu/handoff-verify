@@ -39,7 +39,7 @@ export const SPEC_TABLE_ROWS: SpecRow[] = [
     category: "Core Purpose",
     specification: "Deterministic transcript verifier",
     details:
-      "Verify AI agent claims, catch hallucinated file line numbers, check verbatim code quotes, audit subagent handoff scope receipts, and flag unbacked or failed action-completion claims ('message was sent', 'all tests passed', 'pushed to origin').",
+      "Compare AI agent claims with the transcript: check cited file line numbers, check verbatim code quotes, audit subagent handoff scope receipts, and flag unbacked or failed action-completion claims ('message was sent', 'all tests passed', 'pushed to origin').",
   },
   {
     category: "Harnesses & Hooks",
@@ -67,10 +67,10 @@ export const SPEC_TABLE_ROWS: SpecRow[] = [
       "Bundled 44-case eval suite on macOS arm64 / Python 3.13.14 (P95 0.99 ms, max 1.51 ms). Linear scaling: 2.44 ms (115 KB), 11.25 ms (1.13 MB), 50.57 ms (5.72 MB, 113.2 MB/s).",
   },
   {
-    category: "Eval & Calibration Coverage",
-    specification: "100.0% precision / recall on 44-case seeded suite",
+    category: "Eval Coverage",
+    specification: "44 of 44 bundled regression cases pass",
     details:
-      "22 TP, 0 FP, 0.0% FPR, 100.0% expected code match across 17 stable finding codes. Calibrated against 1,571 real Claude Code sessions plus 122 non-empty local Claude Code & Codex transcripts (26 action claims across 20 transcripts, 0/122 action findings).",
+      "The cases were written together with the tool, so they do not show accuracy on real sessions. On 530 real agent runs the code on GitHub (not released yet) raised no errors, and it flagged none of 60 planted false claims.",
   },
   {
     category: "Honest Scope Boundary",
@@ -105,7 +105,7 @@ export const COMPARISON_ROWS: ComparisonRow[] = [
     latency: "0.54 ms verify (~53 ms CLI wall time)",
     deterministic: "Yes — Zero LLM calls, read-only, offline, no API key",
     catches:
-      "Hallucinated path:line numbers, out-of-window or stale post-edit reads, altered/misattributed code quotes, unbacked 'no other callers', truncated grep, unread pagination cursors, and unbacked/failed action-completion claims ('message was sent', 'all tests passed', 'pushed to origin')",
+      "Unread path:line numbers, out-of-window or stale post-edit reads, altered/misattributed code quotes, unbacked 'no other callers', truncated grep, unread pagination cursors, and unbacked/failed action-completion claims ('message was sent', 'all tests passed', 'pushed to origin')",
     limitations:
       "Does not judge code correctness, architecture, or run unit tests; inline scripts that slice files may not map back to exact line numbers",
     setup: "< 60 seconds (uvx handoff-verify check --latest or init --write)",
@@ -289,7 +289,7 @@ export const DEMO_SCENARIOS: DemoScenario[] = [
     exitCode: 1,
     formatLabel: "text",
     summary:
-      "Assistant claimed 'The message was sent to Alice' with zero tool calls in transcript.jsonl. Also catches failed tests/edits/emails claimed as passing via ACTION_EXECUTION_FAILED.",
+      "Assistant claimed 'The message was sent to Alice' with zero tool calls in transcript.jsonl. Failed tests/edits/emails claimed as passing are reported via ACTION_EXECUTION_FAILED.",
     command:
       "handoff-verify check evals/cases/fail_17_claude_zero_tool_message_sent.jsonl --strict",
     output: `FAIL: 1 finding (1 warning; 1 claim checked, 0 files read, 0.3ms)
@@ -298,7 +298,7 @@ export const DEMO_SCENARIOS: DemoScenario[] = [
     Evidence: action_type=message_send; total_tool_events=0; matching_executions=0; reason=no tool calls at all in transcript
     Next step: Invoke the messaging/email/webhook tool before claiming the message was sent, or clarify nothing was sent.`,
     highlights: [
-      "Catches zero-tool 'I did it' hallucinations across 14 action categories",
+      "Flags zero-tool 'I did it' claims across 14 action categories",
       "Distinguishes missing calls (UNBACKED_ACTION_CLAIM) from failed runs claimed as passing (ACTION_EXECUTION_FAILED)",
       "Ignores negations ('I did not push'), next steps, fenced examples, and descriptive prose ('The function sends an email')",
     ],
@@ -368,7 +368,7 @@ Scope receipt:
   - **Next step:** Re-read \`src/security/csrf.py\` and verify the exact code before quoting it.`,
     highlights: [
       "Markdown output built for parent agents and PR comments",
-      "Catches both UNREAD_FILE and QUOTE_NOT_FOUND in one pass",
+      "Reports both UNREAD_FILE and QUOTE_NOT_FOUND in one pass",
       "Every finding includes an actionable next step",
     ],
   },
@@ -506,7 +506,7 @@ export const VERIFICATION_PILLARS: VerificationPillar[] = [
     description:
       "Audits sweeping claims like 'no other callers', 'not used anywhere', or 'reviewed all pages' against recorded search and cursor events.",
     checks: [
-      "Catches missing searches and truncated outputs (head_limit, | head, partial reads)",
+      "Flags missing searches and truncated outputs (head_limit, | head, partial reads)",
       "Flags repo-wide claims backed only by subdirectory searches or unacknowledged excluded dirs",
       "Tracks MCP and API tool responses with unread has_more or nextCursor tokens",
     ],
@@ -771,28 +771,28 @@ export const TRANSCRIPT_FORMATS: TranscriptFormatInfo[] = [
 
 export const BENCHMARK_KPIS: KpiMetric[] = [
   {
-    id: "precision",
-    title: "Seeded Precision",
-    value: "100.0%",
-    delta: "22 TP · 0 FP",
-    tone: "mint",
-    subtitle: "Target 100.0% · 44-case suite",
+    id: "eval",
+    title: "Bundled Eval Suite",
+    value: "44 / 44",
+    delta: "regression",
+    tone: "neutral",
+    subtitle: "Cases written together with the tool",
   },
   {
-    id: "recall",
-    title: "Seeded Recall",
-    value: "100.0%",
-    delta: "22 / 22",
-    tone: "mint",
-    subtitle: "Target ≥ 90.0% · 100% code match",
+    id: "codes",
+    title: "Finding Codes",
+    value: "17",
+    delta: "1 error",
+    tone: "neutral",
+    subtitle: "The other 16 are warnings",
   },
   {
-    id: "fpr",
-    title: "False Positive Rate",
-    value: "0.0%",
-    delta: "0 / 22 clean",
-    tone: "mint",
-    subtitle: "Target 0.0% on seeded clean cases",
+    id: "deps",
+    title: "Runtime Dependencies",
+    value: "0",
+    delta: "stdlib only",
+    tone: "neutral",
+    subtitle: "Python 3.11 or newer",
   },
   {
     id: "latency",
@@ -848,12 +848,19 @@ export const SCALING_ROWS: ScalingRow[] = [
   },
 ];
 
-export const REAL_SESSION_FIXES: string[] = [
-  "Shell output redirected to a temp/log file (> /tmp/x.log, | tee ...) and read back",
-  "grep -n / rg -n context lines (-C / -A / -B file-line-content) and adjacent lines",
-  "Parent agents relaying Agent/Task subagent path:line ranges under alternate spellings or unambiguous basenames",
-  "Negated existence mentions (e.g., \"src/app.py:99 does not exist\", \"there is no foo.py:42\")",
-  "Non-code absence phrases (\"no usage limit\", \"no open issue\", \"no open PRs\", \"no errors\", \"no warnings\", \"no changes\")",
+export const REAL_SESSION_RESULTS: { label: string; text: string }[] = [
+  {
+    label: "Version 0.2.0 (on PyPI)",
+    text: "AI judges read the log behind every error it raised. Nearly all the errors they could decide were false alarms. No person has checked those labels yet.",
+  },
+  {
+    label: "Code on GitHub (not released yet)",
+    text: "Raises no error on any of the 530 runs. Findings that only mean 'the transcript does not show this' are now warnings.",
+  },
+  {
+    label: "60 planted false claims",
+    text: "The code on GitHub flagged none of them, as an error or as a warning.",
+  },
 ];
 
 export const FAQ_ITEMS: AccordionItemData[] = [
@@ -867,7 +874,7 @@ export const FAQ_ITEMS: AccordionItemData[] = [
     question:
       "How does handoff-verify compare to LLM-as-a-judge, Ragas, DeepEval, or Braintrust?",
     answer:
-      "LLM-as-a-judge critics and evaluation frameworks like Ragas, DeepEval, and Braintrust are designed for semantic grading, RAG dataset evaluation, and hosted experiment tracking — typically requiring external SDKs, API keys, per-token spend, and seconds per run. handoff-verify is a $0 open-source local CLI and Claude Code Stop hook that deterministically parses transcript.jsonl tool calls in milliseconds to catch mechanical grounding failures (unread path:line citations, altered quotes, truncated greps, unread pagination cursors). They pair well: run handoff-verify first as a free deterministic pre-check before spending tokens on semantic review.",
+      "LLM-as-a-judge critics and evaluation frameworks like Ragas, DeepEval, and Braintrust are designed for semantic grading, RAG dataset evaluation, and hosted experiment tracking — typically requiring external SDKs, API keys, per-token spend, and seconds per run. handoff-verify is a $0 open-source local CLI and Claude Code Stop hook that deterministically parses transcript.jsonl tool calls in milliseconds to flag mechanical grounding gaps (unread path:line citations, altered quotes, truncated greps, unread pagination cursors). They pair well: run handoff-verify first as a free deterministic pre-check before spending tokens on semantic review.",
   },
   {
     question: "Does handoff-verify check whether the code or tests are correct?",

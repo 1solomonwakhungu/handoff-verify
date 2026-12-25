@@ -11,11 +11,11 @@ export const metadata: Metadata = {
     template: "%s — handoff-verify",
   },
   description:
-    "Free, open-source ($0), zero-LLM deterministic transcript verifier to verify AI agent claims, catch hallucinated file line numbers, audit subagent handoffs, and run Claude Code Stop/SubagentStop hooks & Codex CLI transcript auditing.",
+    "Free, open-source ($0), zero-LLM deterministic transcript verifier to check AI agent claims and cited file line numbers, audit subagent handoffs, and run Claude Code Stop/SubagentStop hooks & Codex CLI transcript auditing.",
   keywords: [
     "handoff-verify",
     "verify AI agent claims",
-    "catch hallucinated file line numbers",
+    "check file line numbers",
     "Claude Code Stop hook",
     "SubagentStop",
     "audit subagent handoff",

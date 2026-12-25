@@ -125,7 +125,7 @@ export default function OpenGraphImage() {
 
         <div style={{ display: "flex", gap: "16px", alignItems: "stretch" }}>
           {[
-            { label: "Precision (44-case)", value: "100.0%", bg: "#E6F4EA", accent: "#137333" },
+            { label: "LLM Calls", value: "0", bg: "#E6F4EA", accent: "#137333" },
             { label: "Median Latency", value: "0.58 ms", bg: "#E8F0FE", accent: "#174EA6" },
             { label: "Finding Codes", value: "17 stable", bg: "#F4F2EE", accent: "#3C4043" },
             { label: "Runtime Deps", value: "0 (stdlib)", bg: "#F0F4F9", accent: "#3C4043" },
