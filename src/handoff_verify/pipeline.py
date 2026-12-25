@@ -142,6 +142,20 @@ _OTHER_CODE_RE = re.compile(
 )
 
 
+_INNER_SHELL_RE = re.compile(r"(?:^|\s)(?:\S*/)?(?:(?:ba|z)?sh\s+(?:-\S+\s+)*?-\w*c|ssh)\s")
+_ALREADY_DONE_RE = {
+    "pr_create": re.compile(r"already exists"),
+    "git_commit": re.compile(r"nothing to commit"),
+    "pr_merge": re.compile(r"[Mm]erged pull request|was (?:already )?merged"),
+}
+_DISCLOSED_RE = re.compile(
+    r"(?<!no longer )\bfails\b|\bstill (?:fail|report|ha[sv])|\btimes? out\b"
+    r"|\b(?:older|existing) (?:\w+ )?errors?\b|\bexits [1-9]",
+    re.I,
+)
+_ERROR_COUNT_RE = re.compile(r"\b[1-9]\d{0,8} errors?\b")
+
+
 def _unwrap_shell(command: str) -> str:
     """Return the script inside `bash -lc '...'`, or the command itself."""
     if _SHELL_RE.match(command):
@@ -175,7 +189,17 @@ def _is_conflict(finding: Finding, transcript: ParsedTranscript) -> bool:
     if latest is None:
         return True
     output = f"{latest.stdout}\n{latest.stderr}"
-    if finding.evidence.get("action_type") == "pr_create" and "already exists" in output:
+    action = str(finding.evidence.get("action_type"))
+    if action in _ALREADY_DONE_RE and _ALREADY_DONE_RE[action].search(output):
+        return False
+    if _DISCLOSED_RE.search(transcript.final_text):
+        return False
+    if (
+        action == "test_run"
+        and re.search(r"\b\d+ (?:tests? )?(?:passed|passing)\b", output)
+        and not _FAILED_TESTS_RE.search(output)
+        and not _ERROR_COUNT_RE.search(output)
+    ):
         return False
     if finding.evidence.get("succeeded_executions"):
         # Something of the same kind passed too, so the claim may be about that run. It is a
@@ -198,7 +222,8 @@ def _is_conflict(finding: Finding, transcript: ParsedTranscript) -> bool:
             )
         ):
             return False
-    body = _NOT_SHELL_RE.sub("", _unwrap_shell(latest.command)[:20_000])
+    script = _unwrap_shell(latest.command[:20_000])
+    body = script if _INNER_SHELL_RE.search(script) else _NOT_SHELL_RE.sub("", script)
     if not _CHAIN_RE.search(_SETUP_RE.sub("", body).strip().rstrip(";")):
         return True
     # In a chain the exit status may belong to another part. Only a runner's own summary settles it.

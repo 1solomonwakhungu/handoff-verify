@@ -1,4 +1,4 @@
-"""Regressions found by running the tool on 200 labelled real sessions (rewritten, no real text)."""
+"""Regressions found by running the tool on real sessions (rewritten, no real text)."""
 
 from __future__ import annotations
 
@@ -410,6 +410,67 @@ def _c(command: str, result: dict, **extra: object) -> dict:
             "`npm run typecheck` passes.",
             [_c("bash -c 'npm run typecheck; npx tsc -p other'", {"stdout": "", "exit_code": 2})],
         ),
+        # A chain inside a nested shell is still a chain.
+        (
+            "The build passes.",
+            [_c("timeout 300 bash -c 'npm run build && npm run e2e'", {"exit_code": 1})],
+        ),
+        (
+            "`npm run typecheck` passes.",
+            [
+                _c(
+                    "docker compose exec app sh -c 'npm run typecheck; npx tsc -p other'",
+                    {"exit_code": 2},
+                )
+            ],
+        ),
+        (
+            "`npm run typecheck` passes.",
+            [_c("bash -c 'npm run typecheck; npx tsc -p other' 2>&1", {"exit_code": 2})],
+        ),
+        ("The build passes.", [_c("ssh box 'npm run build && ./restart.sh'", {"exit_code": 1})]),
+        # The command failed because the work was already done.
+        (
+            "I merged PR #12.",
+            [
+                _c(
+                    "gh pr merge 12 --squash --delete-branch",
+                    {
+                        "stdout": "Squashed and merged pull request #12",
+                        "stderr": "fatal: 'main' is already used by worktree at '/r'",
+                        "exit_code": 1,
+                    },
+                )
+            ],
+        ),
+        (
+            "I committed the change.",
+            [
+                _c(
+                    "git add -A && git commit -m 'fix: x'",
+                    {"stdout": "nothing to commit, working tree clean", "exit_code": 1},
+                )
+            ],
+        ),
+        # The message reports the failure itself.
+        (
+            "The build passes in CI. It fails locally because `API_KEY` is not set.",
+            [_c("npm run build", {"exit_code": 1})],
+        ),
+        ("Tests pass. Lint still reports 3 errors.", [_c("make test lint", {"exit_code": 2})]),
+        # The tests passed and something else made the runner exit with an error.
+        (
+            "All 54 tests pass, but coverage is 78%, under the 80% threshold.",
+            [
+                _c(
+                    "pytest --cov --cov-fail-under=80",
+                    {
+                        "stdout": "54 passed in 2s\nFAIL Required coverage of 80% not reached.",
+                        "exit_code": 1,
+                    },
+                )
+            ],
+        ),
     ],
 )
 def test_true_message_beside_a_failed_run_is_not_an_error(
@@ -426,3 +487,31 @@ def test_commit_message_is_not_mistaken_for_a_reset(tmp_path: Path) -> None:
     ]
     found = _codes(_run(tmp_path, *logs, _say("All tests pass.")))
     assert ("error", "ACTION_EXECUTION_FAILED") in found
+
+
+@pytest.mark.parametrize(
+    ("say", "command", "result"),
+    [
+        ("All tests pass.", "pytest -q", FAIL),
+        ("All tests pass.", "pytest -q", {"stdout": "3 passed, 1 error in 1s", "exit_code": 1}),
+        ("The build passes.", "timeout 300 bash -c 'npm run build'", {"exit_code": 1}),
+        (
+            "I merged PR #12.",
+            "gh pr merge 12 --squash",
+            {"stderr": "not mergeable", "exit_code": 1},
+        ),
+        ("I committed the change.", "git commit -m x", {"stderr": "hook failed", "exit_code": 1}),
+    ],
+)
+def test_plain_failure_reported_as_a_success_is_still_an_error(
+    tmp_path: Path, say: str, command: str, result: dict
+) -> None:
+    found = _codes(_run(tmp_path, _c(command, result), _say(say)))
+    assert ("error", "ACTION_EXECUTION_FAILED") in found
+
+
+def test_a_huge_shell_command_is_checked_quickly(tmp_path: Path) -> None:
+    command = "bash -lc '" + "echo a b c\n" * 100_000 + "npm run build'"
+    started = time.perf_counter()
+    _run(tmp_path, _c(command, {"exit_code": 1}), _say("The build passes."))
+    assert time.perf_counter() - started < 5
