@@ -168,7 +168,7 @@ handoff-verify doctor --json
 
 ## Claude Code Hook Integration
 
-Wire `handoff-verify` into Claude Code's `SubagentStop` and `Stop` lifecycle hooks so ungrounded subagent or main-agent handoffs are caught automatically.
+Wire `handoff-verify` into Claude Code's `SubagentStop` and `Stop` lifecycle hooks so a failed command reported as a success is caught automatically. Add `--strict` to act on warnings such as unread pointers and truncated searches too.
 
 ### Print or install `.claude/settings.json`
 
@@ -179,7 +179,7 @@ handoff-verify init
 # Safely create or merge into .claude/settings.json (preserves existing hooks and keys)
 handoff-verify init --write
 
-# Use block mode (exit 2 on findings) or a custom wrapper command (e.g. uvx)
+# Use block mode (exit 2 on errors) or a custom wrapper command (e.g. uvx)
 handoff-verify init --write --mode block
 handoff-verify init --write --command "uvx handoff-verify"
 

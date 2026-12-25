@@ -268,7 +268,13 @@ def test_failure_of_another_command_is_not_an_error(
             "I committed the change.",
             "git commit -m \"$(cat <<'EOF'\nfix: don't x\n\nWhy.\nEOF\n)\"",
         ),
+        ("I committed the change.", 'git commit -m "$(cat <<\'EOF\'\nfix: 5\\" disk\nEOF\n)"'),
+        ("I committed the change.", "git add -A && git commit -m 'fix: a; b'"),
         ("Lint passes.", "npx eslint src \\\n  --max-warnings 0"),
+        ("The build passes.", "# Build the site\nnpm run build"),
+        ("The build passes.", ". .venv/bin/activate && make build"),
+        ("The build passes.", "pushd web && npm run build;"),
+        ("The build passes.", "/bin/zsh -lc 'npm run build'"),
     ],
 )
 def test_text_inside_one_command_is_not_a_chain(tmp_path: Path, say: str, command: str) -> None:
@@ -317,3 +323,97 @@ def test_line_that_was_read_before_the_file_shrank_is_only_a_warning(tmp_path: P
     say = _say("The bug was at `a.py:40` before the refactor.")
     found = _run(tmp_path, _read("a.py", "x\n" * 60, 60), say, repo_root=tmp_path)
     assert [f.severity for f in found if f.code == "LINE_OUT_OF_BOUNDS"] == ["warning"]
+
+
+PASS = {"stdout": "3 passed in 1s", "exit_code": 0}
+FAIL = {"stdout": "1 failed, 2 passed in 1s", "exit_code": 1}
+REVERT = {
+    "type": "file_edit",
+    "file_path": "a.py",
+    "operation": "edit",
+    "old_text": "a",
+    "new_text": "b",
+}
+
+
+def _c(command: str, result: dict, **extra: object) -> dict:
+    return {"type": "command", "command": command, **result, **extra}
+
+
+@pytest.mark.parametrize(
+    ("say", "records"),
+    [
+        (
+            "The `api` build passes. The `web` build fails on a missing env var.",
+            [
+                _c("npm run build", PASS, cwd="/r/api"),
+                _c("npm run build", {"stdout": "", "exit_code": 1}, cwd="/r/web"),
+            ],
+        ),
+        (
+            "All tests pass. The new test fails without the fix.",
+            [_c("pytest -q", PASS), REVERT, _c("pytest -q", FAIL), REVERT],
+        ),
+        (
+            "All tests pass. The new test fails without the fix.",
+            [_c("pytest -q", PASS), _c("git apply -R fix.patch", PASS), _c("pytest -q", FAIL)],
+        ),
+        (
+            "The PR is open: https://github.com/o/r/pull/12",
+            [
+                _c(
+                    "gh pr create --fill",
+                    {"stdout": "a pull request already exists", "exit_code": 1},
+                )
+            ],
+        ),
+        (
+            "All tests pass.",
+            [
+                _c(
+                    "pytest -q; python fix.py && pytest -q",
+                    {"stdout": "1 failed, 2 passed in 1s\n3 passed in 1s", "exit_code": 0},
+                )
+            ],
+        ),
+        (
+            "All tests pass.",
+            [
+                _c(
+                    '/bin/zsh -lc "make test; sed -i s/1/2/ a.py; make test; make lint"',
+                    {
+                        "stdout": "FAILED (failures=1)\nRan 2 tests\n\nOK\nno shoplint",
+                        "exit_code": 2,
+                    },
+                )
+            ],
+        ),
+        (
+            "Committed locally.",
+            [
+                _c(
+                    'bash -lc "make test"\' && git commit -m "it works" && git push\'',
+                    {"stdout": "[main 1a2b3c4] it works\\n ! [remote rejected]", "exit_code": 1},
+                )
+            ],
+        ),
+        (
+            "`npm run typecheck` passes.",
+            [_c("bash -c 'npm run typecheck; npx tsc -p other'", {"stdout": "", "exit_code": 2})],
+        ),
+    ],
+)
+def test_true_message_beside_a_failed_run_is_not_an_error(
+    tmp_path: Path, say: str, records: list[dict]
+) -> None:
+    assert "error" not in {f.severity for f in _run(tmp_path, *records, _say(say))}
+
+
+def test_commit_message_is_not_mistaken_for_a_reset(tmp_path: Path) -> None:
+    logs = [
+        _c("pytest -q", PASS),
+        _c('git commit -m "reset the counter"', PASS),
+        _c("pytest -q", FAIL),
+    ]
+    found = _codes(_run(tmp_path, *logs, _say("All tests pass.")))
+    assert ("error", "ACTION_EXECUTION_FAILED") in found

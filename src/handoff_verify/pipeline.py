@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import contextlib
 import re
+import shlex
 import time
 from pathlib import Path
 
@@ -117,14 +119,47 @@ def build_scope_receipt(transcript: ParsedTranscript) -> ScopeReceipt:
 
 
 # `cd repo && pytest` is one command. `pytest; ruff check .` is two.
-_SETUP_RE = re.compile(r"^\s*(?:(?:cd|export|source|set)\b[^;&|\n]*(?:&&|;|\n)\s*)+")
+_SETUP_RE = re.compile(
+    r"^\s*(?:(?:#[^\n]*\n|(?:(?:cd|pushd|export|source|set|\.)\s|git add\b)[^;&|\n]*"
+    r"(?:&&|;|\n))\s*)+"
+)
 _CHAIN_RE = re.compile(r";|\n|&&|\|\|")
+_SHELL_RE = re.compile(r"^\s*(?:\S*/)?(?:ba|z)?sh\s+-l?c\s")
 # Separators inside a commit message, a heredoc or after a line continuation do not chain commands.
 _NOT_SHELL_RE = re.compile(
-    r"<<-?\s*(['\"]?)(\w+)\1.*?^\s*\2\b|\\\n|'[^']*'|\"(?:\\.|[^\"\\])*\"", re.S | re.M
+    r"(?:\"\$\(\s*cat\s+)?<<-?\s*(['\"]?)(\w+)\1.*?^[ \t]*\2\b(?:\s*\)\")?"
+    r"|\\\n|'[^']*'|\"(?:\\.|[^\"\\])*\"",
+    re.S | re.M,
 )
-_FAILED_TESTS_RE = re.compile(r"(?<![\w.])[1-9]\d{0,8}\s+(?:tests?\s+)?(?:failed|failing)\b", re.I)
-_OTHER_CODE_RE = re.compile(r"\bgit\b.*\b(?:stash|checkout|switch|restore|revert|reset|worktree)\b")
+_FAILED_TESTS_RE = re.compile(
+    r"(?<![\w.])[1-9]\d{0,8}\s+(?:tests?\s+)?(?:failed|failing)\b|\bFAILED\b"
+)
+_PASSED_TESTS_RE = re.compile(r"(?<![\w.])\d{1,9}\s+(?:tests?\s+)?(?:passed|passing)\b|^OK\b")
+# The code or the folder changed, so a later failure says nothing about the earlier pass.
+_OTHER_CODE_RE = re.compile(
+    r"\bgit(?: -\S+(?: \S+)?)? (?:stash|checkout|switch|restore|revert|reset|worktree|apply)\b"
+    r"|\bgit show\b[^\n]{0,300}>|^\s*(?:cd|pushd|popd)\b[^;&|\n]*$"
+)
+
+
+def _unwrap_shell(command: str) -> str:
+    """Return the script inside `bash -lc '...'`, or the command itself."""
+    if _SHELL_RE.match(command):
+        with contextlib.suppress(ValueError):
+            words = shlex.split(command)
+            if len(words) == 3:
+                return words[2]
+    return command
+
+
+def _last_test_summary_failed(output: str) -> bool:
+    """True if the last runner summary in the output reports failed tests."""
+    for line in reversed(output.splitlines()):
+        if _FAILED_TESTS_RE.search(line):
+            return True
+        if _PASSED_TESTS_RE.search(line):
+            return False
+    return False
 
 
 def _is_conflict(finding: Finding, transcript: ParsedTranscript) -> bool:
@@ -139,6 +174,9 @@ def _is_conflict(finding: Finding, transcript: ParsedTranscript) -> bool:
     latest = commands[-1]
     if latest is None:
         return True
+    output = f"{latest.stdout}\n{latest.stderr}"
+    if finding.evidence.get("action_type") == "pr_create" and "already exists" in output:
+        return False
     if finding.evidence.get("succeeded_executions"):
         # Something of the same kind passed too, so the claim may be about that run. It is a
         # conflict only if the same command passed first and failed last on the same code.
@@ -146,20 +184,25 @@ def _is_conflict(finding: Finding, transcript: ParsedTranscript) -> bool:
         same = [
             c.event_index
             for c in transcript.commands
-            if c.command.strip() == latest.command.strip() and c.event_index not in failed_at
+            if c.command.strip() == latest.command.strip()
+            and c.cwd == latest.cwd
+            and c.event_index not in failed_at
         ]
-        if not same or any(
-            max(same) < c.event_index <= latest.event_index and _OTHER_CODE_RE.search(c.command)
-            for c in transcript.commands
+        if (
+            not same
+            or any(e.event_index > latest.event_index for e in transcript.file_edits)
+            or any(
+                max(same) < c.event_index <= latest.event_index
+                and _OTHER_CODE_RE.search(c.command[:4000])
+                for c in transcript.commands
+            )
         ):
             return False
-    if not _CHAIN_RE.search(_SETUP_RE.sub("", _NOT_SHELL_RE.sub("", latest.command).strip())):
+    body = _NOT_SHELL_RE.sub("", _unwrap_shell(latest.command)[:20_000])
+    if not _CHAIN_RE.search(_SETUP_RE.sub("", body).strip().rstrip(";")):
         return True
     # In a chain the exit status may belong to another part. Only a runner's own summary settles it.
-    output = f"{latest.stdout}\n{latest.stderr}"
-    return finding.evidence.get("action_type") == "test_run" and bool(
-        _FAILED_TESTS_RE.search(output)
-    )
+    return finding.evidence.get("action_type") == "test_run" and _last_test_summary_failed(output)
 
 
 def verify_transcript(

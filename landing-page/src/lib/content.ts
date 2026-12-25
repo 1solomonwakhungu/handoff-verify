@@ -171,7 +171,7 @@ export const COMPARISON_DEEP_DIVES: ComparisonDeepDive[] = [
     whenToUseAlternative:
       "Choose an LLM critic when you need judgment on architecture, security reasoning, edge-case coverage, or whether a proposed fix actually solves the product requirement.",
     howTheyPair:
-      "Wire handoff-verify into Claude Code Stop / SubagentStop hooks first at $0 and ~57 ms. Fix hallucinated path:line citations and truncated greps before paying tokens for a critic model to review the handoff.",
+      "Wire handoff-verify into Claude Code Stop / SubagentStop hooks with --strict first at $0 and ~57 ms. Fix hallucinated path:line citations and truncated greps before paying tokens for a critic model to review the handoff.",
   },
   {
     alternative: "vs. Ragas, DeepEval & Braintrust",
