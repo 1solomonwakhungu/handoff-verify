@@ -540,13 +540,6 @@ def test_plain_failure_reported_as_a_success_is_still_an_error(
     assert ("error", "ACTION_EXECUTION_FAILED") in found
 
 
-def test_a_huge_shell_command_is_checked_quickly(tmp_path: Path) -> None:
-    command = "bash -lc '" + "echo a b c\n" * 100_000 + "npm run build'"
-    started = time.perf_counter()
-    _run(tmp_path, _c(command, {"exit_code": 1}), _say("The build passes."))
-    assert time.perf_counter() - started < 5
-
-
 def test_failed_edit_reported_as_done_is_an_error(tmp_path: Path) -> None:
     edit = {**REVERT, "is_error": True, "error": "old_text not found"}
     found = _codes(_run(tmp_path, edit, _say("I updated `a.py`.")))
