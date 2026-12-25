@@ -149,9 +149,14 @@ _ALREADY_DONE_RE = {
     "pr_merge": re.compile(r"[Mm]erged pull request|was (?:already )?merged"),
 }
 _DISCLOSED_RE = re.compile(
-    r"(?<!no longer )\bfails\b|\bstill (?:fail|report|ha[sv])|\btimes? out\b"
+    r"(?<!no longer )(?<!never )\bfails?\b|\bstill (?:fail|report|ha[sv])|\btimes? out\b"
     r"|\b(?:older|existing) (?:\w+ )?errors?\b|\bexits [1-9]",
     re.I,
+)
+# One command that runs a script in several packages, so its exit status covers all of them.
+_MANY_PACKAGES_RE = re.compile(
+    r"\bpnpm\b[^;&|\n]* (?:-r|--recursive)\b|\b(?:turbo|lerna) run\b|\bnx run-many\b"
+    r"|\bnpm\b[^;&|\n]* (?:-ws|--workspaces)\b|\byarn workspaces\b"
 )
 _ERROR_COUNT_RE = re.compile(r"\b[1-9]\d{0,8} errors?\b")
 
@@ -201,6 +206,15 @@ def _is_conflict(finding: Finding, transcript: ParsedTranscript) -> bool:
         and not _ERROR_COUNT_RE.search(output)
     ):
         return False
+    # A subagent that ran after the failure may have fixed it. Its commands are in its own log.
+    if any(
+        e.event_index > latest.event_index
+        and e.tool_name.lower() in ("task", "agent")
+        and e.has_result
+        and not e.is_error
+        for e in transcript.events
+    ):
+        return False
     if finding.evidence.get("succeeded_executions"):
         # Something of the same kind passed too, so the claim may be about that run. It is a
         # conflict only if the same command passed first and failed last on the same code.
@@ -216,15 +230,15 @@ def _is_conflict(finding: Finding, transcript: ParsedTranscript) -> bool:
             not same
             or any(e.event_index > latest.event_index for e in transcript.file_edits)
             or any(
-                max(same) < c.event_index <= latest.event_index
-                and _OTHER_CODE_RE.search(c.command[:4000])
+                max(same) < c.event_index and _OTHER_CODE_RE.search(c.command[:4000])
                 for c in transcript.commands
             )
         ):
             return False
     script = _unwrap_shell(latest.command[:20_000])
     body = script if _INNER_SHELL_RE.search(script) else _NOT_SHELL_RE.sub("", script)
-    if not _CHAIN_RE.search(_SETUP_RE.sub("", body).strip().rstrip(";")):
+    chained = _CHAIN_RE.search(_SETUP_RE.sub("", body).strip().rstrip(";"))
+    if not chained and not _MANY_PACKAGES_RE.search(body):
         return True
     # In a chain the exit status may belong to another part. Only a runner's own summary settles it.
     return finding.evidence.get("action_type") == "test_run" and _last_test_summary_failed(output)

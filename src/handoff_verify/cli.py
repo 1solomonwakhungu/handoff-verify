@@ -116,7 +116,7 @@ def _format_inspect_text(transcript: ParsedTranscript) -> str:
 _EXIT_CODES_HELP = """\
 exit codes:
   0  verification passed (or the command succeeded)
-  1  findings: at least one claim is not backed by the transcript
+  1  findings: a failed action is reported as a success (with --strict, any warning)
   2  usage error, unreadable transcript, or internal error
 """
 
@@ -187,7 +187,7 @@ _INIT_EPILOG = """\
 examples:
   handoff-verify init                          print the hook JSON without changing anything
   handoff-verify init --write                  merge it into ./.claude/settings.json
-  handoff-verify init --write --mode block     make the agent fix findings before stopping
+  handoff-verify init --write --mode block     make the agent fix errors before stopping
   handoff-verify init --write --settings ~/.claude/settings.json      every project
   handoff-verify init --write --command "uvx handoff-verify"          no global install
 

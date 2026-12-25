@@ -8,6 +8,7 @@ from pathlib import Path
 
 import pytest
 
+from handoff_verify.cli import main
 from handoff_verify.models import Finding
 from handoff_verify.parsers import auto_parse
 from handoff_verify.pipeline import CONFLICT_CODES, verify_transcript
@@ -391,7 +392,7 @@ def _c(command: str, result: dict, **extra: object) -> dict:
                 _c(
                     '/bin/zsh -lc "make test; sed -i s/1/2/ a.py; make test; make lint"',
                     {
-                        "stdout": "FAILED (failures=1)\nRan 2 tests\n\nOK\nno shoplint",
+                        "stdout": "FAILED (failures=1)\nRan 2 tests\n\nOK\nno linter",
                         "exit_code": 2,
                     },
                 )
@@ -458,6 +459,34 @@ def _c(command: str, result: dict, **extra: object) -> dict:
             [_c("npm run build", {"exit_code": 1})],
         ),
         ("Tests pass. Lint still reports 3 errors.", [_c("make test lint", {"exit_code": 2})]),
+        (
+            "The `api` tests pass. The `web` tests fail with 2 failures.",
+            [_c("pnpm test", {"stdout": "api: 5 passed\nweb: 2 failed", "exit_code": 1})],
+        ),
+        # One command, several packages.
+        (
+            "The api build succeeds. The web build has a type error.",
+            [_c("pnpm -r build", {"stdout": "web: error TS2322", "exit_code": 1})],
+        ),
+        # The failing state was undone after the failed run.
+        (
+            "All tests pass. I broke the parser to see the test go red, then restored it.",
+            [
+                _c("pytest -q", PASS),
+                REVERT,
+                _c("pytest -q", FAIL),
+                _c("git checkout -- a.py", PASS),
+            ],
+        ),
+        # A subagent finished the job after the failed run.
+        (
+            "The subagent fixed the parser and reran the suite. All tests pass.",
+            [
+                _c("pytest -q", FAIL),
+                {"type": "tool_call", "id": "t1", "name": "Task", "input": {"prompt": "fix it"}},
+                {"type": "tool_result", "id": "t1", "content": "Fixed. 5 passed in 0.4s"},
+            ],
+        ),
         # The tests passed and something else made the runner exit with an error.
         (
             "All 54 tests pass, but coverage is 78%, under the 80% threshold.",
@@ -494,6 +523,7 @@ def test_commit_message_is_not_mistaken_for_a_reset(tmp_path: Path) -> None:
     [
         ("All tests pass.", "pytest -q", FAIL),
         ("All tests pass.", "pytest -q", {"stdout": "3 passed, 1 error in 1s", "exit_code": 1}),
+        ("All tests pass.", "ruff check . && pytest -q", FAIL),
         ("The build passes.", "timeout 300 bash -c 'npm run build'", {"exit_code": 1}),
         (
             "I merged PR #12.",
@@ -515,3 +545,16 @@ def test_a_huge_shell_command_is_checked_quickly(tmp_path: Path) -> None:
     started = time.perf_counter()
     _run(tmp_path, _c(command, {"exit_code": 1}), _say("The build passes."))
     assert time.perf_counter() - started < 5
+
+
+def test_failed_edit_reported_as_done_is_an_error(tmp_path: Path) -> None:
+    edit = {**REVERT, "is_error": True, "error": "old_text not found"}
+    found = _codes(_run(tmp_path, edit, _say("I updated `a.py`.")))
+    assert ("error", "ACTION_EXECUTION_FAILED") in found
+
+
+def test_warnings_alone_exit_zero_unless_strict(tmp_path: Path) -> None:
+    path = tmp_path / "run.jsonl"
+    path.write_text(json.dumps(_say("The message was sent to Alice.")) + "\n", encoding="utf-8")
+    assert main(["check", str(path)]) == 0
+    assert main(["check", str(path), "--strict"]) == 1
