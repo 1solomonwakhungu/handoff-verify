@@ -739,13 +739,53 @@ def test_doctor_and_init_handle_ephemeral_uvx_environment(
     hook_cmd = saved["hooks"]["Stop"][0]["hooks"][0]["command"]
     assert hook_cmd.startswith("uvx handoff-verify hook claude-code")
 
-    # 3. doctor now reports claude_hooks OK because uvx is on persistent PATH
+    # 3. doctor now reports READY with no repeat advice because hooks run through uvx on PATH
     assert main(["doctor", "--json"]) == 0
     after = json.loads(capsys.readouterr().out)
     after_checks = {c["name"]: c for c in after["checks"]}
+    assert after["status"] == "ok"
+    assert after["healthy"] is True
+    assert after["next_steps"] == []
+    assert after_checks["binary_on_path"]["status"] == "ok"
     assert after_checks["claude_hooks"]["status"] == "ok"
 
-    # 4. A bare `handoff-verify` hook in settings.json is flagged as an ERROR under uvx
+    assert main(["doctor"]) == 0
+    ready_text = capsys.readouterr().out
+    assert "READY" in ready_text
+    assert "NEEDS SETUP" not in ready_text
+    assert "Next steps:" not in ready_text
+
+    # 3b. pipx-configured hooks with pipx on PATH also report READY with no repeat advice
+    pipx_bin = persistent_bin / "pipx"
+    pipx_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    pipx_bin.chmod(0o755)
+    pipx_cmd = "pipx run handoff-verify hook claude-code --mode advise"
+    settings.write_text(
+        json.dumps(
+            {
+                "hooks": {
+                    "SubagentStop": [{"hooks": [{"type": "command", "command": pipx_cmd}]}],
+                    "Stop": [{"hooks": [{"type": "command", "command": pipx_cmd}]}],
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert main(["doctor", "--json"]) == 0
+    pipx_after = json.loads(capsys.readouterr().out)
+    assert pipx_after["status"] == "ok"
+    assert pipx_after["healthy"] is True
+    assert pipx_after["next_steps"] == []
+
+    # 3c. If pipx is removed from PATH, pipx hooks are flagged as an error and binary_on_path warns
+    pipx_bin.unlink()
+    assert main(["doctor", "--json"]) == 1
+    missing_pipx = json.loads(capsys.readouterr().out)
+    missing_pipx_checks = {c["name"]: c for c in missing_pipx["checks"]}
+    assert missing_pipx_checks["binary_on_path"]["status"] == "warn"
+    assert missing_pipx_checks["claude_hooks"]["status"] == "error"
+
+    # 4. A bare `handoff-verify` hook in settings.json still warns on binary_on_path and errors
     settings.write_text(
         json.dumps(
             {
@@ -762,6 +802,12 @@ def test_doctor_and_init_handle_ephemeral_uvx_environment(
         ),
         encoding="utf-8",
     )
+    assert main(["doctor", "--json"]) == 1
+    bare_data = json.loads(capsys.readouterr().out)
+    bare_checks = {c["name"]: c for c in bare_data["checks"]}
+    assert bare_checks["binary_on_path"]["status"] == "warn"
+    assert bare_checks["claude_hooks"]["status"] == "error"
+
     assert main(["doctor"]) == 1
     assert "not on PATH" in capsys.readouterr().out
 

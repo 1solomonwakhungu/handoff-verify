@@ -21,6 +21,7 @@ _ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=.*$")
 _SHELL_BUILTINS = frozenset({"cd", "export", "env", "exec", "command", "builtin", "set", "unset"})
 _SHELL_OPS = frozenset({"&&", "||", ";", "|", "|&", "&"})
 _EPHEMERAL_ENV_MARKERS = frozenset({"archive-v0", "environments-v2"})
+_LAUNCHER_EXECUTABLES = frozenset({"uvx", "pipx"})
 
 
 def is_ephemeral_tool_path(path: Path) -> bool:
@@ -148,6 +149,50 @@ def _extract_hook_executable(command: str) -> str | None:
 def _is_hv_hook_entry(command: str) -> bool:
     low = command.lower()
     return "handoff-verify" in low or "handoff_verify" in low
+
+
+def _resolve_hook_executable(exe: str, settings_path: Path) -> str | None:
+    """Resolve a hook executable to an existing file path, or None if unavailable."""
+    if not exe or "$" in exe:
+        return None
+    exe_path = Path(exe).expanduser()
+    if exe_path.is_absolute():
+        return str(exe_path) if exe_path.is_file() else None
+    if "/" in exe or "\\" in exe:
+        project_base = (
+            settings_path.parent.parent
+            if settings_path.parent.name == ".claude"
+            else settings_path.parent
+        )
+        for base in (project_base / exe_path, exe_path):
+            if base.is_file():
+                return str(base)
+        return None
+    return find_on_path(exe)
+
+
+def _configured_launcher(inspected: list[dict[str, Any]]) -> tuple[str, str] | None:
+    """Return ``(launcher_name, resolved_path)`` if every configured hook runs via uvx/pipx."""
+    found: list[tuple[str, str]] = []
+    for item in inspected:
+        if item["exists"] and item["valid_json"] is False:
+            return None
+        if item["missing_executables"]:
+            return None
+        settings_path = Path(item["path"])
+        for cmds in item["commands"].values():
+            for cmd_str in cmds:
+                exe = _extract_hook_executable(cmd_str)
+                if not exe:
+                    return None
+                base = Path(exe).name.lower().removesuffix(".exe")
+                if base not in _LAUNCHER_EXECUTABLES:
+                    return None
+                resolved = _resolve_hook_executable(exe, settings_path)
+                if resolved is None:
+                    return None
+                found.append((base, resolved))
+    return found[0] if found else None
 
 
 def _inspect_settings_file(path: Path) -> dict[str, Any]:
@@ -343,9 +388,28 @@ def run_doctor(
         )
         next_steps.append("Install Python 3.11+ (e.g. `uv python install 3.13`).")
 
-    # 2. Binary on PATH check (ignore ephemeral uvx cache folders)
+    # 2 & 3. Inspect Claude Code hooks before finalizing binary_on_path so valid uvx/pipx
+    # hook setups are not flagged as NEEDS SETUP when handoff-verify is not installed globally.
     resolved_bin = find_on_path("handoff-verify")
     ephemeral_bin = None if resolved_bin else find_on_path("handoff-verify", include_ephemeral=True)
+
+    candidate_settings: list[Path] = []
+    if settings_path is not None:
+        candidate_settings.append(settings_path.expanduser())
+    else:
+        candidate_settings.extend(_find_project_settings_files(effective_cwd))
+        for cfg_dir in _claude_config_dirs():
+            for name in ("settings.json", "settings.local.json"):
+                user_settings = cfg_dir / name
+                if (
+                    name == "settings.json" or user_settings.is_file()
+                ) and user_settings not in candidate_settings:
+                    candidate_settings.append(user_settings)
+
+    inspected = [_inspect_settings_file(p) for p in candidate_settings]
+    plugin_path = _detect_claude_plugin(_claude_config_dirs()) if settings_path is None else None
+    hook_launcher = None if resolved_bin else _configured_launcher(inspected)
+
     if resolved_bin:
         checks.append(
             DoctorCheck(
@@ -353,6 +417,27 @@ def run_doctor(
                 status="ok",
                 summary=f"`handoff-verify` found on PATH at {resolved_bin}",
                 details={"found": True, "path": resolved_bin},
+            )
+        )
+    elif hook_launcher is not None:
+        launcher_name, launcher_path = hook_launcher
+        details: dict[str, Any] = {
+            "found": False,
+            "path": None,
+            "launcher": launcher_name,
+            "launcher_path": launcher_path,
+        }
+        if ephemeral_bin:
+            details["ephemeral_path"] = ephemeral_bin
+        checks.append(
+            DoctorCheck(
+                name="binary_on_path",
+                status="ok",
+                summary=(
+                    f"Configured hooks invoke `handoff-verify` via `{launcher_name}` "
+                    f"({launcher_path})"
+                ),
+                details=details,
             )
         )
     elif ephemeral_bin:
@@ -385,23 +470,6 @@ def run_doctor(
             "Install `handoff-verify` onto PATH (`uv tool install handoff-verify`, or "
             "`uv tool install .` from a local clone) so Claude Code hooks can invoke it."
         )
-
-    # 3. Claude Code hook configuration check
-    candidate_settings: list[Path] = []
-    if settings_path is not None:
-        candidate_settings.append(settings_path.expanduser())
-    else:
-        candidate_settings.extend(_find_project_settings_files(effective_cwd))
-        for cfg_dir in _claude_config_dirs():
-            for name in ("settings.json", "settings.local.json"):
-                user_settings = cfg_dir / name
-                if (
-                    name == "settings.json" or user_settings.is_file()
-                ) and user_settings not in candidate_settings:
-                    candidate_settings.append(user_settings)
-
-    inspected = [_inspect_settings_file(p) for p in candidate_settings]
-    plugin_path = _detect_claude_plugin(_claude_config_dirs()) if settings_path is None else None
 
     malformed = [item for item in inspected if item["exists"] and item["valid_json"] is False]
     missing_execs = [
