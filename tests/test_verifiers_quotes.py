@@ -370,3 +370,97 @@ def test_fenced_test_output_under_heading_not_attributed_to_earlier_file() -> No
         assert [f.code for f in mis_findings] == ["QUOTE_MISMATCH"]
         assert mis_findings[0].evidence["claimed_file"] == "calc.py"
         assert mis_findings[0].evidence["observed_in_file"] == "test_calc.py"
+
+
+def test_command_printed_source_cannot_omit_code_lines() -> None:
+    from handoff_verify.pipeline import verify_transcript
+
+    pay_source = (
+        "def pay(user, amount):\n"
+        "    if not user.verified:\n"
+        "        raise PermissionError(user)\n"
+        "    charge(user, amount)\n"
+        "    return True\n"
+    )
+    final_text = (
+        "From `pay.py:1-5`:\n\n"
+        "```python\n"
+        "def pay(user, amount):\n"
+        "    charge(user, amount)\n"
+        "    return True\n"
+        "```\n"
+    )
+    for cmd in ("cat pay.py", "git show HEAD:pay.py | sed -n 1,40p"):
+        tr = _make_transcript(
+            final_text,
+            commands=[
+                CommandEvent(
+                    event_index=0,
+                    tool_name="Bash",
+                    command=cmd,
+                    stdout=pay_source,
+                    exit_code=0,
+                )
+            ],
+        )
+        quote_findings = verify_quotes(extract_claims(tr), tr)
+        assert [f.code for f in quote_findings] == ["QUOTE_NOT_FOUND"], f"for {cmd!r}"
+        report = verify_transcript(tr, strict=True)
+        assert report.passed is False
+        assert "QUOTE_NOT_FOUND" in [f.code for f in report.findings], f"for {cmd!r}"
+
+    # Verbatim quote from git show pipeline still passes quote verification
+    full_quote = f"From `pay.py:1-5`:\n\n```python\n{pay_source}```\n"
+    tr_ok = _make_transcript(
+        full_quote,
+        commands=[
+            CommandEvent(
+                event_index=0,
+                tool_name="Bash",
+                command="git show HEAD:pay.py | sed -n 1,40p",
+                stdout=pay_source,
+                exit_code=0,
+            )
+        ],
+    )
+    assert verify_quotes(extract_claims(tr_ok), tr_ok) == []
+
+    # Test output omitting only a separator line still passes even if command names the file
+    unittest_actual = (
+        "test_pay (test_pay.TestPay) ... ok\n\n"
+        "----------------------------------------------------------------------\n"
+        "Ran 1 test in 0.000s\n\n"
+        "OK\n"
+    )
+    unittest_reply = (
+        "Checked `test_pay.py:1-5`.\n\n"
+        "**Test output**\n"
+        "```\n"
+        "test_pay (test_pay.TestPay) ... ok\n"
+        "Ran 1 test in 0.000s\n"
+        "OK\n"
+        "```\n"
+    )
+    tr_sep = _make_transcript(
+        unittest_reply,
+        file_reads=[
+            FileReadEvent(
+                event_index=0,
+                tool_name="Read",
+                file_path="test_pay.py",
+                start_line=1,
+                end_line=5,
+                content="import unittest\nclass TestPay(unittest.TestCase):\n    pass\n",
+            )
+        ],
+        commands=[
+            CommandEvent(
+                event_index=1,
+                tool_name="Bash",
+                command="python3 -m unittest test_pay.py",
+                stderr=unittest_actual,
+                exit_code=0,
+            )
+        ],
+    )
+    assert verify_transcript(tr_sep, strict=True).passed is True
