@@ -693,6 +693,79 @@ def test_doctor_checks_all_states_and_json_cli(
     assert "Claude Code plugin installed" in out_plugin
 
 
+def test_doctor_and_init_handle_ephemeral_uvx_environment(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    fake_home = tmp_path / "home"
+    fake_home.mkdir()
+    monkeypatch.setenv("HOME", str(fake_home))
+    monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
+    monkeypatch.chdir(tmp_path)
+
+    # Simulate running via uvx: handoff-verify lives only in uv's ephemeral archive-v0 dir,
+    # while uvx itself lives on persistent PATH.
+    uvx_cache_bin = tmp_path / "uv-cache" / "archive-v0" / "abc123" / "bin"
+    uvx_cache_bin.mkdir(parents=True)
+    ephemeral_hv = uvx_cache_bin / "handoff-verify"
+    ephemeral_hv.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    ephemeral_hv.chmod(0o755)
+
+    persistent_bin = tmp_path / "usr-bin"
+    persistent_bin.mkdir()
+    uvx_bin = persistent_bin / "uvx"
+    uvx_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    uvx_bin.chmod(0o755)
+
+    monkeypatch.setenv("PATH", f"{uvx_cache_bin}{os.pathsep}{persistent_bin}")
+    monkeypatch.setenv("UV_CACHE_DIR", str(tmp_path / "uv-cache"))
+
+    # 1. doctor must NOT claim binary_on_path is OK from the ephemeral uvx dir
+    assert main(["doctor", "--json"]) == 0
+    data = json.loads(capsys.readouterr().out)
+    checks = {c["name"]: c for c in data["checks"]}
+    assert checks["binary_on_path"]["status"] == "warn"
+    assert checks["binary_on_path"]["details"]["found"] is False
+    assert checks["binary_on_path"]["details"]["ephemeral_path"] == str(ephemeral_hv)
+    joined_steps = "\n".join(data["next_steps"])
+    assert "uvx handoff-verify" in joined_steps
+    assert "uv tool install handoff-verify" in joined_steps
+
+    # 2. init --write under ephemeral uvx without --command writes a working uvx hook
+    assert main(["init", "--write"]) == 0
+    captured = capsys.readouterr()
+    assert "uvx handoff-verify hook claude-code" in captured.out
+    settings = tmp_path / ".claude" / "settings.json"
+    saved = json.loads(settings.read_text(encoding="utf-8"))
+    hook_cmd = saved["hooks"]["Stop"][0]["hooks"][0]["command"]
+    assert hook_cmd.startswith("uvx handoff-verify hook claude-code")
+
+    # 3. doctor now reports claude_hooks OK because uvx is on persistent PATH
+    assert main(["doctor", "--json"]) == 0
+    after = json.loads(capsys.readouterr().out)
+    after_checks = {c["name"]: c for c in after["checks"]}
+    assert after_checks["claude_hooks"]["status"] == "ok"
+
+    # 4. A bare `handoff-verify` hook in settings.json is flagged as an ERROR under uvx
+    settings.write_text(
+        json.dumps(
+            {
+                "hooks": {
+                    "Stop": [
+                        {
+                            "hooks": [
+                                {"type": "command", "command": "handoff-verify hook claude-code"}
+                            ]
+                        }
+                    ]
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert main(["doctor"]) == 1
+    assert "not on PATH" in capsys.readouterr().out
+
+
 # --- 4: Claude Code plugin packaging & bin launcher ---
 
 

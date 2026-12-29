@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import re
@@ -19,6 +20,34 @@ CheckStatus = Literal["ok", "warn", "error"]
 _ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=.*$")
 _SHELL_BUILTINS = frozenset({"cd", "export", "env", "exec", "command", "builtin", "set", "unset"})
 _SHELL_OPS = frozenset({"&&", "||", ";", "|", "|&", "&"})
+_EPHEMERAL_ENV_MARKERS = frozenset({"archive-v0", "environments-v2"})
+
+
+def is_ephemeral_tool_path(path: Path) -> bool:
+    """Return True if `path` lives inside an ephemeral uvx/tool cache environment."""
+    parts = {part.lower() for part in path.parts}
+    if parts & _EPHEMERAL_ENV_MARKERS:
+        return True
+    uv_cache = os.environ.get("UV_CACHE_DIR")
+    if uv_cache:
+        with contextlib.suppress(OSError, ValueError):
+            cache_root = Path(uv_cache).expanduser().resolve()
+            if path.resolve().is_relative_to(cache_root):
+                return True
+    return False
+
+
+def find_on_path(executable: str, *, include_ephemeral: bool = False) -> str | None:
+    """Resolve `executable` on PATH, skipping ephemeral uvx cache dirs by default."""
+    raw_path = os.environ.get("PATH", "")
+    if not raw_path:
+        return None
+    dirs = raw_path.split(os.pathsep)
+    if not include_ephemeral:
+        dirs = [d for d in dirs if d and not is_ephemeral_tool_path(Path(d))]
+    if not dirs:
+        return None
+    return shutil.which(executable, path=os.pathsep.join(dirs))
 
 
 @dataclass
@@ -185,7 +214,7 @@ def _inspect_settings_file(path: Path) -> dict[str, Any]:
                             )
                             resolves = (project_base / exe_path).is_file() or exe_path.is_file()
                         else:
-                            resolves = shutil.which(exe) is not None
+                            resolves = find_on_path(exe) is not None
                         if not resolves and exe not in info["missing_executables"]:
                             info["missing_executables"].append(exe)
         if found_cmds:
@@ -314,8 +343,9 @@ def run_doctor(
         )
         next_steps.append("Install Python 3.11+ (e.g. `uv python install 3.13`).")
 
-    # 2. Binary on PATH check
-    resolved_bin = shutil.which("handoff-verify")
+    # 2. Binary on PATH check (ignore ephemeral uvx cache folders)
+    resolved_bin = find_on_path("handoff-verify")
+    ephemeral_bin = None if resolved_bin else find_on_path("handoff-verify", include_ephemeral=True)
     if resolved_bin:
         checks.append(
             DoctorCheck(
@@ -324,6 +354,23 @@ def run_doctor(
                 summary=f"`handoff-verify` found on PATH at {resolved_bin}",
                 details={"found": True, "path": resolved_bin},
             )
+        )
+    elif ephemeral_bin:
+        checks.append(
+            DoctorCheck(
+                name="binary_on_path",
+                status="warn",
+                summary=(
+                    "`handoff-verify` is only on PATH inside an ephemeral uvx environment "
+                    f"({ephemeral_bin}), not installed globally"
+                ),
+                details={"found": False, "path": None, "ephemeral_path": ephemeral_bin},
+            )
+        )
+        next_steps.append(
+            "Install `handoff-verify` globally (`uv tool install handoff-verify`) so hooks can "
+            "call it directly, or wire hooks via uvx: `uvx handoff-verify init --write --command "
+            '"uvx handoff-verify"`.'
         )
     else:
         checks.append(
@@ -454,9 +501,16 @@ def run_doctor(
                 details=hook_details,
             )
         )
-        next_steps.append(
-            "Run `handoff-verify init --write` to configure both SubagentStop and Stop hooks."
-        )
+        if resolved_bin:
+            next_steps.append(
+                "Run `handoff-verify init --write` to configure both SubagentStop and Stop hooks."
+            )
+        else:
+            next_steps.append(
+                'Run `uvx handoff-verify init --write --command "uvx handoff-verify"` (or install '
+                "globally first with `uv tool install handoff-verify`) to configure both "
+                "SubagentStop and Stop hooks."
+            )
     else:
         checked_str = ", ".join(str(p) for p in candidate_settings)
         checks.append(
@@ -467,10 +521,16 @@ def run_doctor(
                 details=hook_details,
             )
         )
-        next_steps.append(
-            "Run `handoff-verify init --write` for this repo (or "
-            "`handoff-verify init --write --settings ~/.claude/settings.json` for all repos)."
-        )
+        if resolved_bin:
+            next_steps.append(
+                "Run `handoff-verify init --write` for this repo (or "
+                "`handoff-verify init --write --settings ~/.claude/settings.json` for all repos)."
+            )
+        elif not ephemeral_bin:
+            next_steps.append(
+                'Run `uvx handoff-verify init --write --command "uvx handoff-verify"` for this '
+                "repo, or install globally and run `handoff-verify init --write`."
+            )
 
     if any(c.status == "error" for c in checks):
         overall: CheckStatus = "error"

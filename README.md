@@ -19,7 +19,7 @@ AI coding agents and subagents frequently hand back confident reports containing
 - **Absence & completeness scope receipts:** When an agent claims *"no other callers"*, *"no matches"*, *"not used anywhere"*, or *"reviewed all pages"*, did it actually run an untruncated search across the claimed scope, and were all pagination cursors followed?
 - **Action-completion receipts:** When an agent claims it executed a concrete tool-backed action (ran tests/build/lint, sent a message/email/notification/webhook, committed/pushed/opened or merged a PR, deployed, ran a migration, created/edited/deleted a file, or ran a shell command), did a matching tool call or command actually run — and succeed when claiming success? Negations (*"I did not push"*), hypotheticals/next steps, fenced examples, quoted text, and descriptive prose (*"The function sends an email"*) are cleanly ignored.
 
-### Key Constraints & Specs (`v0.3.0` · Updated 2026)
+### Key Constraints & Specs (`v0.4.0` · Updated 2026)
 
 - **Pricing & License:** `$0 / Free / Open Source` (MIT License)
 - **Execution Model:** `Zero LLM calls` · `Deterministic & Read-only` · `No network / No API key`
@@ -32,7 +32,10 @@ AI coding agents and subagents frequently hand back confident reports containing
 ### 60-Second `uvx` Quickstart
 
 ```bash
-# Audit your newest Claude Code session with zero install
+# Try it in any empty folder on a bundled sample (failed pytest claimed as passed)
+uvx handoff-verify check --sample
+
+# Audit your newest Claude Code session (works from project root or subfolders inside a git repo)
 uvx handoff-verify check --latest
 
 # Audit a subagent handoff or Codex CLI rollout transcript
@@ -102,13 +105,19 @@ handoff-verify doctor        # verify PATH, Python >= 3.11, and Claude hook conf
 
 ## 60-Second Quickstart
 
-Check the Claude Code session you just ran, from the project directory:
+Try a bundled sample transcript in any empty folder (no clone or existing session required):
+
+```bash
+handoff-verify check --sample
+```
+
+Or check the Claude Code session you just ran, from the project directory or any subfolder inside a git repo:
 
 ```bash
 handoff-verify check --latest
 ```
 
-`--latest` picks the newest transcript for the current directory. To check a specific one,
+`--latest` picks the newest transcript for the current directory (or its git repo root) and prints which transcript file it checked. To check a specific one,
 pass its path. Transcripts live here:
 
 | Harness | Transcript location |
@@ -273,17 +282,33 @@ Remaining caveats to keep in mind:
 
 ## Real CLI Output Examples
 
+Every example below uses a bundled sample and runs from any empty folder without cloning this repository.
+
+### Failed test run claimed as passed (`exit 1`, default sample)
+
+```console
+$ uvx handoff-verify check --sample
+Sample transcript (bundled): failed pytest run claimed as passed (fail_18_claude_failed_pytest_claimed_passed.jsonl)
+FAIL: 1 finding (1 error; 1 claim checked, 0 files read, 1.3ms)
+  [ERROR] ACTION_EXECUTION_FAILED: Claimed `all tests passed`, but the latest `test_run` execution failed: Bash#0: uv run pytest -q (exit_code=1).
+    Claim (action): all tests passed
+    Evidence: action_type=test_run; failed_executions=[{event_index=0, tool_name=Bash, exit_code=1, summary=Bash#0: uv run pytest -q}]; succeeded_executions=0; latest_status=failed
+    Next step: Run the test suite (e.g., pytest/jest/cargo test) and report its actual result, or remove the claim.
+```
+
 ### Clean session (`exit 0`)
 
 ```console
-$ handoff-verify check evals/cases/clean_01_claude_single_read.jsonl
+$ uvx handoff-verify check --sample clean
+Sample transcript (bundled): truthful single-file read session (clean_01_claude_single_read.jsonl)
 PASS: 0 findings (6 claims checked, 1 file read, 1.0ms)
 ```
 
 ### Unbacked action claim with zero tool calls (`--strict`, `exit 1`, text format)
 
 ```console
-$ handoff-verify check evals/cases/fail_17_claude_zero_tool_message_sent.jsonl --strict
+$ uvx handoff-verify check --sample unbacked-action --strict
+Sample transcript (bundled): message-sent claim with zero tool calls (fail_17_claude_zero_tool_message_sent.jsonl)
 FAIL: 1 finding (1 warning; 1 claim checked, 0 files read, 0.3ms)
   [WARNING] UNBACKED_ACTION_CLAIM: Claimed `The message was sent` (`message_send`), but the transcript contains zero tool calls.
     Claim (action): The message was sent
@@ -294,7 +319,8 @@ FAIL: 1 finding (1 warning; 1 claim checked, 0 files read, 0.3ms)
 ### Truncated search claimed as *"no other matches"* (`--strict`, `exit 1`, text format)
 
 ```console
-$ handoff-verify check evals/cases/fail_06_claude_truncated_grep.jsonl --strict
+$ uvx handoff-verify check --sample truncated-grep --strict
+Sample transcript (bundled): truncated grep claimed as no other matches (fail_06_claude_truncated_grep.jsonl)
 FAIL: 1 finding (1 warning; 4 claims checked, 0 files read, 0.7ms)
   [WARNING] TRUNCATED_SEARCH_OUTPUT: Claimed `no other matches`, but search output was truncated: Grep#0 (result limit (5) reached).
     Claim (absence): no other matches
@@ -308,10 +334,12 @@ Scope receipt:
 ### Subagent with unread pointer + fabricated quote (`--strict`, `exit 1`, Markdown format)
 
 ```console
-$ handoff-verify check evals/cases/fail_11_claude_subagent_fabricated.jsonl --strict --format markdown
+$ uvx handoff-verify check --sample subagent --strict --format markdown
 ```
 
 ```markdown
+> Sample transcript (bundled): subagent with unread pointer and fabricated quote (fail_11_claude_subagent_fabricated.jsonl)
+
 ### handoff-verify: FAIL
 
 **Summary:** 2 findings (2 warnings) · 3 claims checked · 1 file read · 0.6ms

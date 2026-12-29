@@ -13,7 +13,7 @@ export const SIDEFX_REPO_URL = "https://github.com/1solomonwakhungu/sidefx";
 export const COMPACT_LEDGER_URL = "https://compact-ledger.harlo.dev";
 export const COMPACT_LEDGER_REPO_URL =
   "https://github.com/1solomonwakhungu/compact-ledger";
-export const APP_VERSION = "0.3.0";
+export const APP_VERSION = "0.4.0";
 export const UPDATED_DATE = "2026-12-29";
 export const UPDATED_LABEL = "Updated 2026";
 

@@ -1,7 +1,7 @@
 {
   "$schema": "https://json.schemastore.org/claude-code-plugin-manifest.json",
   "name": "handoff-verify",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "icon": "./docs/brand/handoff-verify-icon-512.png",
   "description": "Deterministic, zero-LLM claim and scope verification for AI coding agents and subagents. Verifies file pointers, verbatim code quotes, search/pagination scope receipts, and tool-backed action-completion claims against tool-call transcripts.",
   "author": {
