@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from handoff_verify.models import ParsedTranscript
+from handoff_verify.models import CommandEvent, FileReadEvent, ParsedTranscript
 from handoff_verify.verifiers._paths import normalize_path, paths_match
 
 _LISTING_ONLY_SEARCH_TOOLS = frozenset({"glob", "ls", "list_dir", "find_by_name"})
@@ -22,6 +22,21 @@ def _is_log_truncated(truncated: bool, reason: str | None) -> bool:
         return True
     low = reason.lower()
     return not any(low.startswith(prefix) for prefix in _SELF_LIMITED_REASON_PREFIXES)
+
+
+def _command_has_output(cmd: CommandEvent) -> bool:
+    return bool(cmd.stdout.strip() or cmd.stderr.strip() or cmd.raw_output.strip())
+
+
+def _is_full_untruncated_read(r: FileReadEvent) -> bool:
+    return (
+        r.has_result
+        and not r.is_error
+        and not r.truncated
+        and r.offset in (None, 0, 1)
+        and r.limit is None
+        and r.start_line in (None, 1)
+    )
 
 
 def _search_root_covers_file(
@@ -46,10 +61,10 @@ def relevant_truncated_events(
 ) -> list[dict[str, object]]:
     """Return log-truncated outputs that could have contained missing evidence for a claim.
 
-    One-sentence rule: a log-truncated output counts only if it is a truncated read of the
-    same claimed file, or a log-truncated output from the current user turn whose scope does
-    not exclude the claimed file (for unattributed quotes, any log-truncated output from the
-    current turn).
+    One-sentence rule: a log-truncated output counts only if the cited file was not already
+    read in full without truncation, and the output is either a truncated read of that file
+    or a log-truncated output (including failed commands with cut output) from the current
+    user turn whose scope does not exclude the file.
     """
     turn_start = transcript.last_user_after_event_index
 
@@ -67,12 +82,15 @@ def relevant_truncated_events(
             }
 
     if claimed_file is None:
-        for ev in (
-            list(transcript.commands)
-            + list(transcript.searches)
-            + list(transcript.file_reads)
-            + list(transcript.events)
-        ):
+        for c in transcript.commands:
+            if (
+                c.has_result
+                and _command_has_output(c)
+                and _is_log_truncated(c.truncated, c.truncation_reason)
+                and in_current_turn(c.event_index)
+            ):
+                record(c.event_index, c.tool_name, c.truncation_reason)
+        for ev in list(transcript.searches) + list(transcript.file_reads) + list(transcript.events):
             if (
                 ev.has_result
                 and not ev.is_error
@@ -81,6 +99,26 @@ def relevant_truncated_events(
             ):
                 record(ev.event_index, ev.tool_name, ev.truncation_reason)
         return [matches[idx] for idx in sorted(matches)]
+
+    latest_edit_idx = max(
+        (
+            e.event_index
+            for e in transcript.file_edits
+            if e.has_result
+            and not e.is_error
+            and e.file_path
+            and paths_match(claimed_file, e.file_path, base_dirs=base_dirs)
+        ),
+        default=None,
+    )
+    if any(
+        _is_full_untruncated_read(r)
+        and r.file_path
+        and paths_match(claimed_file, r.file_path, base_dirs=base_dirs)
+        and (latest_edit_idx is None or r.event_index > latest_edit_idx)
+        for r in transcript.file_reads
+    ):
+        return []
 
     norm_claimed = normalize_path(claimed_file, base_dirs=base_dirs)
     read_files_by_idx: dict[int, list[str]] = {}
@@ -123,7 +161,7 @@ def relevant_truncated_events(
         specialized_indices.add(c.event_index)
         if (
             not c.has_result
-            or c.is_error
+            or not _command_has_output(c)
             or not _is_log_truncated(c.truncated, c.truncation_reason)
             or not in_current_turn(c.event_index)
         ):

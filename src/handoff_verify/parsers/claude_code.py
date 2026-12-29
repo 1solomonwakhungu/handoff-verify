@@ -36,6 +36,27 @@ from handoff_verify.parsers._common import (
 _LEADING_EXIT_CODE_RE = re.compile(r"^Exit code[:\s]+(-?\d+)\s*(?:\r?\n)?", re.IGNORECASE)
 _TRAILING_EXIT_CODE_RE = re.compile(r"(?:^|\r?\n)Exit code[:\s]+(-?\d+)\s*$", re.IGNORECASE)
 _PAGINATION_BANNER_RE = re.compile(r"^\[showing\s+results\s+with\s+pagination\b", re.IGNORECASE)
+_PERSISTED_OUTPUT_RE = re.compile(
+    r"<persisted-output>\s*Output too large\b.*?Full output saved to:",
+    re.IGNORECASE | re.DOTALL,
+)
+
+
+def _detect_persisted_truncation(
+    raw_out: str, logged_output: str, tur: dict[str, Any]
+) -> tuple[bool, str | None]:
+    """Detect Claude Code persisted outputs whose saved size exceeds logged text."""
+    persisted_size = safe_int(tur.get("persistedOutputSize"))
+    if persisted_size is not None:
+        logged_bytes = len(logged_output.encode("utf-8", errors="ignore"))
+        if persisted_size > logged_bytes:
+            return True, f"persistedOutputSize={persisted_size} exceeds logged output"
+        return False, None
+    if raw_out and _PERSISTED_OUTPUT_RE.search(raw_out):
+        return True, "persisted output truncated"
+    return False, None
+
+
 _NO_MATCH_SENTINELS = frozenset(
     {
         "no files found",
@@ -449,6 +470,10 @@ def _materialize_claude_event(transcript: ParsedTranscript, call: _PendingToolCa
             ):
                 truncated = True
                 trunc_reason = f"showing up to line {parsed_read.end_line} of {meta_total}"
+        if not truncated:
+            truncated, trunc_reason = _detect_persisted_truncation(
+                raw_out, parsed_read.content or raw_out, tur
+            )
         if tur.get("truncated") is True and not truncated:
             truncated = True
             trunc_reason = "toolUseResult.truncated=true"
@@ -504,6 +529,8 @@ def _materialize_claude_event(transcript: ParsedTranscript, call: _PendingToolCa
             result_limit=head_limit,
             observed_count=observed_count,
         )
+        if not truncated:
+            truncated, trunc_reason = _detect_persisted_truncation(raw_out, raw_out, tur)
         if tur.get("truncated") is True and not truncated:
             truncated = True
             trunc_reason = "toolUseResult.truncated=true"
@@ -563,6 +590,8 @@ def _materialize_claude_event(transcript: ParsedTranscript, call: _PendingToolCa
             result_limit=result_limit,
             observed_count=match_count,
         )
+        if not truncated:
+            truncated, trunc_reason = _detect_persisted_truncation(raw_out, raw_out, tur)
         if tur.get("truncated") is True and not truncated:
             truncated = True
             trunc_reason = "toolUseResult.truncated=true"
@@ -617,6 +646,11 @@ def _materialize_claude_event(transcript: ParsedTranscript, call: _PendingToolCa
             # synthesizing exit_code=1 (which grep/rg uses for "no matches").
 
         truncated, trunc_reason = detect_truncation(stdout, tool_name=name)
+        if not truncated and stderr:
+            truncated, trunc_reason = detect_truncation(stderr, tool_name=name)
+        if not truncated:
+            logged_out = f"{stdout}\n{stderr}" if stderr else stdout
+            truncated, trunc_reason = _detect_persisted_truncation(raw_out, logged_out, tur)
         if tur.get("truncated") is True and not truncated:
             truncated = True
             trunc_reason = "toolUseResult.truncated=true"
@@ -811,6 +845,11 @@ def _materialize_claude_event(transcript: ParsedTranscript, call: _PendingToolCa
 
     # WebFetch, MCP tools (`mcp__*`), and any other custom/harness tools
     truncated, trunc_reason = detect_truncation(raw_out, tool_name=name)
+    if not truncated:
+        truncated, trunc_reason = _detect_persisted_truncation(raw_out, raw_out, tur)
+    if tur.get("truncated") is True and not truncated:
+        truncated = True
+        trunc_reason = "toolUseResult.truncated=true"
     ev_generic = ToolEvent(
         event_id=call.event_id,
         event_index=call.event_index,

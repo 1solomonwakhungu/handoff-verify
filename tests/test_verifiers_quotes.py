@@ -820,3 +820,183 @@ def test_synthetic_user_records_do_not_ground_quotes_or_start_turns() -> None:
     rep_codex = verify_transcript(tr_codex, strict=True)
     assert rep_codex.passed is False
     assert [(f.severity, f.code) for f in rep_codex.findings] == [("warning", "QUOTE_NOT_FOUND")]
+
+
+def test_persisted_failed_cut_outputs_and_full_file_read_guard() -> None:
+    import json
+
+    from handoff_verify.parsers import auto_parse
+    from handoff_verify.pipeline import verify_transcript
+
+    err = "RuntimeError: ledger checksum mismatch on shard 7"
+    quote_reply = f"The output was:\n\n```\n{err}\n```\n"
+    ptr_reply = "The bug is at `src/pay.py:12`."
+    cut = "start\n... [29000 characters truncated] ...\nend"
+
+    def _rec(rtype: str, msg: dict[str, object], **extra: object) -> str:
+        return json.dumps(
+            {
+                "type": rtype,
+                "sessionId": "s",
+                "cwd": "/repo",
+                "isSidechain": False,
+                "message": msg,
+                **extra,
+            }
+        )
+
+    def _tool(
+        name: str,
+        inp: dict[str, object],
+        out: str,
+        *,
+        tur: object = None,
+        is_error: bool = False,
+        tid: str = "t1",
+    ) -> list[str]:
+        result_block: dict[str, object] = {
+            "type": "tool_result",
+            "tool_use_id": tid,
+            "content": out,
+        }
+        if is_error:
+            result_block["is_error"] = True
+        return [
+            _rec(
+                "assistant",
+                {
+                    "role": "assistant",
+                    "content": [{"type": "tool_use", "id": tid, "name": name, "input": inp}],
+                },
+            ),
+            _rec(
+                "user",
+                {"role": "user", "content": [result_block]},
+                toolUseResult=tur if tur is not None else {"stdout": out, "stderr": ""},
+            ),
+        ]
+
+    # 1. Claude Code persisted output larger than logged stdout -> info for quote and pointer
+    persisted_text = (
+        "<persisted-output>\nOutput too large (90KB). "
+        "Full output saved to: /x/tool-results/b.txt\n\n"
+        "Preview (first 2KB):\nstart\n...\n</persisted-output>"
+    )
+    persisted_tur = {
+        "stdout": "start\n" + "line\n" * 50,
+        "stderr": "",
+        "interrupted": False,
+        "persistedOutputPath": "/x/tool-results/b.txt",
+        "persistedOutputSize": 90000,
+    }
+    persisted_quote = [
+        _rec("user", {"role": "user", "content": "run"}),
+        *_tool("Bash", {"command": "make run"}, persisted_text, tur=persisted_tur),
+        _rec(
+            "assistant", {"role": "assistant", "content": [{"type": "text", "text": quote_reply}]}
+        ),
+    ]
+    rep_pq = verify_transcript(auto_parse(persisted_quote), strict=True)
+    assert rep_pq.passed is True
+    assert [(f.severity, f.code) for f in rep_pq.findings] == [("info", "QUOTE_NOT_FOUND")]
+
+    persisted_ptr = [
+        _rec("user", {"role": "user", "content": "run"}),
+        *_tool("Bash", {"command": "make run"}, persisted_text, tur=persisted_tur),
+        _rec("assistant", {"role": "assistant", "content": [{"type": "text", "text": ptr_reply}]}),
+    ]
+    rep_pp = verify_transcript(auto_parse(persisted_ptr), strict=True)
+    assert rep_pp.passed is True
+    assert [(f.severity, f.code) for f in rep_pp.findings] == [("info", "UNREAD_FILE")]
+
+    # Persisted output whose saved size does NOT exceed logged stdout is NOT cut -> warning
+    persisted_complete = [
+        _rec("user", {"role": "user", "content": "run"}),
+        *_tool(
+            "Bash",
+            {"command": "make run"},
+            persisted_text,
+            tur={
+                "stdout": "complete output line\n",
+                "stderr": "",
+                "persistedOutputPath": "/x/tool-results/small.txt",
+                "persistedOutputSize": 10,
+            },
+        ),
+        _rec(
+            "assistant", {"role": "assistant", "content": [{"type": "text", "text": quote_reply}]}
+        ),
+    ]
+    rep_pc = verify_transcript(auto_parse(persisted_complete), strict=True)
+    assert rep_pc.passed is False
+    assert [(f.severity, f.code) for f in rep_pc.findings] == [("warning", "QUOTE_NOT_FOUND")]
+
+    # 2. Failed command with cut output -> info for quote and pointer
+    failed_quote = [
+        _rec("user", {"role": "user", "content": "run"}),
+        *_tool(
+            "Bash",
+            {"command": "pytest"},
+            f"Exit code 1\n{cut}",
+            tur=f"Error: Exit code 1\n{cut}",
+            is_error=True,
+        ),
+        _rec(
+            "assistant", {"role": "assistant", "content": [{"type": "text", "text": quote_reply}]}
+        ),
+    ]
+    rep_fq = verify_transcript(auto_parse(failed_quote), strict=True)
+    assert rep_fq.passed is True
+    assert [(f.severity, f.code) for f in rep_fq.findings] == [("info", "QUOTE_NOT_FOUND")]
+
+    failed_ptr = [
+        _rec("user", {"role": "user", "content": "run"}),
+        *_tool(
+            "Bash",
+            {"command": "pytest"},
+            f"Exit code 1\n{cut}",
+            tur=f"Error: Exit code 1\n{cut}",
+            is_error=True,
+        ),
+        _rec("assistant", {"role": "assistant", "content": [{"type": "text", "text": ptr_reply}]}),
+    ]
+    rep_fp = verify_transcript(auto_parse(failed_ptr), strict=True)
+    assert rep_fp.passed is True
+    assert [(f.severity, f.code) for f in rep_fp.findings] == [("info", "UNREAD_FILE")]
+
+    # 3. File read in full without truncation + unrelated cut log -> still warning on invented quote
+    full_read_plus_cut = [
+        _rec("user", {"role": "user", "content": "look"}),
+        *_tool("Bash", {"command": "npm install"}, cut, tid="t1"),
+        *_tool(
+            "Read",
+            {"file_path": "/repo/pay.py"},
+            "1\tdef pay():\n2\t    return 1",
+            tur={
+                "type": "text",
+                "file": {
+                    "filePath": "/repo/pay.py",
+                    "content": "def pay():\n    return 1",
+                    "numLines": 2,
+                    "startLine": 1,
+                    "totalLines": 2,
+                },
+            },
+            tid="t2",
+        ),
+        _rec(
+            "assistant",
+            {
+                "role": "assistant",
+                "content": [
+                    {
+                        "type": "text",
+                        "text": "In `pay.py:1`:\n\n```python\ndef pay():\n    return 999\n```\n",
+                    }
+                ],
+            },
+        ),
+    ]
+    rep_full = verify_transcript(auto_parse(full_read_plus_cut), strict=True)
+    assert rep_full.passed is False
+    assert [(f.severity, f.code) for f in rep_full.findings] == [("warning", "QUOTE_NOT_FOUND")]
