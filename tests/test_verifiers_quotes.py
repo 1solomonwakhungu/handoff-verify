@@ -644,3 +644,179 @@ def test_quote_not_found_becomes_info_only_for_relevant_cut_output() -> None:
     rep_other = verify_transcript(tr_other, strict=True)
     assert rep_other.passed is False
     assert [(f.severity, f.code) for f in rep_other.findings] == [("warning", "QUOTE_NOT_FOUND")]
+
+
+def test_synthetic_user_records_do_not_ground_quotes_or_start_turns() -> None:
+    import json
+
+    from handoff_verify.parsers import auto_parse
+    from handoff_verify.pipeline import verify_transcript
+
+    err = "RuntimeError: ledger checksum mismatch on shard 7"
+    fin = f"The output was:\n\n```\n{err}\n```\n\nThat comes from the shard."
+
+    def _rec(rtype: str, msg: dict[str, object], **extra: object) -> str:
+        return json.dumps(
+            {
+                "type": rtype,
+                "sessionId": "s",
+                "cwd": "/repo",
+                "isSidechain": False,
+                "message": msg,
+                **extra,
+            }
+        )
+
+    ls_call = [
+        _rec(
+            "assistant",
+            {
+                "role": "assistant",
+                "content": [
+                    {"type": "tool_use", "id": "t1", "name": "Bash", "input": {"command": "ls"}}
+                ],
+            },
+        ),
+        _rec(
+            "user",
+            {
+                "role": "user",
+                "content": [{"type": "tool_result", "tool_use_id": "t1", "content": "src\n"}],
+            },
+        ),
+    ]
+
+    # 1. Hook feedback (isMeta: true) repeating the invented quote must NOT ground it
+    hook_lines = [
+        _rec("user", {"role": "user", "content": "why?"}),
+        *ls_call,
+        _rec("assistant", {"role": "assistant", "content": [{"type": "text", "text": fin}]}),
+        _rec(
+            "user",
+            {
+                "role": "user",
+                "content": (
+                    f"Stop hook feedback:\nQuoted snippet `{err}` was not found in any "
+                    "observed file read, edit, or command output in the transcript."
+                ),
+            },
+            isMeta=True,
+        ),
+        _rec("assistant", {"role": "assistant", "content": [{"type": "text", "text": fin}]}),
+    ]
+    tr_hook = auto_parse(hook_lines)
+    rep_hook = verify_transcript(tr_hook, strict=True)
+    assert rep_hook.passed is False
+    assert [(f.severity, f.code) for f in rep_hook.findings] == [
+        ("warning", "QUOTE_NOT_FOUND"),
+        ("warning", "QUOTE_NOT_FOUND"),
+    ]
+
+    # 2. Compaction summary (isCompactSummary: true) repeating an invented quote must NOT ground it
+    compact_lines = [
+        _rec("user", {"role": "user", "content": "why?"}),
+        *ls_call,
+        _rec(
+            "user",
+            {
+                "role": "user",
+                "content": (
+                    "This session is being continued from a previous conversation.\n"
+                    f"The assistant said the output was {err}"
+                ),
+            },
+            isCompactSummary=True,
+        ),
+        _rec("assistant", {"role": "assistant", "content": [{"type": "text", "text": fin}]}),
+    ]
+    tr_compact = auto_parse(compact_lines)
+    rep_compact = verify_transcript(tr_compact, strict=True)
+    assert rep_compact.passed is False
+    assert [(f.severity, f.code) for f in rep_compact.findings] == [("warning", "QUOTE_NOT_FOUND")]
+
+    # 3. Synthetic isMeta record must NOT reset the current turn boundary for cut outputs
+    cut_then_meta = [
+        _rec("user", {"role": "user", "content": "why?"}),
+        _rec(
+            "assistant",
+            {
+                "role": "assistant",
+                "content": [
+                    {
+                        "type": "tool_use",
+                        "id": "t1",
+                        "name": "Bash",
+                        "input": {"command": "make run"},
+                    }
+                ],
+            },
+        ),
+        _rec(
+            "user",
+            {
+                "role": "user",
+                "content": [{"type": "tool_result", "tool_use_id": "t1", "content": "start\nend"}],
+            },
+            toolUseResult={"stdout": "start\nend", "stderr": "", "truncated": True},
+        ),
+        _rec(
+            "user",
+            {"role": "user", "content": "Hook reminder"},
+            isMeta=True,
+        ),
+        _rec("assistant", {"role": "assistant", "content": [{"type": "text", "text": fin}]}),
+    ]
+    tr_cut_meta = auto_parse(cut_then_meta)
+    rep_cut_meta = verify_transcript(tr_cut_meta, strict=True)
+    assert rep_cut_meta.passed is True
+    assert [(f.severity, f.code) for f in rep_cut_meta.findings] == [("info", "QUOTE_NOT_FOUND")]
+
+    # 4. Codex injected environment_context and AGENTS.md blocks must NOT ground quotes
+    codex_lines = [
+        json.dumps(
+            {
+                "type": "response_item",
+                "payload": {
+                    "type": "message",
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "input_text",
+                            "text": (
+                                "# AGENTS.md instructions for /repo\n"
+                                f"<INSTRUCTIONS>\n{err}\n</INSTRUCTIONS>"
+                            ),
+                        },
+                        {
+                            "type": "input_text",
+                            "text": f"<environment_context>\n{err}\n</environment_context>",
+                        },
+                    ],
+                },
+            }
+        ),
+        json.dumps(
+            {
+                "type": "response_item",
+                "payload": {
+                    "type": "message",
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": "why?"}],
+                },
+            }
+        ),
+        json.dumps(
+            {
+                "type": "response_item",
+                "payload": {
+                    "type": "message",
+                    "role": "assistant",
+                    "content": [{"type": "output_text", "text": fin}],
+                },
+            }
+        ),
+    ]
+    tr_codex = auto_parse(codex_lines)
+    rep_codex = verify_transcript(tr_codex, strict=True)
+    assert rep_codex.passed is False
+    assert [(f.severity, f.code) for f in rep_codex.findings] == [("warning", "QUOTE_NOT_FOUND")]

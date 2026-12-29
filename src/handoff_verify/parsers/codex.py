@@ -42,6 +42,34 @@ _CODEX_EXIT_RE = re.compile(
 )
 _CODEX_OUTPUT_MARKER_RE = re.compile(r"(?:^|\n)Output:\r?\n", re.MULTILINE)
 _CODEX_TOTAL_LINES_RE = re.compile(r"^Total output lines:\s*\d+\r?\n(?:\r?\n)?", re.IGNORECASE)
+_CODEX_SYNTHETIC_USER_RE = re.compile(
+    r"^\s*(?:"
+    r"#\s*AGENTS\.md\s+instructions\b"
+    r"|<(?:environment_context|user_instructions|permissions\s+instructions|"
+    r"collaboration_mode|turn_aborted|subagent_notification|INSTRUCTIONS)\b"
+    r")"
+)
+
+
+def _extract_codex_user_texts(content: Any) -> list[str]:
+    """Return user-typed text blocks from a Codex user message, omitting harness blocks."""
+    if isinstance(content, str):
+        return [] if _CODEX_SYNTHETIC_USER_RE.match(content) else [content]
+    if isinstance(content, list):
+        parts: list[str] = []
+        for block in content:
+            if isinstance(block, str):
+                if not _CODEX_SYNTHETIC_USER_RE.match(block):
+                    parts.append(block)
+            elif isinstance(block, dict):
+                txt = block.get("text")
+                if isinstance(txt, str) and not _CODEX_SYNTHETIC_USER_RE.match(txt):
+                    parts.append(txt)
+        return parts
+    extracted = extract_text_content(content)
+    return [] if not extracted or _CODEX_SYNTHETIC_USER_RE.match(extracted) else [extracted]
+
+
 _CODEX_ERROR_PREFIXES = (
     "error:",
     "execution error:",
@@ -294,10 +322,17 @@ def parse_codex(
             call.has_result = True
 
         elif item_type == "message" and item.get("role") == "user":
-            user_text = extract_text_content(item.get("content"))
-            transcript.user_texts.append(user_text)
-            if user_text.strip():
-                transcript.last_user_after_event_index = len(pending_list) - 1
+            if not (
+                record.get("isMeta")
+                or record.get("isCompactSummary")
+                or item.get("isMeta")
+                or item.get("isCompactSummary")
+            ):
+                user_parts = _extract_codex_user_texts(item.get("content"))
+                for part in user_parts:
+                    transcript.user_texts.append(part)
+                    if part.strip():
+                        transcript.last_user_after_event_index = len(pending_list) - 1
 
         elif item_type == "message" and item.get("role") == "assistant":
             text = extract_text_content(item.get("content")).strip()

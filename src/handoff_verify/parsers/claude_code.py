@@ -274,6 +274,7 @@ def parse_claude_code(
                         last_assistant_msg_id = msg_id
 
         elif rec_type in ("user", "attachment"):
+            is_synthetic_user = bool(record.get("isMeta") or record.get("isCompactSummary"))
             note_texts: list[str] = []
             if rec_type == "attachment":
                 att = record.get("attachment")
@@ -287,11 +288,12 @@ def parse_claude_code(
                         continue
                     btype = block.get("type")
                     if btype == "text" and isinstance(block.get("text"), str):
-                        transcript.user_texts.append(block["text"])
                         if "<task-notification>" in block["text"]:
                             note_texts.append(block["text"])
-                        elif block["text"].strip():
-                            transcript.last_user_after_event_index = len(pending_list) - 1
+                        elif not is_synthetic_user:
+                            transcript.user_texts.append(block["text"])
+                            if block["text"].strip():
+                                transcript.last_user_after_event_index = len(pending_list) - 1
                         continue
                     if btype != "tool_result":
                         continue
@@ -311,11 +313,12 @@ def parse_claude_code(
                     call.tool_use_result = tool_use_result
                     call.has_result = True
             elif isinstance(content, str):
-                transcript.user_texts.append(content)
                 if "<task-notification>" in content:
                     note_texts.append(content)
-                elif content.strip():
-                    transcript.last_user_after_event_index = len(pending_list) - 1
+                elif not is_synthetic_user:
+                    transcript.user_texts.append(content)
+                    if content.strip():
+                        transcript.last_user_after_event_index = len(pending_list) - 1
 
             for ntext in note_texts:
                 m_tid = re.search(r"<task-id>\s*([^<\s]+)\s*</task-id>", ntext)
