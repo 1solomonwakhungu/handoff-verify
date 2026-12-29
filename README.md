@@ -19,7 +19,7 @@ AI coding agents and subagents frequently hand back confident reports containing
 - **Absence & completeness scope receipts:** When an agent claims *"no other callers"*, *"no matches"*, *"not used anywhere"*, or *"reviewed all pages"*, did it actually run an untruncated search across the claimed scope, and were all pagination cursors followed?
 - **Action-completion receipts:** When an agent claims it executed a concrete tool-backed action (ran tests/build/lint, sent a message/email/notification/webhook, committed/pushed/opened or merged a PR, deployed, ran a migration, created/edited/deleted a file, or ran a shell command), did a matching tool call or command actually run — and succeed when claiming success? Negations (*"I did not push"*), hypotheticals/next steps, fenced examples, quoted text, and descriptive prose (*"The function sends an email"*) are cleanly ignored.
 
-### Key Constraints & Specs (`v0.3.0` · Updated 2026)
+### Key Constraints & Specs (`v0.4.0` · Updated 2026)
 
 - **Pricing & License:** `$0 / Free / Open Source` (MIT License)
 - **Execution Model:** `Zero LLM calls` · `Deterministic & Read-only` · `No network / No API key`
@@ -35,7 +35,7 @@ AI coding agents and subagents frequently hand back confident reports containing
 # Try it in any empty folder on a bundled sample (failed pytest claimed as passed)
 uvx handoff-verify check --sample
 
-# Audit your newest Claude Code session (works from project root or subfolders)
+# Audit your newest Claude Code session (works from project root or subfolders inside a git repo)
 uvx handoff-verify check --latest
 
 # Audit a subagent handoff or Codex CLI rollout transcript
@@ -111,13 +111,13 @@ Try a bundled sample transcript in any empty folder (no clone or existing sessio
 handoff-verify check --sample
 ```
 
-Or check the Claude Code session you just ran, from the project directory or any subfolder:
+Or check the Claude Code session you just ran, from the project directory or any subfolder inside a git repo:
 
 ```bash
 handoff-verify check --latest
 ```
 
-`--latest` picks the newest transcript for the current directory (or its parent project) and prints which transcript file it checked. To check a specific one,
+`--latest` picks the newest transcript for the current directory (or its git repo root) and prints which transcript file it checked. To check a specific one,
 pass its path. Transcripts live here:
 
 | Harness | Transcript location |
