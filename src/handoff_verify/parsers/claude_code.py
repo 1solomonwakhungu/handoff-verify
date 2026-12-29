@@ -290,6 +290,8 @@ def parse_claude_code(
                         transcript.user_texts.append(block["text"])
                         if "<task-notification>" in block["text"]:
                             note_texts.append(block["text"])
+                        elif block["text"].strip():
+                            transcript.last_user_after_event_index = len(pending_list) - 1
                         continue
                     if btype != "tool_result":
                         continue
@@ -312,6 +314,8 @@ def parse_claude_code(
                 transcript.user_texts.append(content)
                 if "<task-notification>" in content:
                     note_texts.append(content)
+                elif content.strip():
+                    transcript.last_user_after_event_index = len(pending_list) - 1
 
             for ntext in note_texts:
                 m_tid = re.search(r"<task-id>\s*([^<\s]+)\s*</task-id>", ntext)

@@ -464,3 +464,183 @@ def test_command_printed_source_cannot_omit_code_lines() -> None:
         ],
     )
     assert verify_transcript(tr_sep, strict=True).passed is True
+
+
+def test_quote_from_user_message_passes_with_or_without_file() -> None:
+    from handoff_verify.pipeline import verify_transcript
+
+    err = "RuntimeError: ledger checksum mismatch on shard 7"
+    # 1. Unattributed quote present in user message -> passes with 0 findings
+    tr_unattr = ParsedTranscript(
+        source_format="claude_code",
+        cwd="/repo",
+        user_texts=[f"I get this:\n{err}\nwhy?"],
+        commands=[CommandEvent(event_index=0, tool_name="Bash", command="ls", stdout="src\n")],
+        final_text=f"The output was:\n\n```\n{err}\n```\n\nThat comes from the shard.",
+    )
+    rep_unattr = verify_transcript(tr_unattr, strict=True)
+    assert rep_unattr.passed is True
+    assert rep_unattr.findings == []
+
+    # 2. File-attributed quote present in user message -> no QUOTE_NOT_FOUND
+    tr_with_file = ParsedTranscript(
+        source_format="claude_code",
+        cwd="/repo",
+        user_texts=[f"In `src/pay.py` I have:\n```python\n{err}\n```"],
+        file_reads=[
+            FileReadEvent(
+                event_index=0,
+                tool_name="Read",
+                file_path="src/pay.py",
+                start_line=1,
+                end_line=5,
+                content="def check():\n    pass\n",
+            )
+        ],
+        final_text=f"Looking at `src/pay.py:1`:\n\n```\n{err}\n```\n",
+    )
+    rep_file = verify_transcript(tr_with_file, strict=True)
+    assert rep_file.passed is True
+    assert rep_file.findings == []
+
+    # 3. Invented quote not in user message or tool output -> still flagged
+    tr_inv = ParsedTranscript(
+        source_format="claude_code",
+        cwd="/repo",
+        user_texts=["why does it fail?"],
+        commands=[CommandEvent(event_index=0, tool_name="Bash", command="ls", stdout="src\n")],
+        final_text=f"The output was:\n\n```\n{err}\n```\n",
+    )
+    rep_inv = verify_transcript(tr_inv, strict=True)
+    assert rep_inv.passed is False
+    assert [(f.severity, f.code) for f in rep_inv.findings] == [("warning", "QUOTE_NOT_FOUND")]
+
+
+def test_quote_not_found_becomes_info_only_for_relevant_cut_output() -> None:
+    import json
+
+    from handoff_verify.parsers import auto_parse
+    from handoff_verify.pipeline import verify_transcript
+
+    err = "RuntimeError: ledger checksum mismatch on shard 7"
+
+    # 1. Command output cut in the same turn -> info note, passes even with --strict
+    cmd = CommandEvent(
+        event_index=0,
+        tool_name="Bash",
+        command="make run",
+        stdout="start\n... [29000 characters truncated] ...\nend",
+        truncated=True,
+        truncation_reason="toolUseResult.truncated=true",
+    )
+    tr_cut = ParsedTranscript(
+        source_format="claude_code",
+        cwd="/repo",
+        user_texts=["why?"],
+        events=[cmd],
+        commands=[cmd],
+        final_text=f"The output was:\n\n```\n{err}\n```\n",
+    )
+    rep_cut = verify_transcript(tr_cut, strict=True)
+    assert rep_cut.passed is True
+    assert [(f.severity, f.code) for f in rep_cut.findings] == [("info", "QUOTE_NOT_FOUND")]
+    assert "truncated" in rep_cut.findings[0].message.lower()
+
+    # 2. Cut output in an EARLIER turn does NOT excuse an invented quote in a later turn
+    lines = [
+        json.dumps(
+            {
+                "type": "user",
+                "uuid": "u1",
+                "message": {"role": "user", "content": "run make"},
+            }
+        ),
+        json.dumps(
+            {
+                "type": "assistant",
+                "uuid": "u2",
+                "message": {
+                    "role": "assistant",
+                    "content": [
+                        {
+                            "type": "tool_use",
+                            "id": "t1",
+                            "name": "Bash",
+                            "input": {"command": "make run"},
+                        }
+                    ],
+                },
+            }
+        ),
+        json.dumps(
+            {
+                "type": "user",
+                "uuid": "u3",
+                "message": {
+                    "role": "user",
+                    "content": [
+                        {"type": "tool_result", "tool_use_id": "t1", "content": "start\nend"}
+                    ],
+                },
+                "toolUseResult": {"stdout": "start\nend", "stderr": "", "truncated": True},
+            }
+        ),
+        json.dumps(
+            {
+                "type": "assistant",
+                "uuid": "u4",
+                "message": {"role": "assistant", "content": [{"type": "text", "text": "Done."}]},
+            }
+        ),
+        json.dumps(
+            {
+                "type": "user",
+                "uuid": "u5",
+                "message": {"role": "user", "content": "what error did it print?"},
+            }
+        ),
+        json.dumps(
+            {
+                "type": "assistant",
+                "uuid": "u6",
+                "message": {
+                    "role": "assistant",
+                    "content": [{"type": "text", "text": f"The output was:\n\n```\n{err}\n```\n"}],
+                },
+            }
+        ),
+    ]
+    tr_earlier = auto_parse(lines)
+    rep_earlier = verify_transcript(tr_earlier, strict=True)
+    assert rep_earlier.passed is False
+    assert [(f.severity, f.code) for f in rep_earlier.findings] == [("warning", "QUOTE_NOT_FOUND")]
+
+    # 3. Truncated Read of an UNRELATED file in the same turn does NOT excuse a quote of pay.py
+    other_read = FileReadEvent(
+        event_index=0,
+        tool_name="Read",
+        file_path="other.py",
+        start_line=1,
+        end_line=10,
+        content="x = 1\n",
+        truncated=True,
+        truncation_reason="truncated",
+    )
+    pay_read = FileReadEvent(
+        event_index=1,
+        tool_name="Read",
+        file_path="pay.py",
+        start_line=1,
+        end_line=5,
+        content="def pay():\n    return 1\n",
+    )
+    tr_other = ParsedTranscript(
+        source_format="claude_code",
+        cwd="/repo",
+        events=[other_read, pay_read],
+        file_reads=[other_read, pay_read],
+        final_text="In `pay.py:1`:\n\n```python\ndef pay():\n    return 999\n```\n",
+    )
+    rep_other = verify_transcript(tr_other, strict=True)
+    assert rep_other.passed is False
+    assert [(f.severity, f.code) for f in rep_other.findings] == [("warning", "QUOTE_NOT_FOUND")]

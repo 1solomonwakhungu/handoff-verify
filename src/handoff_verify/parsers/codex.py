@@ -294,7 +294,10 @@ def parse_codex(
             call.has_result = True
 
         elif item_type == "message" and item.get("role") == "user":
-            transcript.user_texts.append(extract_text_content(item.get("content")))
+            user_text = extract_text_content(item.get("content"))
+            transcript.user_texts.append(user_text)
+            if user_text.strip():
+                transcript.last_user_after_event_index = len(pending_list) - 1
 
         elif item_type == "message" and item.get("role") == "assistant":
             text = extract_text_content(item.get("content")).strip()

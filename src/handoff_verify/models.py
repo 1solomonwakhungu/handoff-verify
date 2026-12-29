@@ -154,6 +154,7 @@ class ParsedTranscript(_SerializableMixin):
     paginations: list[PaginationEvent] = field(default_factory=list)
     assistant_messages: list[AssistantMessage] = field(default_factory=list)
     user_texts: list[str] = field(default_factory=list)
+    last_user_after_event_index: int | None = None
     final_text: str = ""
     malformed_lines: int = 0
     parse_warnings: list[str] = field(default_factory=list)
