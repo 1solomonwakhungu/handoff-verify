@@ -109,7 +109,7 @@ export function LandingPage({
   const [installMethod, setInstallMethod] =
     React.useState<InstallMethodId>("uvx");
   const [demoScenario, setDemoScenario] =
-    React.useState<DemoScenarioId>("action");
+    React.useState<DemoScenarioId>("failed-test");
   const [severityFilter, setSeverityFilter] =
     React.useState<SeverityFilter>("all");
   const [codeQuery, setCodeQuery] = React.useState("");
@@ -343,36 +343,29 @@ export function LandingPage({
 
               <div className="rounded-[18px] bg-[var(--t-elevated)] border border-[var(--t-border-subtle)] p-4 font-mono text-[12px] leading-[1.65] overflow-x-auto whitespace-pre-wrap">
                 <div className="text-[var(--t-ink-muted)]">
-                  $ handoff-verify check
-                  evals/cases/fail_06_claude_truncated_grep.jsonl --strict
+                  $ uvx handoff-verify check --sample
+                </div>
+                <div className="mt-1.5 text-[var(--t-ink-muted)]">
+                  Sample transcript (bundled): failed pytest run claimed as
+                  passed (fail_18_claude_failed_pytest_claimed_passed.jsonl)
                 </div>
                 <div className="mt-2 font-medium text-[var(--t-danger)]">
-                  FAIL: 1 finding (1 warning; 4 claims checked, 0 files read,
-                  0.7ms)
+                  FAIL: 1 finding (1 error; 1 claim checked, 0 files read,
+                  1.3ms)
                 </div>
                 <div className="mt-1.5 text-[var(--t-ink)]">
                   {"  "}
-                  <span className="text-[var(--t-danger)]">[WARNING]</span>{" "}
-                  TRUNCATED_SEARCH_OUTPUT: Claimed `no other matches`, but
-                  search output was truncated: Grep#0 (result limit (5)
-                  reached).
+                  <span className="text-[var(--t-danger)]">[ERROR]</span>{" "}
+                  ACTION_EXECUTION_FAILED: Claimed `all tests passed`, but the
+                  latest `test_run` execution failed: Bash#0: uv run pytest -q
+                  (exit_code=1).
                 </div>
                 <div className="mt-1 text-[var(--t-ink-secondary)]">
-                  {"    "}Claim (absence): no other matches
+                  {"    "}Claim (action): all tests passed
                 </div>
                 <div className="mt-1 text-[var(--t-blue)]">
-                  {"    "}Next step: Re-run the search without
-                  head_limit/truncation before claiming absence or completeness.
-                </div>
-                <div className="mt-2.5 pt-2.5 border-t border-[var(--t-border-subtle)] text-[var(--t-ink-muted)]">
-                  Scope receipt:
-                  <div className="text-[var(--t-ink-secondary)]">
-                    {"  "}Searched roots: .
-                  </div>
-                  <div className="text-[var(--t-ink-secondary)]">
-                    {"  "}Truncated outputs (1): [0] Grep (result limit (5)
-                    reached)
-                  </div>
+                  {"    "}Next step: Run the test suite (e.g., pytest/jest/cargo
+                  test) and report its actual result, or remove the claim.
                 </div>
               </div>
 
@@ -391,7 +384,7 @@ export function LandingPage({
               <div className="flex flex-wrap items-center justify-between gap-2 pt-1 text-[12.5px] text-[var(--t-ink-muted)]">
                 <span>Silent on clean passes with --quiet-on-pass</span>
                 <ChevronLink href="#demo" className="text-[13px]">
-                  Explore all 5 outputs
+                  Explore all 6 sample outputs
                 </ChevronLink>
               </div>
             </SurfaceTile>

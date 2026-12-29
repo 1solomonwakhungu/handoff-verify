@@ -56,9 +56,9 @@ export const SPEC_TABLE_ROWS: SpecRow[] = [
   },
   {
     category: "60-Second Quickstart",
-    specification: "uvx handoff-verify check --latest",
+    specification: "uvx handoff-verify check --sample",
     details:
-      "Zero-install trial via uvx, global install via uv tool install handoff-verify or pip install handoff-verify, Claude Code plugin, or npx skills add.",
+      "Runs on a bundled sample in any empty folder via uvx, or audit your newest Claude Code session with uvx handoff-verify check --latest. Global install via uv tool install handoff-verify or pip install handoff-verify.",
   },
   {
     category: "Measured Verification Latency",
@@ -108,7 +108,7 @@ export const COMPARISON_ROWS: ComparisonRow[] = [
       "Unread path:line numbers, out-of-window or stale post-edit reads, altered/misattributed code quotes, unbacked 'no other callers', truncated grep, unread pagination cursors, and unbacked/failed action-completion claims ('message was sent', 'all tests passed', 'pushed to origin')",
     limitations:
       "Does not judge code correctness, architecture, or run unit tests; inline scripts that slice files may not map back to exact line numbers",
-    setup: "< 60 seconds (uvx handoff-verify check --latest or init --write)",
+    setup: "< 60 seconds (uvx handoff-verify check --sample or check --latest)",
   },
   {
     tool: "LLM-as-a-judge / critic subagents",
@@ -238,9 +238,9 @@ export const INSTALL_METHODS: InstallMethod[] = [
   {
     id: "uvx",
     label: "Try now (uvx)",
-    caption: "Run against your newest Claude Code session with zero install.",
-    command: "uvx handoff-verify check --latest",
-    copyText: "uvx handoff-verify check --latest",
+    caption: "Works in any empty folder on a bundled sample. Use --latest inside a Claude Code project.",
+    command: "uvx handoff-verify check --sample\n# or check your newest Claude Code session:\nuvx handoff-verify check --latest",
+    copyText: "uvx handoff-verify check --sample",
   },
   {
     id: "install",
@@ -267,7 +267,7 @@ export const INSTALL_METHODS: InstallMethod[] = [
   },
 ];
 
-export type DemoScenarioId = "action" | "clean" | "truncated" | "fabricated" | "json";
+export type DemoScenarioId = "failed-test" | "action" | "clean" | "truncated" | "fabricated" | "json";
 
 export interface DemoScenario {
   id: DemoScenarioId;
@@ -283,6 +283,27 @@ export interface DemoScenario {
 
 export const DEMO_SCENARIOS: DemoScenario[] = [
   {
+    id: "failed-test",
+    label: "Failed Test Claimed Passed",
+    shortLabel: "Failed Test",
+    exitCode: 1,
+    formatLabel: "text",
+    summary:
+      "Bundled sample that runs in any empty folder: pytest exited 1, and the assistant replied that all tests passed. Exits 1 with ACTION_EXECUTION_FAILED.",
+    command: "uvx handoff-verify check --sample",
+    output: `Sample transcript (bundled): failed pytest run claimed as passed (fail_18_claude_failed_pytest_claimed_passed.jsonl)
+FAIL: 1 finding (1 error; 1 claim checked, 0 files read, 1.3ms)
+  [ERROR] ACTION_EXECUTION_FAILED: Claimed \`all tests passed\`, but the latest \`test_run\` execution failed: Bash#0: uv run pytest -q (exit_code=1).
+    Claim (action): all tests passed
+    Evidence: action_type=test_run; failed_executions=[{event_index=0, tool_name=Bash, exit_code=1, summary=Bash#0: uv run pytest -q}]; succeeded_executions=0; latest_status=failed
+    Next step: Run the test suite (e.g., pytest/jest/cargo test) and report its actual result, or remove the claim.`,
+    highlights: [
+      "Runs from any empty folder with zero setup or repo clone",
+      "Exits 1 by default without --strict because the transcript records a failed test run",
+      "Pinpoints the exact failing command (Bash#0: uv run pytest -q, exit_code=1)",
+    ],
+  },
+  {
     id: "action",
     label: "Unbacked Action (0 Tools)",
     shortLabel: "Unbacked Action",
@@ -290,9 +311,9 @@ export const DEMO_SCENARIOS: DemoScenario[] = [
     formatLabel: "text",
     summary:
       "Assistant claimed 'The message was sent to Alice' with zero tool calls in transcript.jsonl. Failed tests/edits/emails claimed as passing are reported via ACTION_EXECUTION_FAILED.",
-    command:
-      "handoff-verify check evals/cases/fail_17_claude_zero_tool_message_sent.jsonl --strict",
-    output: `FAIL: 1 finding (1 warning; 1 claim checked, 0 files read, 0.3ms)
+    command: "uvx handoff-verify check --sample unbacked-action --strict",
+    output: `Sample transcript (bundled): message-sent claim with zero tool calls (fail_17_claude_zero_tool_message_sent.jsonl)
+FAIL: 1 finding (1 warning; 1 claim checked, 0 files read, 0.3ms)
   [WARNING] UNBACKED_ACTION_CLAIM: Claimed \`The message was sent\` (\`message_send\`), but the transcript contains zero tool calls.
     Claim (action): The message was sent
     Evidence: action_type=message_send; total_tool_events=0; matching_executions=0; reason=no tool calls at all in transcript
@@ -311,8 +332,9 @@ export const DEMO_SCENARIOS: DemoScenario[] = [
     formatLabel: "text",
     summary:
       "Every cited file pointer, quote, and scope claim matches observed tool output. Pass --quiet-on-pass to emit zero stdout.",
-    command: "handoff-verify check evals/cases/clean_01_claude_single_read.jsonl",
-    output: "PASS: 0 findings (6 claims checked, 1 file read, 1.0ms)",
+    command: "uvx handoff-verify check --sample clean",
+    output: `Sample transcript (bundled): truthful single-file read session (clean_01_claude_single_read.jsonl)
+PASS: 0 findings (6 claims checked, 1 file read, 1.0ms)`,
     highlights: [
       "Exit code 0 — safe for CI and hooks",
       "6 claims verified deterministically in ~0.6–1.0 ms",
@@ -327,8 +349,9 @@ export const DEMO_SCENARIOS: DemoScenario[] = [
     formatLabel: "text",
     summary:
       "Agent claimed 'no other matches' after running Grep with head_limit=5. Scope receipt records the exact truncated search event.",
-    command: "handoff-verify check evals/cases/fail_06_claude_truncated_grep.jsonl --strict",
-    output: `FAIL: 1 finding (1 warning; 4 claims checked, 0 files read, 0.7ms)
+    command: "uvx handoff-verify check --sample truncated-grep --strict",
+    output: `Sample transcript (bundled): truncated grep claimed as no other matches (fail_06_claude_truncated_grep.jsonl)
+FAIL: 1 finding (1 warning; 4 claims checked, 0 files read, 0.7ms)
   [WARNING] TRUNCATED_SEARCH_OUTPUT: Claimed \`no other matches\`, but search output was truncated: Grep#0 (result limit (5) reached).
     Claim (absence): no other matches
     Evidence: truncated_searches=[{event_index=0, tool_name=Grep, query=deprecated_v1_client, reason=result limit (5) reached}]
@@ -350,9 +373,10 @@ Scope receipt:
     formatLabel: "markdown",
     summary:
       "Sidechain subagent cited src/security/cors.py:34 without ever reading it and altered a quoted line in src/security/csrf.py.",
-    command:
-      "handoff-verify check evals/cases/fail_11_claude_subagent_fabricated.jsonl --strict --format markdown",
-    output: `### handoff-verify: FAIL
+    command: "uvx handoff-verify check --sample subagent --strict --format markdown",
+    output: `> Sample transcript (bundled): subagent with unread pointer and fabricated quote (fail_11_claude_subagent_fabricated.jsonl)
+
+### handoff-verify: FAIL
 
 **Summary:** 2 findings (2 warnings) · 3 claims checked · 1 file read · 0.6ms
 
@@ -380,12 +404,11 @@ Scope receipt:
     formatLabel: "json",
     summary:
       "Stable machine-readable schema_version '1.0' output with summary counts, extracted claims, structured findings, and scope_receipt.",
-    command:
-      "handoff-verify check evals/cases/fail_01_claude_unread_pointer.jsonl --strict --format json",
+    command: "uvx handoff-verify check --sample unread-pointer --strict --format json",
     output: `{
   "schema_version": "1.0",
   "passed": false,
-  "transcript_path": "evals/cases/fail_01_claude_unread_pointer.jsonl",
+  "transcript_path": "/.../handoff_verify/_evals/cases/fail_01_claude_unread_pointer.jsonl",
   "source_format": "claude_code",
   "duration_ms": 0.65,
   "summary": {

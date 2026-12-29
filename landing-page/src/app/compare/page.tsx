@@ -241,8 +241,8 @@ export default function ComparePage() {
             </div>
             <CodeBlock
               label="Try immediately with uvx or wire Claude Code hooks"
-              code={`# Zero-install audit of your latest Claude Code session\nuvx handoff-verify check --latest\n\n# Audit your latest Codex CLI rollout transcript\nls -t ~/.codex/sessions/*/*/*/rollout-*.jsonl | head -1 | xargs -I{} uvx handoff-verify check {} --repo .\n\n# Install globally & wire Stop / SubagentStop hooks\nuv tool install handoff-verify\nhandoff-verify init --write && handoff-verify doctor`}
-              copyText="uvx handoff-verify check --latest"
+              code={`# Try in any empty folder on a bundled sample\nuvx handoff-verify check --sample\n\n# Audit your newest Claude Code session\nuvx handoff-verify check --latest\n\n# Audit your latest Codex CLI rollout transcript\nls -t ~/.codex/sessions/*/*/*/rollout-*.jsonl | head -1 | xargs -I{} uvx handoff-verify check {} --repo .\n\n# Install globally & wire Stop / SubagentStop hooks\nuv tool install handoff-verify\nhandoff-verify init --write && handoff-verify doctor`}
+              copyText="uvx handoff-verify check --sample"
             />
           </SurfaceTile>
         </section>
