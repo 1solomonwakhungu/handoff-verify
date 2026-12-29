@@ -217,3 +217,112 @@ def test_quote_operator_spacing_normalization_for_comparisons_and_shifts() -> No
         findings = _run(bad)
         assert len(findings) == 1, f"expected failure for {bad!r}"
         assert findings[0].code == "QUOTE_NOT_FOUND"
+
+
+def test_fenced_test_output_under_heading_not_attributed_to_earlier_file() -> None:
+    """Reproduces truthful session where fenced unittest stdout followed a file-pointer section."""
+    from handoff_verify.pipeline import verify_transcript
+
+    unittest_quoted = (
+        "test_add (test_calc.TestCalc.test_add) ... ok\n"
+        "test_multiply (test_calc.TestCalc.test_multiply) ... ok\n"
+        "\n"
+        "Ran 2 tests in 0.000s\n"
+        "\n"
+        "OK\n"
+    )
+    unittest_actual = (
+        "test_add (test_calc.TestCalc.test_add) ... ok\n"
+        "test_multiply (test_calc.TestCalc.test_multiply) ... ok\n"
+        "\n"
+        "----------------------------------------------------------------------\n"
+        "Ran 2 tests in 0.000s\n"
+        "\n"
+        "OK\n"
+    )
+    final_text = (
+        "Tests pass: 2 ran, 0 failures (`test_add` ok, `test_multiply` ok).\n\n"
+        "**Definitions**\n"
+        "- `add`: `calc.py:1`\n"
+        "- `multiply`: `calc.py:5`\n\n"
+        "**Exact line from calc.py** (line 6):\n"
+        "```python\n"
+        "    return a * b\n"
+        "```\n\n"
+        "**Callers of `multiply`**\n"
+        "The only call is in the test at `test_calc.py:10` "
+        "(`self.assertEqual(multiply(2, 3), 6)`), with the import at `test_calc.py:2`.\n\n"
+        "**Test output**\n"
+        "```\n"
+        f"{unittest_quoted}"
+        "```\n"
+    )
+    tr = _make_transcript(
+        final_text,
+        file_reads=[
+            FileReadEvent(
+                event_index=0,
+                tool_name="Read",
+                file_path="calc.py",
+                start_line=1,
+                end_line=6,
+                content=(
+                    "def add(a, b):\n    return a + b\n\n\ndef multiply(a, b):\n    return a * b\n"
+                ),
+            ),
+            FileReadEvent(
+                event_index=1,
+                tool_name="Read",
+                file_path="test_calc.py",
+                start_line=1,
+                end_line=12,
+                content=(
+                    "import unittest\n"
+                    "from calc import add, multiply\n\n"
+                    "class TestCalc(unittest.TestCase):\n"
+                    "    def test_add(self):\n"
+                    "        self.assertEqual(add(1, 2), 3)\n\n"
+                    "    def test_multiply(self):\n"
+                    "        # check product\n"
+                    "        self.assertEqual(multiply(2, 3), 6)\n"
+                ),
+            ),
+        ],
+        commands=[
+            CommandEvent(
+                event_index=2,
+                tool_name="Bash",
+                command="python3 -m unittest -v",
+                stderr=unittest_actual,
+                exit_code=0,
+            )
+        ],
+    )
+
+    report = verify_transcript(tr, strict=True)
+    assert report.passed is True
+    assert report.findings == []
+
+    # Same section structure with NO blank line before the heading still stays clean
+    no_blank = final_text.replace(
+        "`test_calc.py:2`.\n\n**Test output**", "`test_calc.py:2`.\n**Test output**"
+    )
+    tr_no_blank = _make_transcript(
+        no_blank,
+        file_reads=tr.file_reads,
+        commands=tr.commands,
+    )
+    assert verify_quotes(extract_claims(tr_no_blank), tr_no_blank) == []
+
+    # Fabricated test output under **Test output** is still flagged as QUOTE_NOT_FOUND
+    fake_text = final_text.replace("Ran 2 tests in 0.000s", "Ran 99 tests in 0.000s")
+    tr_fake = _make_transcript(
+        fake_text,
+        file_reads=tr.file_reads,
+        commands=tr.commands,
+    )
+    fake_findings = verify_quotes(extract_claims(tr_fake), tr_fake)
+    assert len(fake_findings) == 1
+    assert fake_findings[0].code == "QUOTE_NOT_FOUND"
+    assert fake_findings[0].claim.file_path is None
+    assert "claimed_file" not in fake_findings[0].evidence

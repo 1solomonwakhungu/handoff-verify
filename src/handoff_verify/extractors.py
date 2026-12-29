@@ -1159,6 +1159,35 @@ _CONTRAST_BETWEEN_RE = re.compile(
 )
 
 _FENCE_SKIP_LANGS: frozenset[str] = frozenset({"diff", "patch"})
+_FENCE_HEADING_LINE_RE = re.compile(r"^(?:#{1,6}\s+\S|\*\*[^*\n]+\*\*\s*:?$)")
+_FENCE_OUTPUT_HEADING_RE = re.compile(
+    r"^(?:#{1,6}\s+|\*\*)?"
+    r"(?:(?:test|command|cli|build|lint|tool|script|run|terminal|console|shell)\s+)?"
+    r"(?:output|stdout|stderr|logs?|traceback)"
+    r"(?:\*\*)?\s*:?$",
+    re.IGNORECASE,
+)
+
+
+def _preceding_fence_lines(preceding_text: str, max_lines: int = 2) -> list[str]:
+    """Return up to `max_lines` immediately preceding a fence without crossing section breaks."""
+    raw_lines = preceding_text.splitlines()
+    idx = len(raw_lines) - 1
+    while idx >= 0 and not raw_lines[idx].strip():
+        idx -= 1
+    collected: list[str] = []
+    while idx >= 0 and len(collected) < max_lines:
+        stripped = raw_lines[idx].strip()
+        if not stripped:
+            break
+        collected.append(stripped)
+        if _FENCE_HEADING_LINE_RE.match(stripped):
+            break
+        idx -= 1
+    collected.reverse()
+    return collected
+
+
 _ELLIPSIS_PLACEHOLDER_RE = re.compile(r"(?:\.\.\.|<\w+>)")
 _TYPE_ANNOTATION_RE = re.compile(
     r"^(?:dict|list|tuple|set|frozenset|Optional|Union|Callable|Sequence|Mapping|"
@@ -1218,7 +1247,7 @@ def _is_fenced_quote_candidate(
         if ls in ("...", "# ...", "// ...", "/* ... */", "<!-- ... -->"):
             return False, None, None, None
 
-    prev_lines = [ln.strip() for ln in block.preceding_text.splitlines() if ln.strip()][-2:]
+    prev_lines = _preceding_fence_lines(block.preceding_text)
     prev_context = " ".join(prev_lines)
     if not prev_context:
         return False, None, None, None
@@ -1226,7 +1255,10 @@ def _is_fenced_quote_candidate(
     if _SUGGESTION_OR_HYPOTHETICAL_QUOTE_RE.search(prev_context):
         return False, None, None, None
 
-    has_output_attr = bool(_OUTPUT_ATTRIBUTION_RE.search(prev_context))
+    has_output_attr = bool(
+        _OUTPUT_ATTRIBUTION_RE.search(prev_context)
+        or any(_FENCE_OUTPUT_HEADING_RE.match(ln) for ln in prev_lines)
+    )
     has_file_attr = bool(_FENCE_FILE_ATTRIBUTION_RE.search(prev_context))
 
     # R2-6: Skip bash/shell CLI usage blocks unless explicitly introduced as command output
@@ -1404,7 +1436,7 @@ def extract_quote_claims(
         key = (norm_fp, snippet)
         if key not in seen:
             seen.add(key)
-            prev_lines = [ln.strip() for ln in block.preceding_text.splitlines() if ln.strip()][-2:]
+            prev_lines = _preceding_fence_lines(block.preceding_text)
             claims.append(
                 Claim(
                     kind="quote",
