@@ -40,7 +40,7 @@ Prefer `--format markdown --quiet-on-pass` (or `--format md`) for compact findin
 - Exit `1`: at least one error-level finding (or warning under `--strict`)
 - Exit `2`: usage, missing file, or parse error
 
-The one error is `ACTION_EXECUTION_FAILED`: the log records a failed command and the message reports a success. Everything else is a warning: the transcript or the repo does not show the claim, which is often harmless. Version `0.2.0` on PyPI is older and still reports most of these as errors, so read its errors with the same care.
+The one error is `ACTION_EXECUTION_FAILED`: the log records a failed command and the message reports a success. Everything else is a warning: the transcript or the repo does not show the claim, which is often harmless.
 
 | Finding Code | Meaning | Fix |
 | --- | --- | --- |

@@ -19,7 +19,7 @@ AI coding agents and subagents frequently hand back confident reports containing
 - **Absence & completeness scope receipts:** When an agent claims *"no other callers"*, *"no matches"*, *"not used anywhere"*, or *"reviewed all pages"*, did it actually run an untruncated search across the claimed scope, and were all pagination cursors followed?
 - **Action-completion receipts:** When an agent claims it executed a concrete tool-backed action (ran tests/build/lint, sent a message/email/notification/webhook, committed/pushed/opened or merged a PR, deployed, ran a migration, created/edited/deleted a file, or ran a shell command), did a matching tool call or command actually run — and succeed when claiming success? Negations (*"I did not push"*), hypotheticals/next steps, fenced examples, quoted text, and descriptive prose (*"The function sends an email"*) are cleanly ignored.
 
-### Key Constraints & Specs (`v0.2.0` · Updated 2026)
+### Key Constraints & Specs (`v0.3.0` · Updated 2026)
 
 - **Pricing & License:** `$0 / Free / Open Source` (MIT License)
 - **Execution Model:** `Zero LLM calls` · `Deterministic & Read-only` · `No network / No API key`
@@ -30,8 +30,6 @@ AI coding agents and subagents frequently hand back confident reports containing
 - **Honest Scope Boundary:** Verifies transcript grounding only — does **not** judge code correctness, architecture, or security, and does **not** run unit tests
 
 ### 60-Second `uvx` Quickstart
-
-> PyPI has `0.2.0`, which reports most findings as errors. This README describes the code on `main`, where only one finding is an error. To run that: `uvx --from git+https://github.com/1solomonwakhungu/handoff-verify handoff-verify check --latest`.
 
 ```bash
 # Audit your newest Claude Code session with zero install
@@ -224,8 +222,6 @@ Generated configuration (`handoff-verify init`):
 
 ### Hook modes & safety guarantees
 
-In `0.2.0` the hook acts on most findings, because they are still errors there. On `main` it acts on the one error and stays quiet about warnings by default.
-
 - **`SubagentStop` vs `Stop` isolation:** On `SubagentStop`, `handoff-verify` strictly reads `agent_transcript_path` (never falling back to the parent session's `transcript_path`). On `Stop`, it reads `transcript_path`.
 - **Verifies the message Claude Code is about to hand back:** Claude Code can fire `Stop` / `SubagentStop` before the final assistant message is written to the transcript file. The hook compares the transcript with the payload's `last_assistant_message`, waits up to one second for the file to catch up, and otherwise verifies the payload text against the tool evidence already on disk.
 - **Quiet when clean and on warning-only reports:** When verification passes with zero findings — or with warning-only findings (unless `--include-warnings` or `--strict` is passed) — the hook exits `0` with empty stdout and stderr.
@@ -260,9 +256,9 @@ Exit `0` means no error-level findings (warnings may still print unless `--stric
 
 The tool raises few errors and catches few false claims. We ran it over 530 real agent runs (Claude Code, Codex and others) from one developer's machine, with private topics removed first and the logs converted to the generic JSONL format:
 
-- **Version `0.2.0` (the latest on PyPI):** AI judges read the log behind every error it raised. Of 616 errors, they called 5 right and 285 false alarms, and could not decide 326. No person has checked those labels yet.
-- **The code on `main` (not released yet):** it raises no error on any of the 530 runs. That is why findings that only mean "the transcript does not show this" are now warnings.
-- **Planted false claims:** we rewrote 60 true claims so they were false, for example a push that never happened. The code on `main` flagged none of them, as an error or as a warning.
+- **Version `0.2.0`:** AI judges read the log behind every error it raised. Of 616 errors, they called 5 right and 285 false alarms, and could not decide 326. No person has checked those labels yet.
+- **Version `0.3.0`:** raises no error on any of the 530 runs. That is why findings that only mean "the transcript does not show this" are now warnings.
+- **Planted false claims:** we rewrote 60 true claims so they were false, for example a push that never happened. Version `0.3.0` flagged none of them, as an error or as a warning.
 
 So a clean report says little about whether a message is true. We have not measured how often the remaining error is right on real runs, because it never fired there.
 
@@ -401,8 +397,6 @@ $ handoff-verify check evals/cases/fail_11_claude_subagent_fabricated.jsonl --st
 ```
 
 ### Finding codes
-
-This section describes the code on `main`. In `0.2.0`, the latest release on PyPI, most of these codes are still errors.
 
 There is one `error`: the log records a failed command and the message reports it as a success. A `warning` means the transcript or the repo does not show the claim. A warning is often harmless: the message was giving an example, a plan, or evidence in a form the parser cannot map. Nobody has measured how often a warning points at a false claim. Warnings do not fail the check unless you pass `--strict`, and the hook stays silent on them unless you pass `--include-warnings` or `--strict`.
 

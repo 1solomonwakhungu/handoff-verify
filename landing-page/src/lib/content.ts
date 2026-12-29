@@ -13,8 +13,8 @@ export const SIDEFX_REPO_URL = "https://github.com/1solomonwakhungu/sidefx";
 export const COMPACT_LEDGER_URL = "https://compact-ledger.harlo.dev";
 export const COMPACT_LEDGER_REPO_URL =
   "https://github.com/1solomonwakhungu/compact-ledger";
-export const APP_VERSION = "0.2.0";
-export const UPDATED_DATE = "2026-12-24";
+export const APP_VERSION = "0.3.0";
+export const UPDATED_DATE = "2026-12-29";
 export const UPDATED_LABEL = "Updated 2026";
 
 export interface SpecRow {
@@ -70,7 +70,7 @@ export const SPEC_TABLE_ROWS: SpecRow[] = [
     category: "Eval Coverage",
     specification: "44 of 44 bundled regression cases pass",
     details:
-      "The cases were written together with the tool, so they do not show accuracy on real sessions. On 530 real agent runs the code on GitHub (not released yet) raised no errors, and it flagged none of 60 planted false claims.",
+      "The cases were written together with the tool, so they do not show accuracy on real sessions. On 530 real agent runs v0.3.0 raised no errors, and it flagged none of 60 planted false claims.",
   },
   {
     category: "Honest Scope Boundary",
@@ -80,7 +80,7 @@ export const SPEC_TABLE_ROWS: SpecRow[] = [
   },
   {
     category: "Release & Freshness",
-    specification: "v0.2.0 · Updated 2026",
+    specification: `v${APP_VERSION} · ${UPDATED_LABEL}`,
     details:
       "Published on PyPI (handoff-verify) and GitHub (1solomonwakhungu/handoff-verify) with versioned JSON output schema_version 1.0.",
   },
@@ -238,7 +238,7 @@ export const INSTALL_METHODS: InstallMethod[] = [
   {
     id: "uvx",
     label: "Try now (uvx)",
-    caption: "Run against your newest Claude Code session with zero install. PyPI has 0.2.0, which reports most findings as errors.",
+    caption: "Run against your newest Claude Code session with zero install.",
     command: "uvx handoff-verify check --latest",
     copyText: "uvx handoff-verify check --latest",
   },
@@ -856,16 +856,16 @@ export const SCALING_ROWS: ScalingRow[] = [
 
 export const REAL_SESSION_RESULTS: { label: string; text: string }[] = [
   {
-    label: "Version 0.2.0 (on PyPI)",
+    label: "Version 0.2.0",
     text: "AI judges read the log behind every error it raised. Of 616 errors, they called 5 right and 285 false alarms, and could not decide 326. No person has checked those labels yet.",
   },
   {
-    label: "Code on GitHub (not released yet)",
+    label: "Version 0.3.0",
     text: "Raises no error on any of the 530 runs. Findings that only mean 'the transcript does not show this' are now warnings.",
   },
   {
     label: "60 planted false claims",
-    text: "The code on GitHub flagged none of them, as an error or as a warning.",
+    text: "Version 0.3.0 flagged none of them, as an error or as a warning.",
   },
 ];
 
