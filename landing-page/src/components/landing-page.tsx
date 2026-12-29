@@ -29,6 +29,7 @@ import { KpiGrid } from "@/components/tonal/kpi-grid";
 import { BrandMark } from "@/components/brand-mark";
 import { CodeBlock } from "@/components/code-block";
 import {
+  APP_VERSION,
   BENCHMARK_KPIS,
   CLAUDE_SETTINGS_SNIPPET,
   DEMO_SCENARIOS,
@@ -250,7 +251,7 @@ export function LandingPage({
                 aria-hidden="true"
                 className="h-1.5 w-1.5 rounded-full bg-[var(--t-success)]"
               />
-              v0.2.0 · $0 Open Source · Zero LLM calls · {UPDATED_LABEL}
+              v{APP_VERSION} · $0 Open Source · Zero LLM calls · {UPDATED_LABEL}
             </TonalChip>
 
             <div className="flex flex-col gap-4">
@@ -412,8 +413,6 @@ export function LandingPage({
                 <code className="font-mono text-[0.9em]">schema_version: &quot;1.0&quot;</code>
                 ) receipts returned by{" "}
                 <code className="font-mono text-[0.9em]">handoff-verify check</code>.
-                They come from the code on GitHub. Version 0.2.0 on PyPI reports
-                most of these findings as errors.
               </p>
             </div>
 
@@ -597,8 +596,7 @@ export function LandingPage({
                 Every finding emits a stable code, severity, extracted claim,
                 transcript evidence, and next-step suggestion. Pass{" "}
                 <code className="font-mono text-[0.9em]">--strict</code> to
-                treat warnings as failures. Severities are those of the code on
-                GitHub. In 0.2.0 on PyPI most codes are errors.
+                treat warnings as failures.
               </p>
             </div>
 
