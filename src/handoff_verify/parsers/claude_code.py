@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import posixpath
 import re
 from collections.abc import Iterable
 from dataclasses import dataclass
@@ -36,6 +37,82 @@ from handoff_verify.parsers._common import (
 _LEADING_EXIT_CODE_RE = re.compile(r"^Exit code[:\s]+(-?\d+)\s*(?:\r?\n)?", re.IGNORECASE)
 _TRAILING_EXIT_CODE_RE = re.compile(r"(?:^|\r?\n)Exit code[:\s]+(-?\d+)\s*$", re.IGNORECASE)
 _PAGINATION_BANNER_RE = re.compile(r"^\[showing\s+results\s+with\s+pagination\b", re.IGNORECASE)
+_PERSISTED_OUTPUT_RE = re.compile(
+    r"<persisted-output>\s*Output too large\b.*?Full output saved to:",
+    re.IGNORECASE | re.DOTALL,
+)
+_PERSISTED_OUTPUT_PATH_RE = re.compile(r"Full output saved to:\s*(\S+)", re.IGNORECASE)
+
+
+def _extract_persisted_output_path(raw_out: str, tur: dict[str, Any]) -> str | None:
+    path = tur.get("persistedOutputPath")
+    if isinstance(path, str) and path.strip():
+        return path.strip()
+    if raw_out:
+        m = _PERSISTED_OUTPUT_PATH_RE.search(raw_out)
+        if m:
+            return m.group(1).strip()
+    return None
+
+
+def _detect_persisted_truncation(
+    raw_out: str, logged_output: str, tur: dict[str, Any]
+) -> tuple[bool, str | None, str | None]:
+    """Detect Claude Code persisted outputs whose saved size exceeds logged text."""
+    saved_path = _extract_persisted_output_path(raw_out, tur)
+    persisted_size = safe_int(tur.get("persistedOutputSize"))
+    if persisted_size is not None:
+        logged_bytes = len(logged_output.encode("utf-8", errors="ignore"))
+        if persisted_size > logged_bytes:
+            return True, f"persistedOutputSize={persisted_size} exceeds logged output", saved_path
+        return False, None, None
+    if raw_out and _PERSISTED_OUTPUT_RE.search(raw_out):
+        return True, "persisted output truncated", saved_path
+    return False, None, None
+
+
+def _clear_read_persisted_truncations(
+    transcript: ParsedTranscript, persisted_paths: dict[int, str]
+) -> None:
+    """Clear persisted-output truncation when the saved file was later read in full."""
+    if not persisted_paths:
+        return
+    resolved_indices: set[int] = set()
+    for ev_idx, saved_path in persisted_paths.items():
+        norm_saved = posixpath.normpath(saved_path)
+        for r in transcript.file_reads:
+            if (
+                r.event_index > ev_idx
+                and r.has_result
+                and not r.is_error
+                and not r.truncated
+                and r.offset in (None, 0, 1)
+                and r.limit is None
+                and r.start_line in (None, 1)
+                and r.file_path
+                and posixpath.normpath(r.file_path.strip()) == norm_saved
+            ):
+                resolved_indices.add(ev_idx)
+                break
+    if not resolved_indices:
+        return
+    for ev in (
+        list(transcript.events)
+        + list(transcript.commands)
+        + list(transcript.searches)
+        + list(transcript.file_reads)
+        + list(transcript.paginations)
+    ):
+        if (
+            ev.event_index in resolved_indices
+            and ev.truncated
+            and isinstance(ev.truncation_reason, str)
+            and ev.truncation_reason.startswith("persisted")
+        ):
+            ev.truncated = False
+            ev.truncation_reason = None
+
+
 _NO_MATCH_SENTINELS = frozenset(
     {
         "no files found",
@@ -274,6 +351,7 @@ def parse_claude_code(
                         last_assistant_msg_id = msg_id
 
         elif rec_type in ("user", "attachment"):
+            is_synthetic_user = bool(record.get("isMeta") or record.get("isCompactSummary"))
             note_texts: list[str] = []
             if rec_type == "attachment":
                 att = record.get("attachment")
@@ -287,9 +365,12 @@ def parse_claude_code(
                         continue
                     btype = block.get("type")
                     if btype == "text" and isinstance(block.get("text"), str):
-                        transcript.user_texts.append(block["text"])
                         if "<task-notification>" in block["text"]:
                             note_texts.append(block["text"])
+                        elif not is_synthetic_user:
+                            transcript.user_texts.append(block["text"])
+                            if block["text"].strip():
+                                transcript.last_user_after_event_index = len(pending_list) - 1
                         continue
                     if btype != "tool_result":
                         continue
@@ -309,9 +390,12 @@ def parse_claude_code(
                     call.tool_use_result = tool_use_result
                     call.has_result = True
             elif isinstance(content, str):
-                transcript.user_texts.append(content)
                 if "<task-notification>" in content:
                     note_texts.append(content)
+                elif not is_synthetic_user:
+                    transcript.user_texts.append(content)
+                    if content.strip():
+                        transcript.last_user_after_event_index = len(pending_list) - 1
 
             for ntext in note_texts:
                 m_tid = re.search(r"<task-id>\s*([^<\s]+)\s*</task-id>", ntext)
@@ -354,8 +438,11 @@ def parse_claude_code(
     transcript.is_subagent = conv_records > 0 and sidechain_records == conv_records
 
     # Convert pending calls in chronological order into typed events
+    persisted_paths: dict[int, str] = {}
     for call in pending_list:
-        _materialize_claude_event(transcript, call)
+        _materialize_claude_event(transcript, call, persisted_paths)
+
+    _clear_read_persisted_truncations(transcript, persisted_paths)
 
     # Mark pagination cursors that were followed by later same-tool calls
     mark_followed_cursors(transcript.events, transcript.paginations)
@@ -368,7 +455,11 @@ def parse_claude_code(
     return transcript
 
 
-def _materialize_claude_event(transcript: ParsedTranscript, call: _PendingToolCall) -> None:
+def _materialize_claude_event(
+    transcript: ParsedTranscript,
+    call: _PendingToolCall,
+    persisted_paths: dict[int, str],
+) -> None:
     name = call.tool_name
     raw_in = call.raw_input
     raw_out = call.raw_output
@@ -442,6 +533,12 @@ def _materialize_claude_event(transcript: ParsedTranscript, call: _PendingToolCa
             ):
                 truncated = True
                 trunc_reason = f"showing up to line {parsed_read.end_line} of {meta_total}"
+        if not truncated:
+            truncated, trunc_reason, saved_path = _detect_persisted_truncation(
+                raw_out, parsed_read.content or raw_out, tur
+            )
+            if truncated and saved_path:
+                persisted_paths[call.event_index] = saved_path
         if tur.get("truncated") is True and not truncated:
             truncated = True
             trunc_reason = "toolUseResult.truncated=true"
@@ -497,6 +594,12 @@ def _materialize_claude_event(transcript: ParsedTranscript, call: _PendingToolCa
             result_limit=head_limit,
             observed_count=observed_count,
         )
+        if not truncated:
+            truncated, trunc_reason, saved_path = _detect_persisted_truncation(
+                raw_out, raw_out, tur
+            )
+            if truncated and saved_path:
+                persisted_paths[call.event_index] = saved_path
         if tur.get("truncated") is True and not truncated:
             truncated = True
             trunc_reason = "toolUseResult.truncated=true"
@@ -556,6 +659,12 @@ def _materialize_claude_event(transcript: ParsedTranscript, call: _PendingToolCa
             result_limit=result_limit,
             observed_count=match_count,
         )
+        if not truncated:
+            truncated, trunc_reason, saved_path = _detect_persisted_truncation(
+                raw_out, raw_out, tur
+            )
+            if truncated and saved_path:
+                persisted_paths[call.event_index] = saved_path
         if tur.get("truncated") is True and not truncated:
             truncated = True
             trunc_reason = "toolUseResult.truncated=true"
@@ -610,6 +719,15 @@ def _materialize_claude_event(transcript: ParsedTranscript, call: _PendingToolCa
             # synthesizing exit_code=1 (which grep/rg uses for "no matches").
 
         truncated, trunc_reason = detect_truncation(stdout, tool_name=name)
+        if not truncated and stderr:
+            truncated, trunc_reason = detect_truncation(stderr, tool_name=name)
+        if not truncated:
+            logged_out = f"{stdout}\n{stderr}" if stderr else stdout
+            truncated, trunc_reason, saved_path = _detect_persisted_truncation(
+                raw_out, logged_out, tur
+            )
+            if truncated and saved_path:
+                persisted_paths[call.event_index] = saved_path
         if tur.get("truncated") is True and not truncated:
             truncated = True
             trunc_reason = "toolUseResult.truncated=true"
@@ -804,6 +922,13 @@ def _materialize_claude_event(transcript: ParsedTranscript, call: _PendingToolCa
 
     # WebFetch, MCP tools (`mcp__*`), and any other custom/harness tools
     truncated, trunc_reason = detect_truncation(raw_out, tool_name=name)
+    if not truncated:
+        truncated, trunc_reason, saved_path = _detect_persisted_truncation(raw_out, raw_out, tur)
+        if truncated and saved_path:
+            persisted_paths[call.event_index] = saved_path
+    if tur.get("truncated") is True and not truncated:
+        truncated = True
+        trunc_reason = "toolUseResult.truncated=true"
     ev_generic = ToolEvent(
         event_id=call.event_id,
         event_index=call.event_index,

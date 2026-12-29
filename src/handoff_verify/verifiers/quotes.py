@@ -18,6 +18,10 @@ from handoff_verify.verifiers._paths import (
     normalize_path,
 )
 from handoff_verify.verifiers._redirects import collect_redirected_reads
+from handoff_verify.verifiers._truncation import (
+    format_truncated_tools,
+    relevant_truncated_events,
+)
 
 _ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 _ARROW_PREFIX_RE = re.compile(r"^\s*\d+→")
@@ -670,6 +674,17 @@ def verify_quotes(
 
     base_dirs = build_base_dirs(transcript.cwd, repo_root)
     corpus = _build_lazy_corpus(transcript, base_dirs)
+    user_entries = [
+        _LazyCorpusEntry(
+            source_kind="user",
+            file_path=None,
+            event_index=-1,
+            tool_name="user",
+            raw_text=utext,
+        )
+        for utext in transcript.user_texts
+        if utext and utext.strip()
+    ]
     findings: list[Finding] = []
 
     for claim in quote_claims:
@@ -731,6 +746,9 @@ def verify_quotes(
             if _observed_in_unattributed_output(snippet_norm, corpus, claimed_file=norm_path):
                 continue
 
+            if any(_matches(snippet_norm, u) for u in user_entries):
+                continue
+
             # Not found in the cited file; check if it actually appeared in a DIFFERENT file
             other_match = next(
                 (
@@ -768,6 +786,32 @@ def verify_quotes(
                 continue
 
             checked_sources = [f"{e.source_kind}#{e.event_index}" for e in file_entries]
+            trunc_hits = relevant_truncated_events(
+                transcript, claimed_file=claim.file_path, base_dirs=base_dirs
+            )
+            if trunc_hits:
+                trunc_label = format_truncated_tools(trunc_hits)
+                findings.append(
+                    Finding(
+                        severity="info",
+                        code="QUOTE_NOT_FOUND",
+                        claim=claim,
+                        evidence={
+                            "claimed_file": norm_path,
+                            "checked_events": checked_sources,
+                            "snippet_preview": preview,
+                            "reason": "truncated_output",
+                            "truncated_outputs": trunc_hits,
+                        },
+                        message=(
+                            f"Cannot verify quoted snippet `{preview}` for `{norm_path}`: "
+                            f"output from {trunc_label} was truncated, so it may have been "
+                            "omitted from the log."
+                        ),
+                    )
+                )
+                continue
+
             findings.append(
                 Finding(
                     severity="error",
@@ -802,6 +846,32 @@ def verify_quotes(
                 for entry in corpus
                 if entry.source_kind != "file_edit_old" or is_past_tense
             ):
+                continue
+
+            if any(_matches(snippet_norm, u) for u in user_entries):
+                continue
+
+            trunc_hits = relevant_truncated_events(transcript, claimed_file=None)
+            if trunc_hits:
+                trunc_label = format_truncated_tools(trunc_hits)
+                findings.append(
+                    Finding(
+                        severity="info",
+                        code="QUOTE_NOT_FOUND",
+                        claim=claim,
+                        evidence={
+                            "checked_entries": len(corpus),
+                            "snippet_preview": preview,
+                            "reason": "truncated_output",
+                            "truncated_outputs": trunc_hits,
+                        },
+                        message=(
+                            f"Cannot verify quoted snippet `{preview}`: output from "
+                            f"{trunc_label} was truncated, so it may have been omitted from "
+                            "the log."
+                        ),
+                    )
+                )
                 continue
 
             findings.append(

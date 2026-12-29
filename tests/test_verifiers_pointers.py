@@ -330,3 +330,133 @@ def test_pointer_live_repo_checks_not_found_out_of_bounds_and_drift(tmp_path: Pa
         verify_pointers(extract_claims(tr_clean, repo_root=tmp_path), tr_clean, repo_root=tmp_path)
         == []
     )
+
+
+def test_unread_file_becomes_info_only_for_relevant_cut_output() -> None:
+    import json
+
+    from handoff_verify.models import CommandEvent
+    from handoff_verify.parsers import auto_parse
+    from handoff_verify.pipeline import verify_transcript
+
+    # 1. Repo-wide git diff cut in same turn -> info note, passes even with --strict
+    cmd = CommandEvent(
+        event_index=0,
+        tool_name="Bash",
+        command="git diff",
+        stdout="diff --git a/src/a.py b/src/a.py\n... [29000 characters truncated] ...\nend",
+        truncated=True,
+        truncation_reason="toolUseResult.truncated=true",
+    )
+    tr_cut = ParsedTranscript(
+        source_format="claude_code",
+        cwd="/repo",
+        user_texts=["review"],
+        events=[cmd],
+        commands=[cmd],
+        final_text="The bug is at `src/pay.py:12`.",
+    )
+    rep_cut = verify_transcript(tr_cut, strict=True)
+    assert rep_cut.passed is True
+    assert [(f.severity, f.code) for f in rep_cut.findings] == [("info", "UNREAD_FILE")]
+    assert "truncated" in rep_cut.findings[0].message.lower()
+
+    # 2. File never read with NO cut output -> still warning (fails --strict)
+    ls_cmd = CommandEvent(event_index=0, tool_name="Bash", command="ls", stdout="src\n")
+    tr_none = ParsedTranscript(
+        source_format="claude_code",
+        cwd="/repo",
+        events=[ls_cmd],
+        commands=[ls_cmd],
+        final_text="The bug is at `src/pay.py:12`.",
+    )
+    rep_none = verify_transcript(tr_none, strict=True)
+    assert rep_none.passed is False
+    assert [(f.severity, f.code) for f in rep_none.findings] == [("warning", "UNREAD_FILE")]
+
+    # 3. Truncated Read of an UNRELATED file in the same turn -> still warning
+    other_read = FileReadEvent(
+        event_index=0,
+        tool_name="Read",
+        file_path="package-lock.json",
+        start_line=1,
+        end_line=2000,
+        content="{}",
+        truncated=True,
+        truncation_reason="truncated",
+    )
+    tr_other = ParsedTranscript(
+        source_format="claude_code",
+        cwd="/repo",
+        events=[other_read],
+        file_reads=[other_read],
+        final_text="The bug is at `src/pay.py:12`.",
+    )
+    rep_other = verify_transcript(tr_other, strict=True)
+    assert rep_other.passed is False
+    assert [(f.severity, f.code) for f in rep_other.findings] == [("warning", "UNREAD_FILE")]
+
+    # 4. Cut git diff in an EARLIER turn does NOT excuse an unread file in a later turn
+    lines = [
+        json.dumps(
+            {"type": "user", "uuid": "u1", "message": {"role": "user", "content": "check diff"}}
+        ),
+        json.dumps(
+            {
+                "type": "assistant",
+                "uuid": "u2",
+                "message": {
+                    "role": "assistant",
+                    "content": [
+                        {
+                            "type": "tool_use",
+                            "id": "t1",
+                            "name": "Bash",
+                            "input": {"command": "git diff"},
+                        }
+                    ],
+                },
+            }
+        ),
+        json.dumps(
+            {
+                "type": "user",
+                "uuid": "u3",
+                "message": {
+                    "role": "user",
+                    "content": [
+                        {"type": "tool_result", "tool_use_id": "t1", "content": "diff --git ..."}
+                    ],
+                },
+                "toolUseResult": {"stdout": "diff --git ...", "stderr": "", "truncated": True},
+            }
+        ),
+        json.dumps(
+            {
+                "type": "assistant",
+                "uuid": "u4",
+                "message": {"role": "assistant", "content": [{"type": "text", "text": "Checked."}]},
+            }
+        ),
+        json.dumps(
+            {
+                "type": "user",
+                "uuid": "u5",
+                "message": {"role": "user", "content": "where is the bug in pay.py?"},
+            }
+        ),
+        json.dumps(
+            {
+                "type": "assistant",
+                "uuid": "u6",
+                "message": {
+                    "role": "assistant",
+                    "content": [{"type": "text", "text": "The bug is at `src/pay.py:12`."}],
+                },
+            }
+        ),
+    ]
+    tr_earlier = auto_parse(lines)
+    rep_earlier = verify_transcript(tr_earlier, strict=True)
+    assert rep_earlier.passed is False
+    assert [(f.severity, f.code) for f in rep_earlier.findings] == [("warning", "UNREAD_FILE")]

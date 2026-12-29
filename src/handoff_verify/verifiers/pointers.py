@@ -42,6 +42,10 @@ from handoff_verify.verifiers._paths import (
     resolve_in_repo,
 )
 from handoff_verify.verifiers._redirects import RedirectProvenance, collect_redirected_reads
+from handoff_verify.verifiers._truncation import (
+    format_truncated_tools,
+    relevant_truncated_events,
+)
 
 _T = TypeVar("_T")
 
@@ -1156,28 +1160,57 @@ def verify_pointers(
             output_covers_range = c_start in output_lines and c_end in output_lines
             if not reads and not write_edits and not output_covers_range:
                 unread_fired = True
-                if in_searches:
-                    reason = "only listed/matched in search output without reading file contents"
-                elif edits:
-                    reason = "edited without reading file contents or line numbers"
-                else:
-                    reason = "never read in transcript"
                 line_label = f"line {c_start}" if c_start == c_end else f"lines {c_start}-{c_end}"
-                findings.append(
-                    Finding(
-                        severity="error",
-                        code="UNREAD_FILE",
-                        claim=claim,
-                        evidence={
-                            "file_path": norm_path,
-                            "claimed_range": [c_start, c_end],
-                            "observed_in_search": in_searches,
-                            "reason": reason,
-                        },
-                        message=f"Cited `{norm_path}` ({line_label}), but the file was {reason}.",
-                        suggestion=f"Read {line_label} of {norm_path}",
-                    )
+                trunc_hits = relevant_truncated_events(
+                    transcript, claimed_file=claim.file_path, base_dirs=base_dirs
                 )
+                if trunc_hits:
+                    trunc_label = format_truncated_tools(trunc_hits)
+                    findings.append(
+                        Finding(
+                            severity="info",
+                            code="UNREAD_FILE",
+                            claim=claim,
+                            evidence={
+                                "file_path": norm_path,
+                                "claimed_range": [c_start, c_end],
+                                "observed_in_search": in_searches,
+                                "reason": "truncated_output",
+                                "truncated_outputs": trunc_hits,
+                            },
+                            message=(
+                                f"Cannot verify `{norm_path}` ({line_label}): output from "
+                                f"{trunc_label} was truncated, so it may have been omitted "
+                                "from the log."
+                            ),
+                        )
+                    )
+                else:
+                    if in_searches:
+                        reason = (
+                            "only listed/matched in search output without reading file contents"
+                        )
+                    elif edits:
+                        reason = "edited without reading file contents or line numbers"
+                    else:
+                        reason = "never read in transcript"
+                    findings.append(
+                        Finding(
+                            severity="error",
+                            code="UNREAD_FILE",
+                            claim=claim,
+                            evidence={
+                                "file_path": norm_path,
+                                "claimed_range": [c_start, c_end],
+                                "observed_in_search": in_searches,
+                                "reason": reason,
+                            },
+                            message=(
+                                f"Cited `{norm_path}` ({line_label}), but the file was {reason}."
+                            ),
+                            suggestion=f"Read {line_label} of {norm_path}",
+                        )
+                    )
         else:
             # Naming a path is not a claim to have read it: messages list files to create, config
             # locations and patterns. No such flag was right on labelled real runs.

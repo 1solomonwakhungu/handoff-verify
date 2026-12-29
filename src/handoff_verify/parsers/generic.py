@@ -82,9 +82,11 @@ def parse_generic(
             continue
 
         if rec_type == "user":
-            transcript.user_texts.append(
-                extract_text_content(record.get("text") or record.get("content"))
-            )
+            if not (record.get("isMeta") or record.get("isCompactSummary")):
+                user_text = extract_text_content(record.get("text") or record.get("content"))
+                transcript.user_texts.append(user_text)
+                if user_text.strip():
+                    transcript.last_user_after_event_index = len(transcript.events) - 1
             continue
 
         if rec_type == "assistant":
