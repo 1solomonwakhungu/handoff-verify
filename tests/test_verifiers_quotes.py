@@ -1000,3 +1000,36 @@ def test_persisted_failed_cut_outputs_and_full_file_read_guard() -> None:
     rep_full = verify_transcript(auto_parse(full_read_plus_cut), strict=True)
     assert rep_full.passed is False
     assert [(f.severity, f.code) for f in rep_full.findings] == [("warning", "QUOTE_NOT_FOUND")]
+
+    # 4. Persisted grep output: warns TRUNCATED_SEARCH_OUTPUT if only preview seen,
+    #    clears when saved file is later read in full without truncation
+    grep_body = "".join(f"src/m{i}.py:{i}:foo(\n" for i in range(1, 50))
+    grep_tur = {
+        "stdout": grep_body,
+        "stderr": "",
+        "interrupted": False,
+        "persistedOutputPath": "/x/tool-results/b.txt",
+        "persistedOutputSize": 60000,
+    }
+    no_other = "There are no other usages of `foo` in `src/`."
+    persisted_grep_unread = [
+        _rec("user", {"role": "user", "content": "find"}),
+        *_tool("Bash", {"command": "grep -rn 'foo(' src/"}, persisted_text, tur=grep_tur, tid="t1"),
+        _rec("assistant", {"role": "assistant", "content": [{"type": "text", "text": no_other}]}),
+    ]
+    rep_pgu = verify_transcript(auto_parse(persisted_grep_unread), strict=True)
+    assert rep_pgu.passed is False
+    assert [(f.severity, f.code) for f in rep_pgu.findings] == [
+        ("warning", "TRUNCATED_SEARCH_OUTPUT")
+    ]
+
+    numbered_saved = "\n".join(f"{i + 1}\t{line}" for i, line in enumerate(grep_body.splitlines()))
+    persisted_grep_read = [
+        _rec("user", {"role": "user", "content": "find"}),
+        *_tool("Bash", {"command": "grep -rn 'foo(' src/"}, persisted_text, tur=grep_tur, tid="t1"),
+        *_tool("Read", {"file_path": "/x/tool-results/b.txt"}, numbered_saved, tid="t2"),
+        _rec("assistant", {"role": "assistant", "content": [{"type": "text", "text": no_other}]}),
+    ]
+    rep_pgr = verify_transcript(auto_parse(persisted_grep_read), strict=True)
+    assert rep_pgr.passed is True
+    assert rep_pgr.findings == []
