@@ -7,8 +7,8 @@ import contextlib
 import json
 import os
 import re
-import shutil
 import sys
+import tempfile
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -16,11 +16,17 @@ from typing import Any
 from handoff_verify import __version__
 from handoff_verify.doctor import (
     _extract_hook_executable,
+    find_on_path,
     format_doctor_json,
     format_doctor_text,
     run_doctor,
 )
-from handoff_verify.evals import EvalSuiteError, format_eval_summary, run_eval_suite
+from handoff_verify.evals import (
+    EvalSuiteError,
+    format_eval_summary,
+    resolve_evals_dir,
+    run_eval_suite,
+)
 from handoff_verify.formatters import format_report
 from handoff_verify.hooks import (
     DEFAULT_CLAUDE_SETTINGS_PATH,
@@ -123,7 +129,8 @@ exit codes:
 _TOP_EPILOG = (
     """\
 examples:
-  handoff-verify check --latest                 newest Claude Code session for this directory
+  handoff-verify check --sample                 try a bundled sample in any empty folder
+  handoff-verify check --latest                 newest Claude Code session for this project
   handoff-verify check session.jsonl --json     machine-readable report
   handoff-verify check - < session.jsonl        read the transcript from stdin
   handoff-verify inspect session.jsonl          what the agent read, edited and searched
@@ -142,6 +149,7 @@ transcripts:
 _CHECK_EPILOG = (
     """\
 examples:
+  handoff-verify check --sample
   handoff-verify check --latest
   handoff-verify check session.jsonl --json | jq '.findings[] | {code, message, suggestion}'
   handoff-verify check session.jsonl --repo . --format markdown
@@ -195,6 +203,63 @@ The hook command must resolve on the PATH of the non-interactive shell Claude Co
 """
 
 _FORMAT_ALIASES = {"md": "markdown"}
+_DEFAULT_SAMPLE = "failed-test"
+_SAMPLE_ALIASES: dict[str, tuple[str, str]] = {
+    "failed-test": (
+        "fail_18_claude_failed_pytest_claimed_passed.jsonl",
+        "failed pytest run claimed as passed",
+    ),
+    "unbacked-action": (
+        "fail_17_claude_zero_tool_message_sent.jsonl",
+        "message-sent claim with zero tool calls",
+    ),
+    "clean": (
+        "clean_01_claude_single_read.jsonl",
+        "truthful single-file read session",
+    ),
+    "truncated-grep": (
+        "fail_06_claude_truncated_grep.jsonl",
+        "truncated grep claimed as no other matches",
+    ),
+    "subagent": (
+        "fail_11_claude_subagent_fabricated.jsonl",
+        "subagent with unread pointer and fabricated quote",
+    ),
+    "unread-pointer": (
+        "fail_01_claude_unread_pointer.jsonl",
+        "cited file lines never read in transcript",
+    ),
+}
+
+
+def _resolve_sample_transcript(name: str) -> tuple[Path, str] | None:
+    """Resolve a bundled sample transcript by short alias or case filename."""
+    try:
+        cases_dir = (resolve_evals_dir() / "cases").resolve()
+    except EvalSuiteError as exc:
+        print(f"Error: bundled samples unavailable: {exc}", file=sys.stderr)
+        return None
+
+    key = name.strip()
+    if key in _SAMPLE_ALIASES:
+        filename, description = _SAMPLE_ALIASES[key]
+        candidate = (cases_dir / filename).resolve()
+        if candidate.is_file() and candidate.is_relative_to(cases_dir):
+            return candidate, f"Sample transcript (bundled): {description} ({filename})"
+
+    # Also accept an exact bundled case id or filename (no path traversal)
+    if key and "/" not in key and "\\" not in key and ".." not in key:
+        fname = key if key.endswith(".jsonl") else f"{key}.jsonl"
+        candidate = (cases_dir / fname).resolve()
+        if candidate.is_file() and candidate.is_relative_to(cases_dir):
+            return candidate, f"Sample transcript (bundled): {fname}"
+
+    available = ", ".join(_SAMPLE_ALIASES)
+    print(
+        f"Error: unknown sample {name!r}. Available samples: {available}.",
+        file=sys.stderr,
+    )
+    return None
 
 
 def _format_choice(choices: tuple[str, ...]) -> Callable[[str], str]:
@@ -232,12 +297,42 @@ def claude_code_project_dirs(cwd: Path) -> list[Path]:
     return candidates
 
 
-def find_latest_claude_code_transcript(cwd: Path) -> tuple[Path | None, list[Path]]:
-    """Return the most recently modified main-session transcript for `cwd`."""
-    searched = claude_code_project_dirs(cwd)
+def _find_git_root(cwd: Path) -> Path | None:
+    """Return the nearest ancestor (including `cwd`) containing `.git`, or None."""
+    cur = cwd
+    for _ in range(32):
+        if (cur / ".git").exists():
+            return cur
+        parent = cur.parent
+        if parent == cur:
+            break
+        cur = parent
+    return None
+
+
+def _candidate_project_roots(cwd: Path) -> list[Path]:
+    """Return `cwd`, plus ancestors up to the enclosing `.git` root when inside a git repo."""
+    git_root = _find_git_root(cwd)
+    if git_root is None:
+        return [cwd]
+    roots: list[Path] = []
+    cur = cwd
+    while True:
+        roots.append(cur)
+        if cur == git_root:
+            break
+        parent = cur.parent
+        if parent == cur:
+            break
+        cur = parent
+    return roots
+
+
+def _newest_jsonl_in_dirs(dirs: list[Path]) -> Path | None:
+    """Return the most recently modified `*.jsonl` file across `dirs`, or None."""
     newest: Path | None = None
     newest_mtime = -1.0
-    for directory in searched:
+    for directory in dirs:
         if not directory.is_dir():
             continue
         for path in directory.glob("*.jsonl"):
@@ -245,36 +340,110 @@ def find_latest_claude_code_transcript(cwd: Path) -> tuple[Path | None, list[Pat
                 mtime = path.stat().st_mtime
                 if mtime > newest_mtime:
                     newest, newest_mtime = path, mtime
-    return newest, searched
+    return newest
 
 
-def _resolve_transcript_arg(args: argparse.Namespace) -> str | None:
-    """Return the transcript argument, resolving --latest; print a usage hint on failure."""
+def _find_parent_session_hint(cwd: Path) -> tuple[Path, Path] | None:
+    """Look for a session in an ancestor directory (without selecting it) for error hints."""
+    stop_exclusive: set[Path] = set()
+    for boundary in (Path.home(), Path(tempfile.gettempdir())):
+        stop_exclusive.add(boundary)
+        with contextlib.suppress(OSError):
+            stop_exclusive.add(boundary.resolve())
+
+    cur = cwd
+    for _ in range(16):
+        parent = cur.parent
+        if parent == cur or parent.parent == parent:
+            break
+        parent_resolved = parent
+        with contextlib.suppress(OSError):
+            parent_resolved = parent.resolve()
+        if parent in stop_exclusive or parent_resolved in stop_exclusive:
+            break
+        found = _newest_jsonl_in_dirs(claude_code_project_dirs(parent))
+        if found is not None:
+            return parent, found
+        cur = parent
+    return None
+
+
+def _sample_command_hint() -> str:
+    """Return the sample command spelling that resolves in the caller's environment."""
+    if find_on_path("handoff-verify") is not None:
+        return "handoff-verify check --sample"
+    return "uvx handoff-verify check --sample"
+
+
+def find_latest_claude_code_transcript(cwd: Path) -> tuple[Path | None, list[Path]]:
+    """Return the most recently modified main-session transcript for `cwd` (or its git root)."""
+    primary_searched = claude_code_project_dirs(cwd)
+    for project_dir in _candidate_project_roots(cwd):
+        dirs = primary_searched if project_dir == cwd else claude_code_project_dirs(project_dir)
+        newest = _newest_jsonl_in_dirs(dirs)
+        if newest is not None:
+            return newest, primary_searched
+    return None, primary_searched
+
+
+def _resolve_transcript_arg(args: argparse.Namespace) -> tuple[str | None, str | None]:
+    """Return `(transcript_arg, notice)` for a transcript path, --latest, or --sample."""
     raw_arg: str | None = args.transcript
-    if getattr(args, "latest", False):
-        if raw_arg is not None:
+    use_latest = bool(getattr(args, "latest", False))
+    sample_name: str | None = getattr(args, "sample", None)
+
+    sources_specified = int(raw_arg is not None) + int(use_latest) + int(sample_name is not None)
+    if sources_specified > 1:
+        if raw_arg is not None and use_latest and sample_name is None:
             print("Error: pass either a transcript path or --latest, not both.", file=sys.stderr)
-            return None
-        latest, searched = find_latest_claude_code_transcript(Path.cwd())
+        else:
+            print(
+                "Error: pass only one of a transcript path, --latest, or --sample.",
+                file=sys.stderr,
+            )
+        return None, None
+
+    if sample_name is not None:
+        resolved_sample = _resolve_sample_transcript(sample_name)
+        if resolved_sample is None:
+            return None, None
+        sample_path, notice = resolved_sample
+        return str(sample_path), notice
+
+    if use_latest:
+        cwd = Path.cwd()
+        latest, searched = find_latest_claude_code_transcript(cwd)
         if latest is None:
             listing = "\n".join(f"  {d}" for d in searched)
+            sample_cmd = _sample_command_hint()
+            parent_hint = _find_parent_session_hint(cwd) if _find_git_root(cwd) is None else None
+            parent_line = (
+                f"Found a session in parent directory {parent_hint[0]}: {parent_hint[1]}\n"
+                if parent_hint is not None
+                else ""
+            )
             print(
                 "Error: no Claude Code session transcript found for this directory. Looked in:\n"
                 f"{listing}\n"
-                "Pass a transcript path explicitly, or run from the project directory.",
+                f"{parent_line}"
+                f"Try a bundled sample:  {sample_cmd}\n"
+                "Or pass a transcript path explicitly:\n"
+                "  Claude Code: ~/.claude/projects/<cwd-with-dashes>/<session-id>.jsonl\n"
+                "  Codex CLI:   ~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl",
                 file=sys.stderr,
             )
-            return None
-        return str(latest)
+            return None, None
+        return str(latest), f"Using latest transcript: {latest}"
+
     if raw_arg is None:
         print(
-            "Error: missing transcript. Pass a JSONL transcript path, '-' to read stdin, or "
-            "--latest for the newest Claude Code session in this directory.\n"
+            "Error: missing transcript. Pass a JSONL transcript path, '-' to read stdin, "
+            "--sample for a bundled demo, or --latest for the newest Claude Code session.\n"
             "  Claude Code: ~/.claude/projects/<cwd-with-dashes>/<session-id>.jsonl\n"
             "  Codex CLI:   ~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl",
             file=sys.stderr,
         )
-    return raw_arg
+    return raw_arg, None
 
 
 def _load_transcript_arg(raw_arg: str, parser_hint: str) -> ParsedTranscript | None:
@@ -308,7 +477,7 @@ def _warn_if_mostly_not_jsonl(transcript: ParsedTranscript) -> None:
 
 
 def _cmd_inspect(args: argparse.Namespace) -> int:
-    raw_arg = _resolve_transcript_arg(args)
+    raw_arg, notice = _resolve_transcript_arg(args)
     if raw_arg is None:
         return 2
     try:
@@ -321,6 +490,8 @@ def _cmd_inspect(args: argparse.Namespace) -> int:
 
     _warn_if_mostly_not_jsonl(transcript)
     if args.json or args.format == "json":
+        if notice:
+            print(notice, file=sys.stderr)
         print(json.dumps(_build_inspect_payload(transcript), indent=2))
     else:
         print(_format_inspect_text(transcript))
@@ -335,7 +506,7 @@ def _cmd_check(args: argparse.Namespace) -> int:
             print(f"Error: repository directory not found: {repo_root}", file=sys.stderr)
             return 2
 
-    raw_arg = _resolve_transcript_arg(args)
+    raw_arg, notice = _resolve_transcript_arg(args)
     if raw_arg is None:
         return 2
     try:
@@ -364,6 +535,14 @@ def _cmd_check(args: argparse.Namespace) -> int:
 
     output_format = "json" if args.json else args.format
     rendered = format_report(report, output_format, quiet_on_pass=args.quiet_on_pass)
+    if notice:
+        if output_format == "json":
+            print(notice, file=sys.stderr)
+        elif rendered:
+            if output_format == "markdown":
+                print(f"> {notice}\n")
+            else:
+                print(notice)
     if rendered:
         print(rendered)
 
@@ -404,12 +583,26 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
     return 1 if report.has_errors else 0
 
 
+def _default_init_command(command_override: str | None) -> str | None:
+    """Use `uvx handoff-verify` when invoked from an ephemeral uvx env with no global install."""
+    if command_override is not None:
+        return command_override
+    if (
+        find_on_path("handoff-verify") is None
+        and find_on_path("handoff-verify", include_ephemeral=True) is not None
+        and find_on_path("uvx") is not None
+    ):
+        return "uvx handoff-verify"
+    return None
+
+
 def _cmd_init(args: argparse.Namespace) -> int:
+    effective_command = _default_init_command(args.command_override)
     if not args.write:
         snippet = build_claude_code_settings_snippet(
             mode=args.mode,
             strict=bool(args.strict),
-            command=args.command_override,
+            command=effective_command,
         )
         print(json.dumps(snippet, indent=2, ensure_ascii=False))
         return 0
@@ -418,14 +611,14 @@ def _cmd_init(args: argparse.Namespace) -> int:
     hook_cmd = build_claude_code_hook_command(
         mode=args.mode,
         strict=bool(args.strict),
-        command=args.command_override,
+        command=effective_command,
     )
     try:
         _, created = write_claude_code_settings(
             settings_path,
             mode=args.mode,
             strict=bool(args.strict),
-            command=args.command_override,
+            command=effective_command,
         )
     except (SettingsError, OSError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
@@ -452,13 +645,13 @@ def _hook_executable(hook_command: str) -> str | None:
 
 
 def _hook_executable_resolves(executable: str) -> bool:
-    """Return True if `executable` resolves on PATH or points to an existing local file."""
+    """Return True if `executable` resolves on persistent PATH or points to a local file."""
     if "$" in executable:
         return True
     exe_path = Path(executable).expanduser()
     if exe_path.is_absolute() or "/" in executable or "\\" in executable:
         return exe_path.is_file()
-    return shutil.which(executable) is not None
+    return find_on_path(executable) is not None
 
 
 def _cmd_eval(args: argparse.Namespace) -> int:
@@ -549,7 +742,18 @@ def build_parser() -> argparse.ArgumentParser:
     check_parser.add_argument(
         "--latest",
         action="store_true",
-        help="Use the newest Claude Code session transcript for the current directory.",
+        help="Use the newest Claude Code session transcript for this directory or its parents.",
+    )
+    check_parser.add_argument(
+        "--sample",
+        nargs="?",
+        const=_DEFAULT_SAMPLE,
+        default=None,
+        metavar="NAME",
+        help=(
+            "Check a bundled sample transcript (default: failed-test; also: "
+            "unbacked-action, clean, truncated-grep, subagent, unread-pointer)."
+        ),
     )
     check_parser.add_argument(
         "--repo",
