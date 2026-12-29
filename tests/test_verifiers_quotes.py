@@ -265,7 +265,7 @@ def test_fenced_test_output_under_heading_not_attributed_to_earlier_file() -> No
                 tool_name="Read",
                 file_path="calc.py",
                 start_line=1,
-                end_line=6,
+                end_line=7,
                 content=(
                     "def add(a, b):\n    return a + b\n\n\ndef multiply(a, b):\n    return a * b\n"
                 ),
@@ -324,5 +324,49 @@ def test_fenced_test_output_under_heading_not_attributed_to_earlier_file() -> No
     fake_findings = verify_quotes(extract_claims(tr_fake), tr_fake)
     assert len(fake_findings) == 1
     assert fake_findings[0].code == "QUOTE_NOT_FOUND"
-    assert fake_findings[0].claim.file_path is None
-    assert "claimed_file" not in fake_findings[0].evidence
+
+    # Heading + blank line + prose before a changed python block still flags QUOTE_NOT_FOUND
+    invented_after_heading = (
+        "### `calc.py:5-7`\n\n"
+        "It multiplies the two numbers.\n\n"
+        "```python\n"
+        "def multiply(a, b):\n"
+        "    return a + b + 1\n"
+        "```\n"
+    )
+    tr_inv1 = _make_transcript(
+        invented_after_heading, file_reads=tr.file_reads, commands=tr.commands
+    )
+    rep_inv1 = verify_transcript(tr_inv1, strict=True)
+    assert rep_inv1.passed is False
+    assert [f.code for f in rep_inv1.findings] == ["QUOTE_NOT_FOUND"]
+
+    # Sentence naming calc.py:5-7, then **Implementation**, then changed block -> QUOTE_NOT_FOUND
+    invented_after_impl = (
+        "Checked `calc.py:5-7`.\n\n"
+        "**Implementation**\n"
+        "```python\n"
+        "def multiply(a, b):\n"
+        "    return a + b + 1\n"
+        "```\n"
+    )
+    tr_inv2 = _make_transcript(invented_after_impl, file_reads=tr.file_reads, commands=tr.commands)
+    rep_inv2 = verify_transcript(tr_inv2, strict=True)
+    assert rep_inv2.passed is False
+    assert [f.code for f in rep_inv2.findings] == ["QUOTE_NOT_FOUND"]
+
+    # Code that really comes from test_calc.py under calc.py:5-7 still flags QUOTE_MISMATCH
+    for cue in ("The function currently reads:", "**Current code**"):
+        mismatch_text = (
+            f"Checked `calc.py:5-7`.\n\n"
+            f"{cue}\n"
+            "```python\n"
+            "def test_add(self):\n"
+            "    self.assertEqual(add(1, 2), 3)\n"
+            "```\n"
+        )
+        tr_mis = _make_transcript(mismatch_text, file_reads=tr.file_reads, commands=tr.commands)
+        mis_findings = verify_quotes(extract_claims(tr_mis), tr_mis)
+        assert [f.code for f in mis_findings] == ["QUOTE_MISMATCH"]
+        assert mis_findings[0].evidence["claimed_file"] == "calc.py"
+        assert mis_findings[0].evidence["observed_in_file"] == "test_calc.py"

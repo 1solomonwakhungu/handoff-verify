@@ -535,7 +535,7 @@ def _observed_in_unattributed_output(
     for entry in corpus:
         if entry.file_path is not None or entry.source_kind not in ("command", "tool", "search"):
             continue
-        if not _matches(snippet, entry):
+        if not _matches(snippet, entry, allow_subsequence=True):
             continue
         if entry.source_kind != "command":
             return True
@@ -546,7 +546,7 @@ def _observed_in_unattributed_output(
             tool_name=entry.tool_name,
             raw_text="\n".join(entry.output_parts),
         )
-        if entry.output_parts and _matches(snippet, output_only):
+        if entry.output_parts and _matches(snippet, output_only, allow_subsequence=True):
             return True
     return False
 
