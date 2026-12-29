@@ -271,7 +271,7 @@ export function LandingPage({
                 and <em>&ldquo;I sent the message / all tests passed&rdquo;</em>{" "}
                 claims against what the agent ran. Run it as a
                 Claude Code Stop hook or CLI to audit subagent handoff reports
-                and Codex CLI transcripts locally — zero LLM calls, zero
+                and Codex CLI transcripts locally. Zero LLM calls, zero
                 third-party runtime dependencies, no API key.
               </p>
             </div>
@@ -347,7 +347,10 @@ export function LandingPage({
                 </div>
                 <div className="mt-1.5 text-[var(--t-ink-muted)]">
                   Sample transcript (bundled): failed pytest run claimed as
-                  passed (fail_18_claude_failed_pytest_claimed_passed.jsonl)
+                  passed{" "}
+                  <span className="break-all">
+                    (fail_18_claude_failed_pytest_claimed_passed.jsonl)
+                  </span>
                 </div>
                 <div className="mt-2 font-medium text-[var(--t-danger)]">
                   FAIL: 1 finding (1 error; 1 claim checked, 0 files read,
