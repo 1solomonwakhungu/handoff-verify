@@ -42,6 +42,7 @@ _PAST_TENSE_QUOTE_RE = re.compile(
 )
 _CALL_SHORTHAND_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_.]*)\(([^()]*)\)$")
 _IDENT_TOKEN_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+_SEPARATOR_LINE_RE = re.compile(r"[-=_*~─═·•.]{3,}")
 
 
 def _parse_grep_context_content(
@@ -174,6 +175,7 @@ class _LazyCorpusEntry:
     event_index: int
     tool_name: str
     raw_text: str
+    command: str = ""
     output_parts: tuple[str, ...] = ()  # command stdout/stderr without the command string
     _prepared: _NormalizedText | None = None
 
@@ -181,6 +183,13 @@ class _LazyCorpusEntry:
         if self._prepared is None:
             self._prepared = _prepare_text(self.raw_text)
         return self._prepared
+
+
+def _line_matches(s_ln: str, c_ln: str) -> bool:
+    s_compact = _compact_code(s_ln)
+    return _bounded_contains(s_ln, c_ln) or (
+        len(s_compact) >= 6 and _bounded_contains(s_compact, _compact_code(c_ln))
+    )
 
 
 def _ordered_subsequence_match(
@@ -192,19 +201,52 @@ def _ordered_subsequence_match(
     c_idx = 0
     c_len = len(corpus_lines)
     for s_ln in snippet_lines:
-        s_compact = _compact_code(s_ln)
         found = False
         while c_idx < c_len:
             c_ln = corpus_lines[c_idx]
             c_idx += 1
-            if _bounded_contains(s_ln, c_ln) or (
-                len(s_compact) >= 6 and _bounded_contains(s_compact, _compact_code(c_ln))
-            ):
+            if _line_matches(s_ln, c_ln):
                 found = True
                 break
         if not found:
             return False
     return True
+
+
+def _separator_subsequence_match(
+    snippet_lines: tuple[str, ...], corpus_lines: tuple[str, ...]
+) -> bool:
+    """Match snippet lines in order, allowing only blank or separator lines to be skipped."""
+    if len(snippet_lines) < 2 or not corpus_lines:
+        return False
+    c_len = len(corpus_lines)
+    for start in range(c_len):
+        if not _line_matches(snippet_lines[0], corpus_lines[start]):
+            continue
+        c_idx = start + 1
+        matched_all = True
+        for s_ln in snippet_lines[1:]:
+            while c_idx < c_len and _SEPARATOR_LINE_RE.fullmatch(corpus_lines[c_idx]):
+                c_idx += 1
+            if c_idx < c_len and _line_matches(s_ln, corpus_lines[c_idx]):
+                c_idx += 1
+            else:
+                matched_all = False
+                break
+        if matched_all:
+            return True
+    return False
+
+
+def _command_mentions_file(command: str, claimed_file: str) -> bool:
+    if not command or not claimed_file:
+        return False
+    for token in {claimed_file, posixpath.basename(claimed_file)}:
+        if token and re.search(
+            rf"(?<![A-Za-z0-9_.-]){re.escape(token)}(?![A-Za-z0-9_.-])", command
+        ):
+            return True
+    return False
 
 
 def _matches_call_shorthand(snippet_raw: str, corpus_flat: str) -> bool:
@@ -498,6 +540,7 @@ def _build_lazy_corpus(
                 event_index=cmd.event_index,
                 tool_name=cmd.tool_name,
                 raw_text=combined,
+                command=cmd.command,
                 output_parts=tuple(p for p in (cmd.stdout, cmd.stderr) if p),
             )
         )
@@ -523,6 +566,8 @@ def _build_lazy_corpus(
 def _observed_in_unattributed_output(
     snippet: _NormalizedText,
     corpus: list[_LazyCorpusEntry],
+    *,
+    claimed_file: str = "",
 ) -> bool:
     """Return True if the snippet was printed by a command/tool whose source file is unknown.
 
@@ -531,22 +576,39 @@ def _observed_in_unattributed_output(
     found verbatim in that output was observed; which file it came from is unverifiable, so
     it must not be reported as fabricated or misattributed. The command string itself never
     counts, otherwise grepping for a snippet would be enough to "observe" it.
+
+    Skipped lines are allowed only when the command does not mention the claimed file, or when
+    every skipped line is blank or a separator (such as ``-----`` or ``=====``), so a code
+    quote from ``cat pay.py`` or ``git show HEAD:pay.py`` cannot drop source lines.
     """
     for entry in corpus:
         if entry.file_path is not None or entry.source_kind not in ("command", "tool", "search"):
             continue
-        if not _matches(snippet, entry):
-            continue
-        if entry.source_kind != "command":
+        if entry.source_kind == "command":
+            if not entry.output_parts:
+                continue
+            target = _LazyCorpusEntry(
+                source_kind="command",
+                file_path=None,
+                event_index=entry.event_index,
+                tool_name=entry.tool_name,
+                raw_text="\n".join(entry.output_parts),
+            )
+        else:
+            target = entry
+
+        if _matches(snippet, target, allow_subsequence=False):
             return True
-        output_only = _LazyCorpusEntry(
-            source_kind="command",
-            file_path=None,
-            event_index=entry.event_index,
-            tool_name=entry.tool_name,
-            raw_text="\n".join(entry.output_parts),
-        )
-        if entry.output_parts and _matches(snippet, output_only):
+        if len(snippet.lines) < 2:
+            continue
+        if (
+            entry.source_kind == "command"
+            and entry.command
+            and not _command_mentions_file(entry.command, claimed_file)
+        ):
+            if _ordered_subsequence_match(snippet.lines, target.prepared().lines):
+                return True
+        elif _separator_subsequence_match(snippet.lines, target.prepared().lines):
             return True
     return False
 
@@ -666,7 +728,7 @@ def verify_quotes(
             if any(_matches(snippet_norm, entry) for entry in file_entries):
                 continue
 
-            if _observed_in_unattributed_output(snippet_norm, corpus):
+            if _observed_in_unattributed_output(snippet_norm, corpus, claimed_file=norm_path):
                 continue
 
             # Not found in the cited file; check if it actually appeared in a DIFFERENT file

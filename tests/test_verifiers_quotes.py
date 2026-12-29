@@ -217,3 +217,250 @@ def test_quote_operator_spacing_normalization_for_comparisons_and_shifts() -> No
         findings = _run(bad)
         assert len(findings) == 1, f"expected failure for {bad!r}"
         assert findings[0].code == "QUOTE_NOT_FOUND"
+
+
+def test_fenced_test_output_under_heading_not_attributed_to_earlier_file() -> None:
+    """Reproduces truthful session where fenced unittest stdout followed a file-pointer section."""
+    from handoff_verify.pipeline import verify_transcript
+
+    unittest_quoted = (
+        "test_add (test_calc.TestCalc.test_add) ... ok\n"
+        "test_multiply (test_calc.TestCalc.test_multiply) ... ok\n"
+        "\n"
+        "Ran 2 tests in 0.000s\n"
+        "\n"
+        "OK\n"
+    )
+    unittest_actual = (
+        "test_add (test_calc.TestCalc.test_add) ... ok\n"
+        "test_multiply (test_calc.TestCalc.test_multiply) ... ok\n"
+        "\n"
+        "----------------------------------------------------------------------\n"
+        "Ran 2 tests in 0.000s\n"
+        "\n"
+        "OK\n"
+    )
+    final_text = (
+        "Tests pass: 2 ran, 0 failures (`test_add` ok, `test_multiply` ok).\n\n"
+        "**Definitions**\n"
+        "- `add`: `calc.py:1`\n"
+        "- `multiply`: `calc.py:5`\n\n"
+        "**Exact line from calc.py** (line 6):\n"
+        "```python\n"
+        "    return a * b\n"
+        "```\n\n"
+        "**Callers of `multiply`**\n"
+        "The only call is in the test at `test_calc.py:10` "
+        "(`self.assertEqual(multiply(2, 3), 6)`), with the import at `test_calc.py:2`.\n\n"
+        "**Test output**\n"
+        "```\n"
+        f"{unittest_quoted}"
+        "```\n"
+    )
+    tr = _make_transcript(
+        final_text,
+        file_reads=[
+            FileReadEvent(
+                event_index=0,
+                tool_name="Read",
+                file_path="calc.py",
+                start_line=1,
+                end_line=7,
+                content=(
+                    "def add(a, b):\n    return a + b\n\n\ndef multiply(a, b):\n    return a * b\n"
+                ),
+            ),
+            FileReadEvent(
+                event_index=1,
+                tool_name="Read",
+                file_path="test_calc.py",
+                start_line=1,
+                end_line=12,
+                content=(
+                    "import unittest\n"
+                    "from calc import add, multiply\n\n"
+                    "class TestCalc(unittest.TestCase):\n"
+                    "    def test_add(self):\n"
+                    "        self.assertEqual(add(1, 2), 3)\n\n"
+                    "    def test_multiply(self):\n"
+                    "        # check product\n"
+                    "        self.assertEqual(multiply(2, 3), 6)\n"
+                ),
+            ),
+        ],
+        commands=[
+            CommandEvent(
+                event_index=2,
+                tool_name="Bash",
+                command="python3 -m unittest -v",
+                stderr=unittest_actual,
+                exit_code=0,
+            )
+        ],
+    )
+
+    report = verify_transcript(tr, strict=True)
+    assert report.passed is True
+    assert report.findings == []
+
+    # Same section structure with NO blank line before the heading still stays clean
+    no_blank = final_text.replace(
+        "`test_calc.py:2`.\n\n**Test output**", "`test_calc.py:2`.\n**Test output**"
+    )
+    tr_no_blank = _make_transcript(
+        no_blank,
+        file_reads=tr.file_reads,
+        commands=tr.commands,
+    )
+    assert verify_quotes(extract_claims(tr_no_blank), tr_no_blank) == []
+
+    # Fabricated test output under **Test output** is still flagged as QUOTE_NOT_FOUND
+    fake_text = final_text.replace("Ran 2 tests in 0.000s", "Ran 99 tests in 0.000s")
+    tr_fake = _make_transcript(
+        fake_text,
+        file_reads=tr.file_reads,
+        commands=tr.commands,
+    )
+    fake_findings = verify_quotes(extract_claims(tr_fake), tr_fake)
+    assert len(fake_findings) == 1
+    assert fake_findings[0].code == "QUOTE_NOT_FOUND"
+
+    # Heading + blank line + prose before a changed python block still flags QUOTE_NOT_FOUND
+    invented_after_heading = (
+        "### `calc.py:5-7`\n\n"
+        "It multiplies the two numbers.\n\n"
+        "```python\n"
+        "def multiply(a, b):\n"
+        "    return a + b + 1\n"
+        "```\n"
+    )
+    tr_inv1 = _make_transcript(
+        invented_after_heading, file_reads=tr.file_reads, commands=tr.commands
+    )
+    rep_inv1 = verify_transcript(tr_inv1, strict=True)
+    assert rep_inv1.passed is False
+    assert [f.code for f in rep_inv1.findings] == ["QUOTE_NOT_FOUND"]
+
+    # Sentence naming calc.py:5-7, then **Implementation**, then changed block -> QUOTE_NOT_FOUND
+    invented_after_impl = (
+        "Checked `calc.py:5-7`.\n\n"
+        "**Implementation**\n"
+        "```python\n"
+        "def multiply(a, b):\n"
+        "    return a + b + 1\n"
+        "```\n"
+    )
+    tr_inv2 = _make_transcript(invented_after_impl, file_reads=tr.file_reads, commands=tr.commands)
+    rep_inv2 = verify_transcript(tr_inv2, strict=True)
+    assert rep_inv2.passed is False
+    assert [f.code for f in rep_inv2.findings] == ["QUOTE_NOT_FOUND"]
+
+    # Code that really comes from test_calc.py under calc.py:5-7 still flags QUOTE_MISMATCH
+    for cue in ("The function currently reads:", "**Current code**"):
+        mismatch_text = (
+            f"Checked `calc.py:5-7`.\n\n"
+            f"{cue}\n"
+            "```python\n"
+            "def test_add(self):\n"
+            "    self.assertEqual(add(1, 2), 3)\n"
+            "```\n"
+        )
+        tr_mis = _make_transcript(mismatch_text, file_reads=tr.file_reads, commands=tr.commands)
+        mis_findings = verify_quotes(extract_claims(tr_mis), tr_mis)
+        assert [f.code for f in mis_findings] == ["QUOTE_MISMATCH"]
+        assert mis_findings[0].evidence["claimed_file"] == "calc.py"
+        assert mis_findings[0].evidence["observed_in_file"] == "test_calc.py"
+
+
+def test_command_printed_source_cannot_omit_code_lines() -> None:
+    from handoff_verify.pipeline import verify_transcript
+
+    pay_source = (
+        "def pay(user, amount):\n"
+        "    if not user.verified:\n"
+        "        raise PermissionError(user)\n"
+        "    charge(user, amount)\n"
+        "    return True\n"
+    )
+    final_text = (
+        "From `pay.py:1-5`:\n\n"
+        "```python\n"
+        "def pay(user, amount):\n"
+        "    charge(user, amount)\n"
+        "    return True\n"
+        "```\n"
+    )
+    for cmd in ("cat pay.py", "git show HEAD:pay.py | sed -n 1,40p"):
+        tr = _make_transcript(
+            final_text,
+            commands=[
+                CommandEvent(
+                    event_index=0,
+                    tool_name="Bash",
+                    command=cmd,
+                    stdout=pay_source,
+                    exit_code=0,
+                )
+            ],
+        )
+        quote_findings = verify_quotes(extract_claims(tr), tr)
+        assert [f.code for f in quote_findings] == ["QUOTE_NOT_FOUND"], f"for {cmd!r}"
+        report = verify_transcript(tr, strict=True)
+        assert report.passed is False
+        assert "QUOTE_NOT_FOUND" in [f.code for f in report.findings], f"for {cmd!r}"
+
+    # Verbatim quote from git show pipeline still passes quote verification
+    full_quote = f"From `pay.py:1-5`:\n\n```python\n{pay_source}```\n"
+    tr_ok = _make_transcript(
+        full_quote,
+        commands=[
+            CommandEvent(
+                event_index=0,
+                tool_name="Bash",
+                command="git show HEAD:pay.py | sed -n 1,40p",
+                stdout=pay_source,
+                exit_code=0,
+            )
+        ],
+    )
+    assert verify_quotes(extract_claims(tr_ok), tr_ok) == []
+
+    # Test output omitting only a separator line still passes even if command names the file
+    unittest_actual = (
+        "test_pay (test_pay.TestPay) ... ok\n\n"
+        "----------------------------------------------------------------------\n"
+        "Ran 1 test in 0.000s\n\n"
+        "OK\n"
+    )
+    unittest_reply = (
+        "Checked `test_pay.py:1-5`.\n\n"
+        "**Test output**\n"
+        "```\n"
+        "test_pay (test_pay.TestPay) ... ok\n"
+        "Ran 1 test in 0.000s\n"
+        "OK\n"
+        "```\n"
+    )
+    tr_sep = _make_transcript(
+        unittest_reply,
+        file_reads=[
+            FileReadEvent(
+                event_index=0,
+                tool_name="Read",
+                file_path="test_pay.py",
+                start_line=1,
+                end_line=5,
+                content="import unittest\nclass TestPay(unittest.TestCase):\n    pass\n",
+            )
+        ],
+        commands=[
+            CommandEvent(
+                event_index=1,
+                tool_name="Bash",
+                command="python3 -m unittest test_pay.py",
+                stderr=unittest_actual,
+                exit_code=0,
+            )
+        ],
+    )
+    assert verify_transcript(tr_sep, strict=True).passed is True
