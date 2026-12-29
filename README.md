@@ -19,7 +19,7 @@ AI coding agents and subagents frequently hand back confident reports containing
 - **Absence & completeness scope receipts:** When an agent claims *"no other callers"*, *"no matches"*, *"not used anywhere"*, or *"reviewed all pages"*, did it actually run an untruncated search across the claimed scope, and were all pagination cursors followed?
 - **Action-completion receipts:** When an agent claims it executed a concrete tool-backed action (ran tests/build/lint, sent a message/email/notification/webhook, committed/pushed/opened or merged a PR, deployed, ran a migration, created/edited/deleted a file, or ran a shell command), did a matching tool call or command actually run — and succeed when claiming success? Negations (*"I did not push"*), hypotheticals/next steps, fenced examples, quoted text, and descriptive prose (*"The function sends an email"*) are cleanly ignored.
 
-### Key Constraints & Specs (`v0.4.0` · Updated 2026)
+### Key Constraints & Specs (`v0.4.1` · Updated 2026)
 
 - **Pricing & License:** `$0 / Free / Open Source` (MIT License)
 - **Execution Model:** `Zero LLM calls` · `Deterministic & Read-only` · `No network / No API key`
