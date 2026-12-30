@@ -269,8 +269,26 @@ def _inspect_settings_file(path: Path) -> dict[str, Any]:
     return info
 
 
+def _plugin_enabled_overrides(base: Path) -> dict[str, bool]:
+    """Read `enabledPlugins` booleans from Claude settings files (local overrides user)."""
+    overrides: dict[str, bool] = {}
+    for name in ("settings.json", "settings.local.json"):
+        cfg = base / name
+        if not cfg.is_file():
+            continue
+        try:
+            data = json.loads(cfg.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+            continue
+        if isinstance(data, dict) and isinstance(data.get("enabledPlugins"), dict):
+            for key, val in data["enabledPlugins"].items():
+                if isinstance(key, str) and isinstance(val, bool):
+                    overrides[key] = val
+    return overrides
+
+
 def _detect_claude_plugin(claude_dirs: list[Path]) -> Path | None:
-    """Return installed_plugins.json path if handoff-verify is registered as a Claude plugin."""
+    """Return installed_plugins.json path if handoff-verify is registered and enabled."""
     for base in claude_dirs:
         installed = base / "plugins" / "installed_plugins.json"
         if not installed.is_file():
@@ -282,10 +300,13 @@ def _detect_claude_plugin(claude_dirs: list[Path]) -> Path | None:
             data = json.loads(raw)
             if not isinstance(data, dict):
                 continue
+            enabled_overrides = _plugin_enabled_overrides(base)
             plugins = data.get("plugins", data)
             if isinstance(plugins, dict):
                 for key, val in plugins.items():
                     if "handoff-verify" not in key:
+                        continue
+                    if enabled_overrides.get(key) is False:
                         continue
                     if isinstance(val, dict) and val.get("enabled") is False:
                         continue
@@ -304,6 +325,7 @@ def _detect_claude_plugin(claude_dirs: list[Path]) -> Path | None:
                         isinstance(item, dict)
                         and "handoff-verify" in str(item.get("name", ""))
                         and item.get("enabled") is not False
+                        and enabled_overrides.get(str(item.get("name", ""))) is not False
                     ):
                         return installed
         except (OSError, UnicodeDecodeError, json.JSONDecodeError):
@@ -438,6 +460,20 @@ def run_doctor(
                     f"({launcher_path})"
                 ),
                 details=details,
+            )
+        )
+    elif plugin_path is not None and not any(item["missing_executables"] for item in inspected):
+        checks.append(
+            DoctorCheck(
+                name="binary_on_path",
+                status="ok",
+                summary=f"Claude Code plugin bundles its own launcher ({plugin_path})",
+                details={
+                    "found": False,
+                    "path": None,
+                    "plugin_installed": True,
+                    "plugin_registry": str(plugin_path),
+                },
             )
         )
     elif ephemeral_bin:

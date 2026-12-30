@@ -4,7 +4,7 @@
   "displayName": "handoff-verify",
   "version": "0.4.1",
   "icon": "./docs/brand/handoff-verify-icon-512.png",
-  "description": "Checks an agent's final reply against its local tool-call transcript before you trust or repeat it. Verifies path:line pointers, verbatim code quotes, absence/completeness claims, and tool-backed action claims locally with Python stdlib and no LLM or network calls.",
+  "description": "Checks an agent's final reply against the log of its own tool calls. Reports an error when a command failed and the reply says it passed, and warns about cited lines it never read, quotes it never saw, and searches or actions the log does not show. Runs locally in Python, with no LLM or network calls. A clean pass does not prove the reply is true.",
   "author": {
     "name": "harlo.dev",
     "url": "https://github.com/1solomonwakhungu"
