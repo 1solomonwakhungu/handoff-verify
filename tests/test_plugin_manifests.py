@@ -72,6 +72,9 @@ def test_portable_plugin_manifest_schema_and_parity() -> None:
     assert portable["homepage"] == pyproject["project"]["urls"]["Homepage"]
     assert portable["repository"] == pyproject["project"]["urls"]["Repository"]
 
+    assert claude["displayName"] == "handoff-verify"
+    assert claude["author"]["name"] == "harlo.dev"
+
     # Identity parity between portable root plugin.json and .claude-plugin/plugin.json
     for key in (
         "name",

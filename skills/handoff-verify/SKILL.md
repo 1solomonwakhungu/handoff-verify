@@ -1,31 +1,35 @@
 ---
 name: handoff-verify
-description: 'Use when reviewing a subagent report or agent handoff before trusting or repeating it, when asked to verify, audit, or fact-check what an agent claimed (hallucinated file/line citations, made-up code quotes, "no other callers", "not used anywhere", "checked all files", "reviewed all pages", or unbacked action claims like "message was sent", "all tests passed", "pushed to origin", "deployed"), when a Stop or SubagentStop hook prints "handoff-verify: FAIL", when auditing a Claude Code or Codex CLI transcript, or when asked to set up Stop/SubagentStop verification hooks. Checks every path:line pointer, quoted snippet, absence/completeness claim, and tool-backed action-completion claim in the final message against the tool-call transcript. Deterministic, local, read-only, no network or LLM calls. Does not judge whether code is correct or tests pass. First command: uvx handoff-verify check <transcript.jsonl> --repo . --format markdown --quiet-on-pass'
+description: 'Use when reviewing a subagent report or agent handoff before trusting or repeating it, when asked to verify, audit, or fact-check what an agent claimed (hallucinated file/line citations, made-up code quotes, "no other callers", "not used anywhere", "checked all files", "reviewed all pages", or unbacked action claims like "message was sent", "all tests passed", "pushed to origin", "deployed"), when a Stop or SubagentStop hook prints "handoff-verify: FAIL", when auditing a Claude Code or Codex CLI transcript, or when asked to set up Stop/SubagentStop verification hooks. Checks every path:line pointer, quoted snippet, absence/completeness claim, and tool-backed action-completion claim in the final message against the tool-call transcript. Deterministic, local, read-only, no network or LLM calls. Does not judge whether code is correct or tests pass. First command: handoff-verify check <transcript.jsonl> --repo . --format markdown --quiet-on-pass (or the bundled scripts/handoff-verify launcher when installed as a Claude Code plugin)'
 license: MIT
-compatibility: Requires uv (uvx) or pipx; Python >= 3.11. Reads Claude Code and Codex CLI JSONL transcripts. Hook auto-wiring (init) is Claude Code only.
+compatibility: Requires Python >= 3.11 (stdlib only; zero third-party runtime dependencies). Bundled in the Claude Code plugin; standalone skill installs expect handoff-verify on PATH. Reads Claude Code and Codex CLI JSONL transcripts. Hook auto-wiring (init) is Claude Code only.
 ---
 
 # handoff-verify
 
-**Run `handoff-verify ...`** (if not on `PATH`, prefix with `uvx handoff-verify ...`; no `uv`? use `pipx run handoff-verify ...`).
+**Run `"${CLAUDE_PLUGIN_ROOT}/scripts/handoff-verify" ...`** when loaded as a Claude Code plugin (runs the bundled source directly with Python >= 3.11; no separate install or package launcher needed). Otherwise run `handoff-verify ...` from `PATH`.
 
 Deterministically verifies every `path:line` pointer, quoted code snippet, absence/completeness claim (`"no other callers"`, `"not used anywhere"`, `"checked all files"`, `"reviewed all pages"`), and tool-backed action-completion claim (`"message was sent"`, `"all tests passed"`, `"pushed to origin"`, `"deployed"`) in an agent's final report against what the tool-call transcript actually read, searched, and executed.
 
 ## When to Run
 
+Use `HV="${CLAUDE_PLUGIN_ROOT}/scripts/handoff-verify"; [ -x "$HV" ] || HV="handoff-verify"` so the command works both inside the Claude Code plugin and with a global install.
+
 | Situation | Action |
 | --- | --- |
-| A subagent returned a report and you are about to trust or repeat its citations/absence claims | Run `handoff-verify check` on the subagent's transcript before relaying it (see command below) |
+| A subagent returned a report and you are about to trust or repeat its citations/absence claims | Run `"$HV" check` on the subagent's transcript before relaying it (see command below) |
 | A `Stop` or `SubagentStop` hook prints `handoff-verify: FAIL` | Read each finding (`severity`, `code`, `claim`, `suggestion`), run the missing read or search, and fix or qualify the claim before finishing |
-| Auditing a finished Claude Code or Codex CLI session | `handoff-verify check <transcript.jsonl> --format markdown --quiet-on-pass` *(drop `--repo .` on older transcripts so later disk edits do not trigger `STALE_FILE_READ`; `--latest` finds Claude Code main sessions only, never subagents or Codex)* |
-| Checking what files, search roots, truncations, or unread cursors a transcript actually recorded | `handoff-verify inspect <transcript.jsonl> --json` *(or `inspect --latest` for Claude Code main sessions)* |
-| User asks to wire Claude Code `Stop` / `SubagentStop` hooks | Only when the user asks for hook setup. Run `handoff-verify doctor` first; if `claude_hooks` is OK (e.g. plugin already installed), stop to avoid double-wiring. Otherwise tell the user which settings file will change and run `handoff-verify init --write --command "uvx handoff-verify"` (add `--settings .claude/settings.local.json` to keep it out of git; use `--mode block` only when the user asks). Under `uvx`, a `binary_on_path` warning is expected (`doctor` exits `0` on warnings). |
+| Auditing a finished Claude Code or Codex CLI session | `"$HV" check <transcript.jsonl> --format markdown --quiet-on-pass` *(drop `--repo .` on older transcripts so later disk edits do not trigger `STALE_FILE_READ`; `--latest` finds Claude Code main sessions only, never subagents or Codex)* |
+| Checking what files, search roots, truncations, or unread cursors a transcript actually recorded | `"$HV" inspect <transcript.jsonl> --json` *(or `inspect --latest` for Claude Code main sessions)* |
+| User asks to wire Claude Code `Stop` / `SubagentStop` hooks | Only when the user asks for hook setup. Run `"$HV" doctor` first; if `claude_hooks` is OK (e.g. plugin already installed), stop to avoid double-wiring. Otherwise tell the user which settings file will change and run `"$HV" init --write` (add `--settings .claude/settings.local.json` to keep it out of git; use `--mode block` only when the user asks). |
 
 Check the most recent Claude Code subagent transcript for this repo (if several subagents ran, pass the file matching the agent ID from the Agent tool result instead of `head -1`):
 
 ```bash
+HV="${CLAUDE_PLUGIN_ROOT}/scripts/handoff-verify"
+[ -x "$HV" ] || HV="handoff-verify"
 proj="${CLAUDE_CONFIG_DIR:-$HOME/.claude}/projects/$(pwd | sed 's/[^A-Za-z0-9]/-/g')"
-handoff-verify check "$(ls -t "$proj"/*/subagents/agent-*.jsonl | head -1)" --repo . --format markdown --quiet-on-pass
+"$HV" check "$(ls -t "$proj"/*/subagents/agent-*.jsonl | head -1)" --repo . --format markdown --quiet-on-pass
 ```
 
 > **Critical timing rule:** `check` inspects the last assistant text already written to the JSONL file. It cannot see a report you have not sent, and inside your own live session `check --latest` usually reads your most recent mid-turn preamble (0 claims, silent pass). For your own final message, use the `Stop` hook. Use `check` on finished subagent transcripts and past sessions.

@@ -6,7 +6,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "\"${CLAUDE_PLUGIN_ROOT}/bin/handoff-verify\" hook claude-code --mode advise"
+            "command": "\"${CLAUDE_PLUGIN_ROOT}/scripts/handoff-verify\" hook claude-code --mode advise"
           }
         ]
       }
@@ -16,7 +16,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "\"${CLAUDE_PLUGIN_ROOT}/bin/handoff-verify\" hook claude-code --mode advise"
+            "command": "\"${CLAUDE_PLUGIN_ROOT}/scripts/handoff-verify\" hook claude-code --mode advise"
           }
         ]
       }

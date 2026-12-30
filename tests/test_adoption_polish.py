@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import json
 import os
+import re
+import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -812,29 +815,33 @@ def test_doctor_and_init_handle_ephemeral_uvx_environment(
     assert "not on PATH" in capsys.readouterr().out
 
 
-# --- 4: Claude Code plugin packaging & bin launcher ---
+# --- 4: Claude Code plugin packaging & scripts launcher ---
 
 
-def test_claude_plugin_manifests_and_bin_launcher() -> None:
+def test_claude_plugin_manifests_and_scripts_launcher(tmp_path: Path) -> None:
     plugin_json = json.loads((REPO_ROOT / ".claude-plugin" / "plugin.json").read_text("utf-8"))
     marketplace_json = json.loads(
         (REPO_ROOT / ".claude-plugin" / "marketplace.json").read_text("utf-8")
     )
     hooks_json = json.loads((REPO_ROOT / "hooks" / "hooks.json").read_text("utf-8"))
 
+    assert not (REPO_ROOT / "bin").exists(), "top-level bin/ is refused by claude.ai directory"
     assert plugin_json["name"] == "handoff-verify"
+    assert plugin_json["displayName"] == "handoff-verify"
     assert plugin_json["version"] == __version__
+    assert plugin_json["author"]["name"] == "harlo.dev"
     assert marketplace_json["name"] == "handoff-verify"
     assert marketplace_json["plugins"][0]["name"] == "handoff-verify"
     assert set(hooks_json["hooks"].keys()) == {"SubagentStop", "Stop"}
     for event_name in ("SubagentStop", "Stop"):
         cmd = hooks_json["hooks"][event_name][0]["hooks"][0]["command"]
-        assert "${CLAUDE_PLUGIN_ROOT}/bin/handoff-verify" in cmd
+        assert "${CLAUDE_PLUGIN_ROOT}/scripts/handoff-verify" in cmd
         assert "hook claude-code" in cmd
 
-    launcher = REPO_ROOT / "bin" / "handoff-verify"
+    launcher = REPO_ROOT / "scripts" / "handoff-verify"
     assert launcher.is_file()
     assert os.access(launcher, os.X_OK)
+    assert "/.." not in launcher.read_text("utf-8")
 
     env = dict(os.environ)
     env["CLAUDE_PLUGIN_ROOT"] = str(REPO_ROOT)
@@ -892,3 +899,51 @@ def test_claude_plugin_manifests_and_bin_launcher() -> None:
         ).returncode
         == 127
     )
+
+    # SKILL.md uses bundled scripts/handoff-verify via ${CLAUDE_PLUGIN_ROOT} with no unpinned uvx
+    skill_text = (REPO_ROOT / "skills" / "handoff-verify" / "SKILL.md").read_text("utf-8")
+    assert "${CLAUDE_PLUGIN_ROOT}/scripts/handoff-verify" in skill_text
+    assert "uvx " not in skill_text
+    assert "pipx run" not in skill_text
+
+    # Run the skill's bash snippet with ${CLAUDE_PLUGIN_ROOT} substituted on a PATH with no
+    # handoff-verify and no uvx, matching a plugin-only Claude Code install.
+    match = re.search(r"```bash\n(.*?)\n```", skill_text, re.DOTALL)
+    assert match is not None
+    snippet = match.group(1).replace("${CLAUDE_PLUGIN_ROOT}", str(REPO_ROOT))
+
+    repo_dir = tmp_path / "demo-repo"
+    repo_dir.mkdir()
+    cfg_dir = tmp_path / "claude-cfg"
+    slug = re.sub(r"[^A-Za-z0-9]", "-", str(repo_dir.resolve()))
+    subagent_dir = cfg_dir / "projects" / slug / "sess-1" / "subagents"
+    subagent_dir.mkdir(parents=True)
+    sample_src = REPO_ROOT / "evals" / "cases" / "fail_18_claude_failed_pytest_claimed_passed.jsonl"
+    (subagent_dir / "agent-a1.jsonl").write_text(sample_src.read_text("utf-8"), encoding="utf-8")
+
+    # Build a restricted PATH with Python >= 3.11 and basic POSIX tools only (no uvx/handoff-verify)
+    restricted_bin = tmp_path / "restricted-bin"
+    restricted_bin.mkdir()
+    (restricted_bin / "python3").symlink_to(sys.executable)
+    for util in ("sh", "ls", "head", "sed", "pwd", "dirname", "uname", "readlink"):
+        found = shutil.which(util)
+        if found:
+            (restricted_bin / util).symlink_to(found)
+    assert not (restricted_bin / "handoff-verify").exists()
+    assert not (restricted_bin / "uvx").exists()
+
+    skill_env = {
+        "PATH": str(restricted_bin),
+        "HOME": str(tmp_path),
+        "CLAUDE_CONFIG_DIR": str(cfg_dir),
+    }
+    proc_skill = subprocess.run(
+        ["/bin/sh", "-c", snippet],
+        cwd=repo_dir,
+        capture_output=True,
+        text=True,
+        env=skill_env,
+        check=False,
+    )
+    assert proc_skill.returncode == 1
+    assert "ACTION_EXECUTION_FAILED" in proc_skill.stdout
