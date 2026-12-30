@@ -86,7 +86,7 @@ export default function PrivacyPage() {
       <main className="flex-1 mx-auto w-full max-w-3xl px-5 sm:px-8 pt-10 sm:pt-14 pb-20 flex flex-col gap-8">
         <div className="flex flex-col gap-3">
           <TonalChip tone="neutral" className="self-start">
-            Privacy · {UPDATED_LABEL}
+            Privacy · Updated December 30, 2026
           </TonalChip>
           <h1 className="t-headline text-[30px] sm:text-[40px] leading-[1.12]">
             What handoff-verify reads, writes, and sends
@@ -130,13 +130,15 @@ export default function PrivacyPage() {
           padding="md"
           className="flex flex-col gap-3"
         >
-          <h2 className="t-headline text-[20px]">Nothing is sent or stored</h2>
+          <h2 className="t-headline text-[20px]">
+            The tool sends and stores nothing
+          </h2>
           <p className="text-[14.5px] leading-[1.65] text-[var(--t-ink-secondary)]">
             The CLI and plugin have no connectors, make no network calls, and
             include no telemetry. Each check runs in memory and ends when the
             check ends. When triggered by a Claude Code hook, the report is
             added to the current Claude Code session log, which Claude Code
-            manages.
+            manages. Claude sees the report like any other text in that session.
           </p>
           <p className="text-[14.5px] leading-[1.65] text-[var(--t-ink-secondary)]">
             <code className="font-mono text-[0.9em]">handoff-verify</code> is
