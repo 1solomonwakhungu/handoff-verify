@@ -89,7 +89,7 @@ Or test locally from a clone without installing:
 claude --plugin-dir /path/to/handoff-verify
 ```
 
-The plugin bundles `Stop` and `SubagentStop` hooks (`hooks/hooks.json`), a standalone `bin/handoff-verify` launcher (uses system Python 3.11+ or `uv`-managed Python against the bundled `src/`), and `skills/handoff-verify/SKILL.md`.
+The plugin bundles `Stop` and `SubagentStop` hooks (`hooks/hooks.json`), a standalone `scripts/handoff-verify` launcher (uses system Python 3.11+ or `uv`-managed Python against the bundled `src/`), and `skills/handoff-verify/SKILL.md` (which invokes the bundled launcher directly via `${CLAUDE_PLUGIN_ROOT}/scripts/handoff-verify`).
 
 ### From source
 

@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import json
 import os
+import re
+import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -812,29 +815,33 @@ def test_doctor_and_init_handle_ephemeral_uvx_environment(
     assert "not on PATH" in capsys.readouterr().out
 
 
-# --- 4: Claude Code plugin packaging & bin launcher ---
+# --- 4: Claude Code plugin packaging & scripts launcher ---
 
 
-def test_claude_plugin_manifests_and_bin_launcher() -> None:
+def test_claude_plugin_manifests_and_scripts_launcher(tmp_path: Path) -> None:
     plugin_json = json.loads((REPO_ROOT / ".claude-plugin" / "plugin.json").read_text("utf-8"))
     marketplace_json = json.loads(
         (REPO_ROOT / ".claude-plugin" / "marketplace.json").read_text("utf-8")
     )
     hooks_json = json.loads((REPO_ROOT / "hooks" / "hooks.json").read_text("utf-8"))
 
+    assert not (REPO_ROOT / "bin").exists(), "top-level bin/ is refused by claude.ai directory"
     assert plugin_json["name"] == "handoff-verify"
+    assert plugin_json["displayName"] == "handoff-verify"
     assert plugin_json["version"] == __version__
+    assert plugin_json["author"]["name"] == "harlo.dev"
     assert marketplace_json["name"] == "handoff-verify"
     assert marketplace_json["plugins"][0]["name"] == "handoff-verify"
     assert set(hooks_json["hooks"].keys()) == {"SubagentStop", "Stop"}
     for event_name in ("SubagentStop", "Stop"):
         cmd = hooks_json["hooks"][event_name][0]["hooks"][0]["command"]
-        assert "${CLAUDE_PLUGIN_ROOT}/bin/handoff-verify" in cmd
+        assert "${CLAUDE_PLUGIN_ROOT}/scripts/handoff-verify" in cmd
         assert "hook claude-code" in cmd
 
-    launcher = REPO_ROOT / "bin" / "handoff-verify"
+    launcher = REPO_ROOT / "scripts" / "handoff-verify"
     assert launcher.is_file()
     assert os.access(launcher, os.X_OK)
+    assert "/.." not in launcher.read_text("utf-8")
 
     env = dict(os.environ)
     env["CLAUDE_PLUGIN_ROOT"] = str(REPO_ROOT)
@@ -892,3 +899,174 @@ def test_claude_plugin_manifests_and_bin_launcher() -> None:
         ).returncode
         == 127
     )
+
+    # SKILL.md uses bundled scripts/handoff-verify via ${CLAUDE_PLUGIN_ROOT} with no unpinned uvx
+    skill_text = (REPO_ROOT / "skills" / "handoff-verify" / "SKILL.md").read_text("utf-8")
+    assert "${CLAUDE_PLUGIN_ROOT}/scripts/handoff-verify" in skill_text
+    assert "uvx " not in skill_text
+    assert "pipx run" not in skill_text
+
+    # Run the skill's subagent bash snippet with ${CLAUDE_PLUGIN_ROOT} substituted on a PATH with
+    # no handoff-verify and no uvx, matching a plugin-only Claude Code install.
+    blocks = re.findall(r"```bash\n(.*?)\n```", skill_text, re.DOTALL)
+    snippet_template = next((b for b in blocks if "subagents/agent-*.jsonl" in b), None)
+    assert snippet_template is not None
+    snippet = snippet_template.replace("${CLAUDE_PLUGIN_ROOT}", str(REPO_ROOT))
+
+    repo_dir = tmp_path / "demo-repo"
+    repo_dir.mkdir()
+    cfg_dir = tmp_path / "claude-cfg"
+    slug = re.sub(r"[^A-Za-z0-9]", "-", str(repo_dir.resolve()))
+    subagent_dir = cfg_dir / "projects" / slug / "sess-1" / "subagents"
+    subagent_dir.mkdir(parents=True)
+    sample_src = REPO_ROOT / "evals" / "cases" / "fail_18_claude_failed_pytest_claimed_passed.jsonl"
+    (subagent_dir / "agent-a1.jsonl").write_text(sample_src.read_text("utf-8"), encoding="utf-8")
+
+    # Build a restricted PATH with Python >= 3.11 and basic POSIX tools only (no uvx/handoff-verify)
+    restricted_bin = tmp_path / "restricted-bin"
+    restricted_bin.mkdir()
+    (restricted_bin / "python3").symlink_to(sys.executable)
+    for util in ("sh", "ls", "head", "sed", "pwd", "dirname", "uname", "readlink"):
+        found = shutil.which(util)
+        if found:
+            (restricted_bin / util).symlink_to(found)
+    assert not (restricted_bin / "handoff-verify").exists()
+    assert not (restricted_bin / "uvx").exists()
+
+    skill_env = {
+        "PATH": str(restricted_bin),
+        "HOME": str(tmp_path),
+        "CLAUDE_CONFIG_DIR": str(cfg_dir),
+    }
+    proc_skill = subprocess.run(
+        ["/bin/sh", "-c", snippet],
+        cwd=repo_dir,
+        capture_output=True,
+        text=True,
+        env=skill_env,
+        check=False,
+    )
+    assert proc_skill.returncode == 1
+    assert "ACTION_EXECUTION_FAILED" in proc_skill.stdout
+
+    # Skill-only install (no CLAUDE_PLUGIN_ROOT, no handoff-verify on PATH): exits 2 cleanly with
+    # install link instead of failing with exit 127 (command not found).
+    proc_skill_only = subprocess.run(
+        ["/bin/sh", "-c", snippet_template],
+        cwd=repo_dir,
+        capture_output=True,
+        text=True,
+        env=skill_env,
+        check=False,
+    )
+    assert proc_skill_only.returncode == 2
+    assert "#installation" in proc_skill_only.stderr
+
+    # Every README anchor linked from SKILL.md must exist as a heading in README.md
+    readme_text = (REPO_ROOT / "README.md").read_text("utf-8")
+    readme_anchors = {
+        re.sub(r"[^a-z0-9 -]", "", m.group(1).strip().lower()).replace(" ", "-")
+        for m in re.finditer(r"^#{1,6}\s+(.+)$", readme_text, re.MULTILINE)
+    }
+    linked_anchors = re.findall(
+        r"https://github\.com/1solomonwakhungu/handoff-verify#([A-Za-z0-9_-]+)",
+        skill_text,
+    )
+    assert linked_anchors, "Expected README install anchor links in SKILL.md"
+    for anchor in linked_anchors:
+        assert anchor in readme_anchors, f"Anchor #{anchor} missing from README.md"
+
+
+def test_doctor_plugin_only_without_path_is_ready(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    cfg_dir = tmp_path / "claude-cfg"
+    plugins_dir = cfg_dir / "plugins"
+    plugins_dir.mkdir(parents=True)
+    (plugins_dir / "installed_plugins.json").write_text(
+        json.dumps(
+            {
+                "version": 2,
+                "plugins": {
+                    "handoff-verify@handoff-verify": [
+                        {
+                            "scope": "user",
+                            "installPath": str(tmp_path / "cache" / "0.4.1"),
+                            "version": __version__,
+                        }
+                    ]
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    settings_path = cfg_dir / "settings.json"
+    settings_path.write_text(
+        json.dumps({"enabledPlugins": {"handoff-verify@handoff-verify": True}}),
+        encoding="utf-8",
+    )
+
+    work_dir = tmp_path / "empty-project"
+    work_dir.mkdir()
+    monkeypatch.chdir(work_dir)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(cfg_dir))
+    monkeypatch.setenv("PATH", str(tmp_path / "empty-bin"))
+
+    assert main(["doctor", "--json"]) == 0
+    ready = json.loads(capsys.readouterr().out)
+    assert ready["status"] == "ok"
+    assert ready["healthy"] is True
+    assert ready["next_steps"] == []
+    checks = {c["name"]: c for c in ready["checks"]}
+    assert checks["binary_on_path"]["status"] == "ok"
+    assert checks["claude_hooks"]["status"] == "ok"
+
+    assert main(["doctor"]) == 0
+    text_out = capsys.readouterr().out
+    assert "READY" in text_out
+    assert "Next steps:" not in text_out
+
+    # Disabling the plugin in user settings.json restores NEEDS SETUP warnings
+    settings_path.write_text(
+        json.dumps({"enabledPlugins": {"handoff-verify@handoff-verify": False}}),
+        encoding="utf-8",
+    )
+    assert main(["doctor", "--json"]) == 0
+    disabled = json.loads(capsys.readouterr().out)
+    assert disabled["status"] == "warn"
+    disabled_checks = {c["name"]: c for c in disabled["checks"]}
+    assert disabled_checks["binary_on_path"]["status"] == "warn"
+    assert disabled_checks["claude_hooks"]["status"] == "warn"
+
+    # Project settings enabling the plugin overrides user-level disable -> READY
+    proj_claude = work_dir / ".claude"
+    proj_claude.mkdir()
+    proj_settings = proj_claude / "settings.json"
+    proj_settings.write_text(
+        json.dumps({"enabledPlugins": {"handoff-verify@handoff-verify": True}}),
+        encoding="utf-8",
+    )
+    assert main(["doctor", "--json"]) == 0
+    proj_enabled = json.loads(capsys.readouterr().out)
+    assert proj_enabled["status"] == "ok"
+    assert proj_enabled["next_steps"] == []
+    pe_checks = {c["name"]: c for c in proj_enabled["checks"]}
+    assert pe_checks["binary_on_path"]["status"] == "ok"
+    assert pe_checks["claude_hooks"]["status"] == "ok"
+
+    # User enabled, project disabled -> project wins, must NOT report READY
+    settings_path.write_text(
+        json.dumps({"enabledPlugins": {"handoff-verify@handoff-verify": True}}),
+        encoding="utf-8",
+    )
+    proj_settings.write_text(
+        json.dumps({"enabledPlugins": {"handoff-verify@handoff-verify": False}}),
+        encoding="utf-8",
+    )
+    assert main(["doctor", "--json"]) == 0
+    proj_disabled = json.loads(capsys.readouterr().out)
+    assert proj_disabled["status"] == "warn"
+    pd_checks = {c["name"]: c for c in proj_disabled["checks"]}
+    assert pd_checks["binary_on_path"]["status"] == "warn"
+    assert pd_checks["claude_hooks"]["status"] == "warn"

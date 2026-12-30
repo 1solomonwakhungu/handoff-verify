@@ -11,7 +11,8 @@ while [ -L "$SCRIPT_PATH" ]; do
     *) SCRIPT_PATH="$(dirname "$SCRIPT_PATH")/$LINK_TARGET" ;;
   esac
 done
-SCRIPT_ROOT="$(cd "$(dirname "$SCRIPT_PATH")/.." 2>/dev/null && pwd -P)"
+SCRIPT_DIR="$(cd "$(dirname "$SCRIPT_PATH")" 2>/dev/null && pwd -P)"
+SCRIPT_ROOT="$(dirname "$SCRIPT_DIR")"
 if [ -d "$SCRIPT_ROOT/src/handoff_verify" ]; then
   ROOT="$SCRIPT_ROOT"
 else

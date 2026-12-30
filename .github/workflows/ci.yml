@@ -62,7 +62,7 @@ jobs:
                   "evals/manifest.json",
                   "skills/handoff-verify/SKILL.md",
                   "hooks/hooks.json",
-                  "bin/handoff-verify",
+                  "scripts/handoff-verify",
                   "plugin.json",
                   ".agents/plugins/marketplace.json",
                   ".claude-plugin/plugin.json",

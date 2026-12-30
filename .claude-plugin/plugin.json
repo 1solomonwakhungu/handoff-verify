@@ -1,11 +1,12 @@
 {
   "$schema": "https://json.schemastore.org/claude-code-plugin-manifest.json",
   "name": "handoff-verify",
+  "displayName": "handoff-verify",
   "version": "0.4.1",
   "icon": "./docs/brand/handoff-verify-icon-512.png",
-  "description": "Deterministic, zero-LLM claim and scope verification for AI coding agents and subagents. Verifies file pointers, verbatim code quotes, search/pagination scope receipts, and tool-backed action-completion claims against tool-call transcripts.",
+  "description": "Checks an agent's final reply against the log of its own tool calls. Reports an error when a command failed and the reply says it passed, and warns about cited lines it never read, quotes it never saw, and searches or actions the log does not show. Runs locally in Python, with no LLM or network calls. A clean pass does not prove the reply is true.",
   "author": {
-    "name": "Solomon Wakhungu",
+    "name": "harlo.dev",
     "url": "https://github.com/1solomonwakhungu"
   },
   "homepage": "https://handoff-verify.harlo.dev",
@@ -17,7 +18,6 @@
     "subagents",
     "hooks",
     "claims",
-    "hallucination",
     "agents",
     "agent-skills"
   ],

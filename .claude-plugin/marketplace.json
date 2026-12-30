@@ -3,7 +3,7 @@
   "name": "handoff-verify",
   "description": "handoff-verify: deterministic claim and scope verification for Claude Code agents and subagents.",
   "owner": {
-    "name": "Solomon Wakhungu",
+    "name": "harlo.dev",
     "url": "https://github.com/1solomonwakhungu"
   },
   "plugins": [
