@@ -8,7 +8,7 @@
 
 **Deterministic, zero-LLM claim and scope verifier for AI coding agents and subagents.**
 
-Website: [handoff-verify.harlo.dev](https://handoff-verify.harlo.dev) · Compare: [handoff-verify.harlo.dev/compare](https://handoff-verify.harlo.dev/compare) · PyPI: [`handoff-verify`](https://pypi.org/project/handoff-verify/) · Author: [harlo.dev](https://harlo.dev)
+Website: [handoff-verify.harlo.dev](https://handoff-verify.harlo.dev) · Compare: [handoff-verify.harlo.dev/compare](https://handoff-verify.harlo.dev/compare) · Privacy: [handoff-verify.harlo.dev/privacy](https://handoff-verify.harlo.dev/privacy) · PyPI: [`handoff-verify`](https://pypi.org/project/handoff-verify/) · Author: [harlo.dev](https://harlo.dev)
 
 AI coding agents and subagents frequently hand back confident reports containing subtle ungrounded claims: citing `path:line` pointers they never read (or read before a line-shifting edit), altering quoted code snippets, claiming *"no other callers anywhere in the codebase"* after a truncated or subdirectory-scoped grep, claiming *"reviewed all pages"* while leaving a pagination cursor unread — or **claiming an action was completed** (*"The message was sent"*, *"All tests passed"*, *"Pushed to origin"*, *"Deployed to production"*) with **zero corresponding tool call** or only a failed execution behind it.
 
@@ -90,6 +90,17 @@ claude --plugin-dir /path/to/handoff-verify
 ```
 
 The plugin bundles `Stop` and `SubagentStop` hooks (`hooks/hooks.json`), a standalone `scripts/handoff-verify` launcher (uses system Python 3.11+ or `uv`-managed Python against the bundled `src/`), and `skills/handoff-verify/SKILL.md` (which invokes the bundled launcher directly via `${CLAUDE_PLUGIN_ROOT}/scripts/handoff-verify`).
+
+#### Example prompts for Claude
+
+Once the plugin is installed (or loaded with `claude --plugin-dir`), try prompts like:
+
+1. **Try a bundled sample transcript:**
+   `"Use handoff-verify to check the bundled sample transcript and summarize what it caught."`
+2. **Audit a finished session or subagent transcript:**
+   `"Audit session.jsonl with handoff-verify and report any ungrounded citations, quotes, or action claims."`
+3. **Inspect what a transcript actually read, ran, or truncated:**
+   `"Inspect session.jsonl with handoff-verify and list which files were read, which commands ran, and whether any search was truncated."`
 
 ### From source
 
@@ -565,7 +576,7 @@ Supported generic record types: `meta`, `file_read`, `file_edit`, `search`, `com
 
 ## Related Tools
 
-Deterministic, zero-LLM local utilities for AI coding agents by Solomon Wakhungu ([harlo.dev](https://harlo.dev)):
+Deterministic, zero-LLM local utilities for AI coding agents by [harlo.dev](https://harlo.dev):
 
 - **[handoff-verify](https://handoff-verify.harlo.dev)** ([GitHub](https://github.com/1solomonwakhungu/handoff-verify) · [PyPI](https://pypi.org/project/handoff-verify/)) — Deterministic transcript verifier for AI agent claims, `path:line` pointers, verbatim quotes, and search/pagination scope receipts.
 - **[sidefx](https://sidefx.harlo.dev)** ([GitHub](https://github.com/1solomonwakhungu/sidefx)) — Outbound effects journal, transparent MCP proxy, crash reconciler, and session side-effects receipt for AI agents.

@@ -35,8 +35,8 @@ export function buildSoftwareApplicationSchema(pageUrl: string = SITE_URL) {
       priceCurrency: "USD",
     },
     author: {
-      "@type": "Person",
-      name: "Solomon Wakhungu",
+      "@type": "Organization",
+      name: "harlo.dev",
       url: HARLO_URL,
     },
     sameAs: [REPO_URL, PYPI_URL, HARLO_URL],

@@ -295,6 +295,12 @@ export default function ComparePage() {
             <Link href="/" className="hover:text-[var(--t-ink)] transition-colors">
               Home
             </Link>
+            <Link
+              href="/privacy"
+              className="hover:text-[var(--t-ink)] transition-colors"
+            >
+              Privacy
+            </Link>
             <a
               href={REPO_URL}
               target="_blank"
