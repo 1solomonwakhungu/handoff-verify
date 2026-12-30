@@ -269,11 +269,15 @@ def _inspect_settings_file(path: Path) -> dict[str, Any]:
     return info
 
 
-def _plugin_enabled_overrides(base: Path) -> dict[str, bool]:
-    """Read `enabledPlugins` booleans from Claude settings files (local overrides user)."""
+def _plugin_enabled_overrides(
+    base: Path, project_settings: list[Path] | None = None
+) -> dict[str, bool]:
+    """Read `enabledPlugins` booleans (user -> user local -> project -> project local)."""
     overrides: dict[str, bool] = {}
-    for name in ("settings.json", "settings.local.json"):
-        cfg = base / name
+    candidates = [base / "settings.json", base / "settings.local.json"]
+    if project_settings:
+        candidates.extend(project_settings)
+    for cfg in candidates:
         if not cfg.is_file():
             continue
         try:
@@ -287,7 +291,9 @@ def _plugin_enabled_overrides(base: Path) -> dict[str, bool]:
     return overrides
 
 
-def _detect_claude_plugin(claude_dirs: list[Path]) -> Path | None:
+def _detect_claude_plugin(
+    claude_dirs: list[Path], *, project_settings: list[Path] | None = None
+) -> Path | None:
     """Return installed_plugins.json path if handoff-verify is registered and enabled."""
     for base in claude_dirs:
         installed = base / "plugins" / "installed_plugins.json"
@@ -300,33 +306,38 @@ def _detect_claude_plugin(claude_dirs: list[Path]) -> Path | None:
             data = json.loads(raw)
             if not isinstance(data, dict):
                 continue
-            enabled_overrides = _plugin_enabled_overrides(base)
+            enabled_overrides = _plugin_enabled_overrides(base, project_settings)
             plugins = data.get("plugins", data)
             if isinstance(plugins, dict):
                 for key, val in plugins.items():
                     if "handoff-verify" not in key:
                         continue
-                    if enabled_overrides.get(key) is False:
+                    override = enabled_overrides.get(key)
+                    if override is False:
                         continue
-                    if isinstance(val, dict) and val.get("enabled") is False:
-                        continue
-                    if isinstance(val, list):
-                        active = [
-                            item
-                            for item in val
-                            if not (isinstance(item, dict) and item.get("enabled") is False)
-                        ]
-                        if not active:
+                    if override is not True:
+                        if isinstance(val, dict) and val.get("enabled") is False:
                             continue
+                        if isinstance(val, list):
+                            active = [
+                                item
+                                for item in val
+                                if not (isinstance(item, dict) and item.get("enabled") is False)
+                            ]
+                            if not active:
+                                continue
                     return installed
             elif isinstance(plugins, list):
                 for item in plugins:
-                    if (
-                        isinstance(item, dict)
-                        and "handoff-verify" in str(item.get("name", ""))
-                        and item.get("enabled") is not False
-                        and enabled_overrides.get(str(item.get("name", ""))) is not False
-                    ):
+                    if not isinstance(item, dict):
+                        continue
+                    name = str(item.get("name", ""))
+                    if "handoff-verify" not in name:
+                        continue
+                    override = enabled_overrides.get(name)
+                    if override is False:
+                        continue
+                    if override is True or item.get("enabled") is not False:
                         return installed
         except (OSError, UnicodeDecodeError, json.JSONDecodeError):
             continue
@@ -416,10 +427,12 @@ def run_doctor(
     ephemeral_bin = None if resolved_bin else find_on_path("handoff-verify", include_ephemeral=True)
 
     candidate_settings: list[Path] = []
+    project_settings: list[Path] = []
     if settings_path is not None:
         candidate_settings.append(settings_path.expanduser())
     else:
-        candidate_settings.extend(_find_project_settings_files(effective_cwd))
+        project_settings = _find_project_settings_files(effective_cwd)
+        candidate_settings.extend(project_settings)
         for cfg_dir in _claude_config_dirs():
             for name in ("settings.json", "settings.local.json"):
                 user_settings = cfg_dir / name
@@ -429,7 +442,11 @@ def run_doctor(
                     candidate_settings.append(user_settings)
 
     inspected = [_inspect_settings_file(p) for p in candidate_settings]
-    plugin_path = _detect_claude_plugin(_claude_config_dirs()) if settings_path is None else None
+    plugin_path = (
+        _detect_claude_plugin(_claude_config_dirs(), project_settings=project_settings)
+        if settings_path is None
+        else None
+    )
     hook_launcher = None if resolved_bin else _configured_launcher(inspected)
 
     if resolved_bin:

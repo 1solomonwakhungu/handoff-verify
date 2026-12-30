@@ -10,7 +10,7 @@ compatibility: Requires Python >= 3.11 (stdlib only; zero third-party runtime de
 **Command (`HV`):**
 - In a **Claude Code plugin** install, run `"${CLAUDE_PLUGIN_ROOT}/scripts/handoff-verify" ...` (uses the bundled source with Python >= 3.11; no separate install needed).
 - In a **Codex plugin** install, run `scripts/handoff-verify` from the plugin folder containing this skill.
-- Otherwise, run `handoff-verify ...` from `PATH`. If `handoff-verify` is not on `PATH` (for example, a standalone skill-only install), tell the user to install it first (see [README install instructions](https://github.com/1solomonwakhungu/handoff-verify#install)) instead of running a missing command.
+- Otherwise, run `handoff-verify ...` from `PATH`. If `handoff-verify` is not on `PATH` (for example, a standalone skill-only install), tell the user to install it first (see [README install instructions](https://github.com/1solomonwakhungu/handoff-verify#installation)) instead of running a missing command.
 
 Deterministically verifies every `path:line` pointer, quoted code snippet, absence/completeness claim (`"no other callers"`, `"not used anywhere"`, `"checked all files"`, `"reviewed all pages"`), and tool-backed action-completion claim (`"message was sent"`, `"all tests passed"`, `"pushed to origin"`, `"deployed"`) in an agent's final report against what the tool-call transcript actually read, searched, and executed.
 
@@ -23,7 +23,7 @@ HV="${CLAUDE_PLUGIN_ROOT}/scripts/handoff-verify"
 [ -x "$HV" ] || HV="$(command -v handoff-verify || true)"
 ```
 
-If `$HV` is empty (and you are not in a Codex plugin folder that bundles `scripts/handoff-verify`), stop and point the user to the [README install instructions](https://github.com/1solomonwakhungu/handoff-verify#install).
+If `$HV` is empty (and you are not in a Codex plugin folder that bundles `scripts/handoff-verify`), stop and point the user to the [README install instructions](https://github.com/1solomonwakhungu/handoff-verify#installation).
 
 | Situation | Action |
 | --- | --- |
@@ -31,7 +31,7 @@ If `$HV` is empty (and you are not in a Codex plugin folder that bundles `script
 | A `Stop` or `SubagentStop` hook prints `handoff-verify: FAIL` | Read each finding (`severity`, `code`, `claim`, `suggestion`), run the missing read or search, and fix or qualify the claim before finishing |
 | Auditing a finished Claude Code or Codex CLI session | `"$HV" check <transcript.jsonl> --format markdown --quiet-on-pass` *(drop `--repo .` on older transcripts so later disk edits do not trigger `STALE_FILE_READ`; `--latest` finds Claude Code main sessions only, never subagents or Codex)* |
 | Checking what files, search roots, truncations, or unread cursors a transcript actually recorded | `"$HV" inspect <transcript.jsonl> --json` *(or `inspect --latest` for Claude Code main sessions)* |
-| User asks to wire Claude Code `Stop` / `SubagentStop` hooks | Only when the user asks for hook setup. Run `"$HV" doctor` first; if `claude_hooks` is OK (e.g. plugin already installed), stop to avoid double-wiring. Otherwise, run `init --write` only when `handoff-verify` is installed on `PATH` (do not write the plugin cache path as the hook command, because it changes on each update). If `handoff-verify` is not on `PATH`, ask the user to install it first (see [README install instructions](https://github.com/1solomonwakhungu/handoff-verify#install)). Once installed on `PATH`, tell the user which settings file will change and run `handoff-verify init --write` (add `--settings .claude/settings.local.json` to keep it out of git; use `--mode block` only when the user asks). |
+| User asks to wire Claude Code `Stop` / `SubagentStop` hooks | Only when the user asks for hook setup. Run `"$HV" doctor` first; if `claude_hooks` is OK (e.g. plugin already installed), stop to avoid double-wiring. Otherwise, run `init --write` only when `handoff-verify` is installed on `PATH` (do not write the plugin cache path as the hook command, because it changes on each update). If `handoff-verify` is not on `PATH`, ask the user to install it first (see [README install instructions](https://github.com/1solomonwakhungu/handoff-verify#installation)). Once installed on `PATH`, tell the user which settings file will change and run `handoff-verify init --write` (add `--settings .claude/settings.local.json` to keep it out of git; use `--mode block` only when the user asks). |
 
 Check the most recent Claude Code subagent transcript for this repo (if several subagents ran, pass the file matching the agent ID from the Agent tool result instead of `head -1`):
 
@@ -39,7 +39,7 @@ Check the most recent Claude Code subagent transcript for this repo (if several 
 HV="${CLAUDE_PLUGIN_ROOT}/scripts/handoff-verify"
 [ -x "$HV" ] || HV="$(command -v handoff-verify || true)"
 if [ -z "$HV" ]; then
-  echo "handoff-verify is not installed on PATH. See https://github.com/1solomonwakhungu/handoff-verify#install" >&2
+  echo "handoff-verify is not installed on PATH. See https://github.com/1solomonwakhungu/handoff-verify#installation" >&2
   exit 2
 fi
 proj="${CLAUDE_CONFIG_DIR:-$HOME/.claude}/projects/$(pwd | sed 's/[^A-Za-z0-9]/-/g')"

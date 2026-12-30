@@ -960,7 +960,21 @@ def test_claude_plugin_manifests_and_scripts_launcher(tmp_path: Path) -> None:
         check=False,
     )
     assert proc_skill_only.returncode == 2
-    assert "README" in proc_skill_only.stderr or "#install" in proc_skill_only.stderr
+    assert "#installation" in proc_skill_only.stderr
+
+    # Every README anchor linked from SKILL.md must exist as a heading in README.md
+    readme_text = (REPO_ROOT / "README.md").read_text("utf-8")
+    readme_anchors = {
+        re.sub(r"[^a-z0-9 -]", "", m.group(1).strip().lower()).replace(" ", "-")
+        for m in re.finditer(r"^#{1,6}\s+(.+)$", readme_text, re.MULTILINE)
+    }
+    linked_anchors = re.findall(
+        r"https://github\.com/1solomonwakhungu/handoff-verify#([A-Za-z0-9_-]+)",
+        skill_text,
+    )
+    assert linked_anchors, "Expected README install anchor links in SKILL.md"
+    for anchor in linked_anchors:
+        assert anchor in readme_anchors, f"Anchor #{anchor} missing from README.md"
 
 
 def test_doctor_plugin_only_without_path_is_ready(
@@ -1013,7 +1027,7 @@ def test_doctor_plugin_only_without_path_is_ready(
     assert "READY" in text_out
     assert "Next steps:" not in text_out
 
-    # Disabling the plugin in settings.json restores NEEDS SETUP warnings
+    # Disabling the plugin in user settings.json restores NEEDS SETUP warnings
     settings_path.write_text(
         json.dumps({"enabledPlugins": {"handoff-verify@handoff-verify": False}}),
         encoding="utf-8",
@@ -1024,3 +1038,35 @@ def test_doctor_plugin_only_without_path_is_ready(
     disabled_checks = {c["name"]: c for c in disabled["checks"]}
     assert disabled_checks["binary_on_path"]["status"] == "warn"
     assert disabled_checks["claude_hooks"]["status"] == "warn"
+
+    # Project settings enabling the plugin overrides user-level disable -> READY
+    proj_claude = work_dir / ".claude"
+    proj_claude.mkdir()
+    proj_settings = proj_claude / "settings.json"
+    proj_settings.write_text(
+        json.dumps({"enabledPlugins": {"handoff-verify@handoff-verify": True}}),
+        encoding="utf-8",
+    )
+    assert main(["doctor", "--json"]) == 0
+    proj_enabled = json.loads(capsys.readouterr().out)
+    assert proj_enabled["status"] == "ok"
+    assert proj_enabled["next_steps"] == []
+    pe_checks = {c["name"]: c for c in proj_enabled["checks"]}
+    assert pe_checks["binary_on_path"]["status"] == "ok"
+    assert pe_checks["claude_hooks"]["status"] == "ok"
+
+    # User enabled, project disabled -> project wins, must NOT report READY
+    settings_path.write_text(
+        json.dumps({"enabledPlugins": {"handoff-verify@handoff-verify": True}}),
+        encoding="utf-8",
+    )
+    proj_settings.write_text(
+        json.dumps({"enabledPlugins": {"handoff-verify@handoff-verify": False}}),
+        encoding="utf-8",
+    )
+    assert main(["doctor", "--json"]) == 0
+    proj_disabled = json.loads(capsys.readouterr().out)
+    assert proj_disabled["status"] == "warn"
+    pd_checks = {c["name"]: c for c in proj_disabled["checks"]}
+    assert pd_checks["binary_on_path"]["status"] == "warn"
+    assert pd_checks["claude_hooks"]["status"] == "warn"
