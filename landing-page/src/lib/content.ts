@@ -4,6 +4,7 @@ import type { SurfaceTone } from "@/components/tonal/surface-tile";
 
 export const SITE_URL = "https://handoff-verify.harlo.dev";
 export const COMPARE_URL = `${SITE_URL}/compare`;
+export const PRIVACY_URL = `${SITE_URL}/privacy`;
 export const REPO_URL = "https://github.com/1solomonwakhungu/handoff-verify";
 export const PYPI_URL = "https://pypi.org/project/handoff-verify/";
 export const HARLO_URL = "https://harlo.dev";

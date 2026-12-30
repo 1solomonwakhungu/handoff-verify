@@ -1054,6 +1054,12 @@ export function LandingPage({
             >
               Compare
             </Link>
+            <Link
+              href="/privacy"
+              className="hover:text-[var(--t-ink)] transition-colors"
+            >
+              Privacy
+            </Link>
             <a
               href={REPO_URL}
               target="_blank"
