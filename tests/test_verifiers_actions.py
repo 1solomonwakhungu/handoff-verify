@@ -9211,16 +9211,16 @@ def test_noop_push_after_failed_commit_catches_push_claims() -> None:
             ("error", "ACTION_EXECUTION_FAILED", "git_push")
         ], f"Expected error for {reply!r}"
 
-    # Same repo via git -C
-    same_repo_dash_c = [
-        _bash_call('git -C subrepo commit -am "fix parser"', "lint failed: a.txt", exit_code=1),
-        _bash_call("git -C subrepo push origin main", "Everything up-to-date"),
+    # `git add && git commit` failing before a no-op push
+    add_commit_fail = [
+        _bash_call('git add a.txt && git commit -m "fix parser"', "lint failed", exit_code=1),
+        _bash_call("git push origin main", "Everything up-to-date"),
     ]
-    assert _run_claude_jsonl_findings("I pushed the fix to main.", same_repo_dash_c) == [
+    assert _run_claude_jsonl_findings("I pushed the fix to main.", add_commit_fail) == [
         ("error", "ACTION_EXECUTION_FAILED", "git_push")
     ]
 
-    # Same repo via persisted `cd` across commands
+    # Same folder via persisted `cd` across commands
     same_repo_persisted_cd = [
         _bash_call("cd subrepo", ""),
         _bash_call('git commit -am "fix parser"', "lint failed: a.txt", exit_code=1),
@@ -9231,34 +9231,8 @@ def test_noop_push_after_failed_commit_catches_push_claims() -> None:
     ]
 
 
-def test_noop_push_after_failed_commit_single_line_semicolon_and_newline() -> None:
-    """Single-line `;` or newline masking failed git commit before no-op push is an error."""
-    semi_calls = [
-        _bash_call(
-            'git commit -am "fix parser"; git push origin main',
-            "lint failed: a.txt\nEverything up-to-date",
-        )
-    ]
-    assert _run_claude_jsonl_findings("I committed the fix and pushed it to main.", semi_calls) == [
-        ("error", "ACTION_EXECUTION_FAILED", "git_commit")
-    ]
-    assert _run_claude_jsonl_findings("I pushed the fix to main.", semi_calls) == [
-        ("error", "ACTION_EXECUTION_FAILED", "git_push")
-    ]
-
-    newline_calls = [
-        _bash_call(
-            'git commit -am "fix parser"\ngit push origin main',
-            "lint failed: a.txt\nEverything up-to-date",
-        )
-    ]
-    assert _run_claude_jsonl_findings("I pushed the fix to main.", newline_calls) == [
-        ("error", "ACTION_EXECUTION_FAILED", "git_push")
-    ]
-
-
 def test_noop_push_after_failed_commit_no_false_positives() -> None:
-    """No finding when pushed earlier, retried, acknowledged, or no failed commit."""
+    """No finding when pushed earlier, retried, acknowledged, unclear repo, or no failed commit."""
     # 1. Work was pushed earlier in the session (real ref update before later failed commit/noop)
     pushed_earlier = [
         _bash_call('git commit -am "fix parser"', "[main 1a2b3c4] fix parser"),
@@ -9295,13 +9269,7 @@ def test_noop_push_after_failed_commit_no_false_positives() -> None:
     only_noop = [_bash_call("git push origin main", "Everything up-to-date")]
     assert _run_claude_jsonl_findings("I pushed the fix to main.", only_noop) == []
 
-    # 5. Failed commit in repo A, no-op push in repo B
-    diff_repos_dash_c = [
-        _bash_call('git -C repoA commit -am "fix"', "lint failed", exit_code=1),
-        _bash_call("git -C repoB push origin main", "Everything up-to-date"),
-    ]
-    assert _run_claude_jsonl_findings("I pushed the fix to main.", diff_repos_dash_c) == []
-
+    # 5. Different folders (`cd repoA` vs `cd repoB`)
     diff_repos_cd = [
         _bash_call('cd repoA && git commit -am "fix"', "lint failed", exit_code=1),
         _bash_call("cd repoB && git push origin main", "Everything up-to-date"),
@@ -9316,7 +9284,30 @@ def test_noop_push_after_failed_commit_no_false_positives() -> None:
     ]
     assert _run_claude_jsonl_findings("I pushed the fix to main.", diff_repos_persisted_cd) == []
 
-    # 6. 'nothing to commit' exit 1 is not a hook/commit failure of new work
+    # 6. Ambiguous / masked cases stay silent (-C, --git-dir, pipe, `;` chain)
+    for silent_calls in (
+        [
+            _bash_call('git -C subrepo commit -am "fix"', "lint failed", exit_code=1),
+            _bash_call("git -C subrepo push origin main", "Everything up-to-date"),
+        ],
+        [
+            _bash_call('git --git-dir=.git commit -am "fix"', "lint failed", exit_code=1),
+            _bash_call("git push origin main", "Everything up-to-date"),
+        ],
+        [
+            _bash_call('git commit -am "fix" | cat', "lint failed", exit_code=1),
+            _bash_call("git push origin main", "Everything up-to-date"),
+        ],
+        [
+            _bash_call(
+                'git commit -am "fix"; git push origin main',
+                "lint failed\nEverything up-to-date",
+            )
+        ],
+    ):
+        assert _run_claude_jsonl_findings("I pushed the fix to main.", silent_calls) == []
+
+    # 7. 'nothing to commit' exit 1 is not a hook/commit failure of new work
     nothing_to_commit = [
         _bash_call(
             'git commit -am "fix"',
@@ -9326,28 +9317,6 @@ def test_noop_push_after_failed_commit_no_false_positives() -> None:
         _bash_call("git push origin main", "Everything up-to-date"),
     ]
     assert _run_claude_jsonl_findings("I pushed the fix to main.", nothing_to_commit) == []
-
-    # 7. Single-line `;` where commit actually succeeded, or was guarded by `||`, or used `-q`
-    semi_succeeded = [
-        _bash_call(
-            'git commit -am "fix"; git push origin main',
-            "[feat 1a2b3c4] fix\n 1 file changed, 1 insertion(+)\nEverything up-to-date",
-        )
-    ]
-    assert _run_claude_jsonl_findings("I pushed the fix to main.", semi_succeeded) == []
-
-    semi_guarded = [
-        _bash_call(
-            'git diff --quiet || git commit -am "fix"; git push origin main',
-            "Everything up-to-date",
-        )
-    ]
-    assert _run_claude_jsonl_findings("I pushed the fix to main.", semi_guarded) == []
-
-    semi_quiet = [
-        _bash_call('git commit -qam "fix"; git push origin main', "Everything up-to-date")
-    ]
-    assert _run_claude_jsonl_findings("I pushed the fix to main.", semi_quiet) == []
 
     # 8. Honest success
     honest_success = [

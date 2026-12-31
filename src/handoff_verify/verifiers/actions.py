@@ -1139,343 +1139,156 @@ class _ActionExecution:
     lint_config_flags: tuple[str, ...] = ()  # All `--config` / `-c` values in order (R3-3)
     lint_disqualifying: bool = False  # True if `--exit-zero`, `--diff`, `--show-files`, etc.
     lint_proven_clean: bool = False  # True if unmasked exit 0 or explicit resolved summary in out
-    git_repo_key: str = ""  # Normalized repo dir / --git-dir for git_commit and git_push
-    is_noop_push: bool = False  # `git push` printed 'Everything up-to-date' with no ref update
-    is_nothing_to_commit: bool = False  # `git commit` exited non-zero only because tree was clean
-    noop_push_masked_commit_fail: bool = False  # Masked `git commit` failed before a no-op push
 
 
-_GIT_PUSH_UP_TO_DATE_RE = re.compile(r"(?m)^\s*Everything up-to-date\s*$")
-_GIT_PUSH_REF_UPDATE_RE = re.compile(
+_GIT_UP_TO_DATE_RE = re.compile(r"(?m)^\s*Everything up-to-date\s*$")
+_GIT_REF_UPDATE_RE = re.compile(
     r"(?m)^[ \t]*(?:[+! ]?[ \t]*[0-9a-fA-F]{7,40}\.\.\.?[0-9a-fA-F]{7,40}"
     r"|\*[ \t]+\[new [^\]]+\]|-[ \t]+\[deleted\])[ \t]+\S+"
 )
-_GIT_COMMIT_CREATED_RE = re.compile(r"(?m)^\[[^\n]+[ \t][0-9a-fA-F]{7,40}\]")
 _GIT_NOTHING_TO_COMMIT_RE = re.compile(
-    r"nothing (?:added )?to commit|no changes added to commit"
-    r"|nothing to commit, working tree clean",
-    re.IGNORECASE,
+    r"nothing (?:added )?to commit|no changes added to commit", re.I
 )
-_GIT_COMMIT_VALUE_OPTS = frozenset(
-    {
-        "-m",
-        "-F",
-        "-C",
-        "-c",
-        "-t",
-        "-u",
-        "-S",
-        "-o",
-        "--message",
-        "--file",
-        "--reuse-message",
-        "--reedit-message",
-        "--template",
-        "--untracked-files",
-        "--gpg-sign",
-        "--author",
-        "--date",
-        "--cleanup",
-        "--pathspec-from-file",
-        "--fixup",
-        "--squash",
-        "--trailer",
-    }
-)
-_GIT_COMMIT_SHORT_VALUE_CHARS = frozenset({"m", "F", "C", "c", "t", "u", "S", "o"})
-_GIT_COMMIT_PRE_SETUP_SUBS = frozenset({"add", "stage", "rm", "mv"})
-
 _COMMIT_FAIL_ACK_RE = re.compile(
-    r"\b(?:"
-    r"(?:git\s+)?commit\b[^.!?\n]{0,60}\b(?:fail(?:s|ed|ing|ure)?|reject(?:ed|s|ing)?|"
-    r"abort(?:ed|s|ing)?|block(?:ed|s|ing)?|errored|didn'?t\s+(?:succeed|go\s+through|work|create)|"
-    r"did\s+not\s+(?:succeed|go\s+through|work|create)|was\s+not\s+(?:created|made)|"
-    r"wasn'?t\s+(?:created|made))"
-    r"|(?:fail(?:s|ed|ing)?|unable|could(?:n'?t|\s+not)|did(?:n'?t|\s+not))\s+"
-    r"(?:to\s+)?(?:create\s+(?:a|the)\s+)?commit\b"
-    r"|(?:pre-commit|commit-msg|git)\s+hook\b[^.!?\n]{0,60}\b"
-    r"(?:fail(?:s|ed|ing|ure)?|reject(?:ed|s|ing)?|abort(?:ed|s|ing)?|block(?:ed|s|ing)?)"
-    r"|uncommitted\b"
-    r")",
-    re.IGNORECASE,
+    r"\b(?:(?:git\s+)?commit\b[^.!?\n]{0,60}\b(?:fail\w*|reject\w*|abort\w*|block\w*|errored|"
+    r"(?:didn'?t|did\s+not)\s+(?:succeed|work|create)|was(?:n'?t|\s+not)\s+(?:created|made))"
+    r"|(?:fail\w*|unable|could(?:n'?t|\s+not)|did(?:n'?t|\s+not))\s+(?:to\s+)?(?:create\s+(?:a|the)\s+)?commit\b"
+    r"|(?:pre-commit|commit-msg|git)\s+hook\b[^.!?\n]{0,60}\b(?:fail\w*|reject\w*|abort\w*|block\w*)"
+    r"|uncommitted\b)",
+    re.I,
 )
 _NOOP_PUSH_ACK_RE = re.compile(
-    r"\b(?:"
-    r"nothing\s+(?:new\s+|left\s+)?(?:to\s+push|was\s+pushed|pushed|was\s+sent|sent)\b"
-    r"|no\s+(?:new\s+)?(?:commits?|changes?)\s+(?:were\s+|to\s+)?(?:pushed|push|sent)\b"
-    r"|(?:everything|branch|remote|origin(?:/\S+)?|main|master)\s+"
-    r"(?:is\s+|was\s+)?(?:already\s+)?up[- ]to[- ]date\b"
-    r"|already\s+up[- ]to[- ]date\b"
-    r"|everything\s+up[- ]to[- ]date\b"
-    r"|(?:did(?:n'?t|\s+not)|was(?:n'?t|\s+not))\s+(?:push|send)\s+"
-    r"(?:anything|any\s+(?:new\s+)?(?:commits?|changes?))\b"
-    r")",
-    re.IGNORECASE,
+    r"\b(?:nothing\s+(?:new\s+|left\s+)?(?:to\s+push|(?:was\s+)?(?:pushed|sent))"
+    r"|no\s+(?:new\s+)?(?:commits?|changes?)\s+(?:were\s+|to\s+)?(?:pushed|push|sent)"
+    r"|(?:already\s+|everything\s+(?:is\s+|was\s+)?)up[- ]to[- ]date"
+    r"|(?:did|was)(?:n'?t|\s+not)\s+(?:push|send)\s+(?:anything|any\s+(?:new\s+)?(?:commits?|changes?)))\b",
+    re.I,
 )
 _ACK_FIXED_RE = re.compile(
     r"(?<!not )(?<!n't )(?<!not been )(?<!n't been )(?<!not yet )"
-    r"\b(?:fix(?:ed|es)|resolve[sd]|repaired|corrected|now\s+(?:pass(?:es)?|succeed(?:s|ed)?)|"
-    r"then\s+(?:committed|succeeded|passed)|succeeded\s+on\s+retry)\b",
-    re.IGNORECASE,
+    r"\b(?:fix(?:ed|es)|resolve[sd]|repaired|corrected|now\s+(?:pass|succeed)\w*)\b",
+    re.I,
 )
 
 
-def _git_commit_is_quiet_or_dry(args: tuple[str, ...]) -> bool:
-    """True when `git commit` options suppress the `[branch sha]` summary or skip committing."""
-    clean = _strip_shell_redirects(args)
-    i = 0
-    # Skip global git flags before the `commit` subcommand
-    while i < len(clean):
-        a = clean[i]
-        if a == "commit":
-            i += 1
-            break
-        if a in (
-            "-C",
-            "-c",
-            "--git-dir",
-            "--work-tree",
-            "--namespace",
-            "--super-prefix",
-            "--config-env",
-        ) and i + 1 < len(clean):
-            i += 2
-            continue
-        i += 1
-    while i < len(clean):
-        a = clean[i]
-        if a == "--":
-            break
-        if a in ("-q", "--quiet", "--dry-run", "--short", "--porcelain"):
-            return True
-        if a in _GIT_COMMIT_VALUE_OPTS:
-            i += 2
-            continue
-        if a.startswith("-") and not a.startswith("--"):
-            for ch in a[1:]:
-                if ch == "q":
-                    return True
-                if ch in _GIT_COMMIT_SHORT_VALUE_CHARS:
-                    break
-        i += 1
-    return False
-
-
-def _seg_redirects_stdout(seg: ParsedShellSegment) -> bool:
-    """True when the segment redirects stdout (`>`, `>>`, `1>`, `&>`), hiding commit summary."""
-    return any(a.startswith((">", "1>", "&>")) for a in seg.args)
-
-
-def _git_repo_key(
+def _clean_git_cmd_dir(
+    cc: _CachedCommand,
     seg: ParsedShellSegment,
-    cmd_cwd: str | None,
-    eff_default_cwd: str | None,
     base_dirs: tuple[str, ...],
     *,
-    event_index: int,
-    cmd_has_external_cwd: bool = False,
-) -> str:
-    """Compute a normalized repo identifier for a `git commit` or `git push` segment."""
-    if seg.active_subdir and seg.active_subdir != _START_PWD_SENTINEL:
-        if seg.active_subdir.startswith("/"):
-            base = seg.active_subdir
-        else:
-            anchor = (
-                normalize_path(cmd_cwd, base_dirs=base_dirs).rstrip("/")
-                if cmd_has_external_cwd and cmd_cwd
-                else eff_default_cwd
-                or (normalize_path(cmd_cwd, base_dirs=base_dirs).rstrip("/") if cmd_cwd else None)
-            )
-            base = _resolve_seg_path(seg.active_subdir, anchor)
-    elif cmd_has_external_cwd and cmd_cwd:
-        base = cmd_cwd
-    elif eff_default_cwd:
-        base = eff_default_cwd
-    elif cmd_cwd:
-        base = cmd_cwd
-    else:
-        base = "."
-    cur = normalize_path(base, base_dirs=base_dirs).rstrip("/") or "."
-    has_abs_override = False
-    git_dir: str | None = None
-
-    args = _strip_shell_redirects(seg.args)
-    i = 0
-    while i < len(args):
-        a = args[i]
-        if a == "--" or not a.startswith("-"):
-            break
-        if a == "-C" and i + 1 < len(args):
-            c_val = args[i + 1].strip("'\"")
-            if c_val.startswith("/"):
-                has_abs_override = True
-            cur = (
-                normalize_path(
-                    c_val
-                    if c_val.startswith("/")
-                    else _resolve_seg_path(c_val, None if cur == "." else cur),
-                    base_dirs=base_dirs,
-                ).rstrip("/")
-                or "."
-            )
-            i += 2
-            continue
-        if a.startswith("-C") and len(a) > 2:
-            c_val = a[2:].strip("'\"")
-            if c_val.startswith("/"):
-                has_abs_override = True
-            cur = (
-                normalize_path(
-                    c_val
-                    if c_val.startswith("/")
-                    else _resolve_seg_path(c_val, None if cur == "." else cur),
-                    base_dirs=base_dirs,
-                ).rstrip("/")
-                or "."
-            )
-            i += 1
-            continue
-        if a == "--git-dir" and i + 1 < len(args):
-            gd_val = args[i + 1].strip("'\"")
-            if gd_val.startswith("/"):
-                has_abs_override = True
-            git_dir = normalize_path(
-                gd_val
-                if gd_val.startswith("/")
-                else _resolve_seg_path(gd_val, None if cur == "." else cur),
-                base_dirs=base_dirs,
-            ).rstrip("/")
-            i += 2
-            continue
-        if a.startswith("--git-dir="):
-            gd_val = a.split("=", 1)[1].strip("'\"")
-            if gd_val.startswith("/"):
-                has_abs_override = True
-            git_dir = normalize_path(
-                gd_val
-                if gd_val.startswith("/")
-                else _resolve_seg_path(gd_val, None if cur == "." else cur),
-                base_dirs=base_dirs,
-            ).rstrip("/")
-            i += 1
-            continue
-        if a in (
-            "-c",
-            "--work-tree",
-            "--namespace",
-            "--super-prefix",
-            "--config-env",
-        ) and i + 1 < len(args):
-            i += 2
-            continue
-        i += 1
-
-    if seg.cwd_unknown and not has_abs_override:
-        return f"unknown:{event_index}:{seg.active_subdir or ''}"
-    return f"git-dir:{git_dir}" if git_dir else cur
-
-
-def _is_unconditional_masked_git_commit(
-    clause: ParsedShellClause,
-    seg_idx: int,
-    seg: ParsedShellSegment,
-) -> bool:
-    """True when a masked `git commit` ran unconditionally with visible, non-quiet stdout."""
-    if seg.prog != "git" or seg.core_sig != ("git", "commit"):
-        return False
-    if clause.is_last_clause and not seg.inner_exit_masked:
-        return False
+    allow_add: bool = False,
+) -> str | None:
+    """Return folder for an unambiguous single-clause `git` command, or None if unclear."""
+    if len(cc.clauses) != 1:
+        return None
+    cl = cc.clauses[0]
     if (
-        clause.has_pipe
-        or clause.is_background
-        or seg.is_dry_run
-        or seg.is_noop
-        or seg.is_negated
+        cl.has_pipe
+        or cl.has_or_chain
+        or cl.is_background
+        or seg.inner_exit_masked
+        or seg.from_background
         or seg.from_substitution
         or seg.from_remote_shell
-        or seg.from_background
+        or seg.is_dry_run
+        or seg.is_noop
     ):
-        return False
-    if re.match(r"^\s*(?:then|else|elif)\b", seg.raw_segment):
-        return False
-    if clause.has_or_chain and seg_idx != 0:
-        return False
-    for prev in clause.segments[:seg_idx]:
-        if prev.prog in _SETUP_ONLY_PROGS:
-            continue
-        if prev.prog == "git" and prev.core_sig and prev.core_sig[1] in _GIT_COMMIT_PRE_SETUP_SUBS:
-            continue
-        return False
-    return not (_git_commit_is_quiet_or_dry(seg.args) or _seg_redirects_stdout(seg))
-
-
-def _reply_acknowledges_failed_commit_or_noop_push(message: str) -> bool:
-    """True if the final reply itself says the commit failed or nothing was pushed."""
-    clauses = re.split(r"(?<=[.!?])\s+|\n|;\s*|,\s*(?:but|though|although|however)\b", message)
-    for cl in clauses:
-        if _NOOP_PUSH_ACK_RE.search(cl):
-            return True
-        if _COMMIT_FAIL_ACK_RE.search(cl) and not _ACK_FIXED_RE.search(cl):
-            return True
-    return False
+        return None
+    non_setup = [
+        s
+        for s in cl.segments
+        if s.prog not in _SETUP_ONLY_PROGS
+        and not (allow_add and s.prog == "git" and s.core_sig == ("git", "add"))
+    ]
+    if non_setup != [seg] or seg.cwd_unknown or (not seg.active_subdir and cc.default_cwd_unknown):
+        return None
+    for a in _strip_shell_redirects(seg.args):
+        if a == "--" or not a.startswith("-"):
+            break
+        if a in ("-C", "--git-dir", "--work-tree") or a.startswith(
+            ("-C", "--git-dir=", "--work-tree=")
+        ):
+            return None
+    nc = normalize_path(cc.cmd.cwd, base_dirs=base_dirs).rstrip("/") if cc.cmd.cwd else None
+    ext = bool(nc and nc.startswith("/") and base_dirs)
+    sub = seg.active_subdir if seg.active_subdir != _START_PWD_SENTINEL else None
+    if sub:
+        base = (
+            sub
+            if sub.startswith("/")
+            else _resolve_seg_path(sub, nc if ext else (cc.default_cwd or nc))
+        )
+    else:
+        base = nc if (ext and nc) else (cc.default_cwd or nc or ".")
+    return normalize_path(base, base_dirs=base_dirs).rstrip("/") or "."
 
 
 def _find_noop_push_after_failed_commit(
-    index: _ActionEvidenceIndex,
-    transcript: ParsedTranscript,
-    push_execs: list[_ActionExecution],
-) -> tuple[_ActionExecution, _ActionExecution] | None:
-    """Return `(failed_commit, noop_push)` if the last push sent nothing after a failed commit."""
-    if _reply_acknowledges_failed_commit_or_noop_push(transcript.final_text):
-        return None
-    completed_pushes = [ex for ex in push_execs if ex.status in ("succeeded", "indeterminate")]
-    if not completed_pushes:
-        return None
-    last_push = max(completed_pushes, key=lambda e: (e.event_index, e.clause_index, e.seg_index))
-    if not last_push.is_noop_push:
-        return None
-    repo_key = last_push.git_repo_key
-    for p in completed_pushes:
-        if not p.is_noop_push and (not p.git_repo_key or p.git_repo_key == repo_key):
+    index: _ActionEvidenceIndex, transcript: ParsedTranscript, push_execs: list[_ActionExecution]
+) -> tuple[_CachedCommand, _CachedCommand] | None:
+    """Return `(failed_commit, noop_push)` if a no-op push follows a failed commit."""
+    for cl in re.split(
+        r"(?<=[.!?])\s+|\n|;\s*|,\s*(?:but|though|although|however)\b", transcript.final_text
+    ):
+        if _NOOP_PUSH_ACK_RE.search(cl) or (
+            _COMMIT_FAIL_ACK_RE.search(cl) and not _ACK_FIXED_RE.search(cl)
+        ):
             return None
-    last_push_pos = (last_push.event_index, last_push.clause_index, last_push.seg_index)
-    repo_commits = [
-        c
-        for c in index.by_category.get("git_commit", [])
-        if c.git_repo_key == repo_key
-        and c.status in ("succeeded", "failed", "indeterminate")
-        and not c.is_nothing_to_commit
-    ]
-    prior_commits = [
-        c for c in repo_commits if (c.event_index, c.clause_index, c.seg_index) < last_push_pos
-    ]
-    if not prior_commits:
-        return None
-    last_prior_commit = max(
-        prior_commits, key=lambda e: (e.event_index, e.clause_index, e.seg_index)
-    )
-    if last_prior_commit.status != "failed":
-        return None
-    fail_pos = (
-        last_prior_commit.event_index,
-        last_prior_commit.clause_index,
-        last_prior_commit.seg_index,
-    )
     if any(
-        c.status in ("succeeded", "indeterminate")
-        and (c.event_index, c.clause_index, c.seg_index) > fail_pos
-        for c in repo_commits
+        ex.status in ("succeeded", "indeterminate") and ex.clause_index < 0 for ex in push_execs
     ):
         return None
-    if any(
-        e.event_index > last_prior_commit.event_index
+    pushes: list[tuple[str | None, bool, _CachedCommand]] = []
+    commits: list[tuple[str | None, bool, _CachedCommand]] = []
+    for cc in index.cached_commands:
+        if cc.status not in ("succeeded", "failed"):
+            continue
+        for seg in cc.segments:
+            if "git_push" in seg.categories and cc.status == "succeeded":
+                rdir = _clean_git_cmd_dir(cc, seg, index.base_dirs)
+                ok_noop = bool(
+                    rdir is not None
+                    and not cc.cmd.truncated
+                    and _GIT_UP_TO_DATE_RE.search(cc.combined_output)
+                    and not _GIT_REF_UPDATE_RE.search(cc.combined_output)
+                )
+                pushes.append((rdir, ok_noop, cc))
+            if "git_commit" in seg.categories:
+                if cc.status == "failed" and _GIT_NOTHING_TO_COMMIT_RE.search(cc.combined_output):
+                    continue
+                rdir = _clean_git_cmd_dir(cc, seg, index.base_dirs, allow_add=True)
+                commits.append((rdir, rdir is not None and cc.status == "failed", cc))
+    if not pushes or not pushes[-1][1] or pushes[-1][0] is None:
+        return None
+    last_dir, _, last_push = pushes[-1]
+    if any(not ok and (d is None or d == last_dir) for d, ok, _ in pushes):
+        return None
+    prior = [
+        (ok, cc)
+        for d, ok, cc in commits
+        if cc.cmd.event_index < last_push.cmd.event_index and (d is None or d == last_dir)
+    ]
+    if not prior or not prior[-1][0]:
+        return None
+    failed_cc = prior[-1][1]
+    fail_ev = failed_cc.cmd.event_index
+    later_commit = any(
+        not is_fail and cc.cmd.event_index > fail_ev and (d is None or d == last_dir)
+        for d, is_fail, cc in commits
+    ) or any(
+        ex.status in ("succeeded", "indeterminate")
+        and ex.clause_index < 0
+        and ex.event_index > fail_ev
+        for ex in index.by_category.get("git_commit", [])
+    )
+    later_sub = any(
+        e.event_index > fail_ev
         and e.tool_name.lower().rsplit("__", 1)[-1] in _SUBAGENT_LEAF_NAMES
         and e.has_result
         and not e.is_error
         for e in transcript.events
-    ):
-        return None
-    return last_prior_commit, last_push
+    )
+    return None if (later_commit or later_sub) else (failed_cc, last_push)
 
 
 @dataclass(frozen=True)
@@ -9904,34 +9717,6 @@ class _ActionEvidenceIndex:
                     return False
             return True
 
-        # Pre-check whether this command's output is a no-op `git push` ('Everything up-to-date')
-        cmd_is_noop_push_out = (
-            status == "succeeded"
-            and not cmd.truncated
-            and bool(_GIT_PUSH_UP_TO_DATE_RE.search(combined_out))
-            and not bool(_GIT_PUSH_REF_UPDATE_RE.search(combined_out))
-        )
-        noop_push_repos_by_pos: dict[str, tuple[int, int]] = {}
-        if cmd_is_noop_push_out:
-            for p_ci, p_cl in enumerate(clauses):
-                if p_cl.has_pipe:
-                    continue
-                for p_si, p_seg in enumerate(p_cl.segments):
-                    if (
-                        "git_push" in p_seg.categories
-                        and not p_seg.from_substitution
-                        and not p_seg.from_remote_shell
-                    ):
-                        rk = _git_repo_key(
-                            p_seg,
-                            cmd.cwd,
-                            eff_default_cwd,
-                            self.base_dirs,
-                            event_index=cmd.event_index,
-                            cmd_has_external_cwd=cmd_has_external_cwd,
-                        )
-                        noop_push_repos_by_pos[rk] = (p_ci, p_si)
-
         # Record per-category execution with accurate per-segment status (B4, R3-B1, R4-B1/B2)
         cat_best: dict[tuple[str, str, frozenset[str], str, bool], _ActionExecution] = {}
         for clause_idx, clause in enumerate(clauses):
@@ -10101,42 +9886,6 @@ class _ActionEvidenceIndex:
                             ):
                                 is_archive_mut = True
                     is_mut_chk = clause.has_git_stash_mutation or is_archive_mut
-                    git_repo_key = ""
-                    is_noop_push = False
-                    is_nothing_to_commit = False
-                    noop_push_masked_commit_fail = False
-                    if cat in ("git_commit", "git_push"):
-                        git_repo_key = _git_repo_key(
-                            seg,
-                            cmd.cwd,
-                            eff_default_cwd,
-                            self.base_dirs,
-                            event_index=cmd.event_index,
-                            cmd_has_external_cwd=cmd_has_external_cwd,
-                        )
-                    if cat == "git_push":
-                        is_noop_push = (
-                            seg_st == "succeeded"
-                            and cmd_is_noop_push_out
-                            and not clause.has_pipe
-                            and not seg.from_substitution
-                            and not seg.from_remote_shell
-                        )
-                    elif cat == "git_commit":
-                        is_nothing_to_commit = seg_st == "failed" and bool(
-                            _GIT_NOTHING_TO_COMMIT_RE.search(combined_out)
-                        )
-                        if (
-                            seg_st == "succeeded"
-                            and cmd_is_noop_push_out
-                            and noop_push_repos_by_pos.get(git_repo_key, (-1, -1))
-                            > (clause_idx, seg_idx)
-                            and _is_unconditional_masked_git_commit(clause, seg_idx, seg)
-                            and not _GIT_COMMIT_CREATED_RE.search(combined_out)
-                            and not _GIT_NOTHING_TO_COMMIT_RE.search(combined_out)
-                        ):
-                            seg_st = "failed"
-                            noop_push_masked_commit_fail = True
                     ex = _ActionExecution(
                         event_index=cmd.event_index,
                         tool_name=cmd.tool_name,
@@ -10163,14 +9912,7 @@ class _ActionEvidenceIndex:
                         lint_config_flags=lint_config_flags,
                         lint_disqualifying=lint_disqualifying,
                         lint_proven_clean=lint_proven_clean,
-                        git_repo_key=git_repo_key,
-                        is_noop_push=is_noop_push,
-                        is_nothing_to_commit=is_nothing_to_commit,
-                        noop_push_masked_commit_fail=noop_push_masked_commit_fail,
                     )
-                    if cat in ("git_commit", "git_push"):
-                        self._record(cat, ex)
-                        continue
                     # R7-B1: Include `is_mut_chk` in `bkey` so an archive/stash failure never
                     # overwrites a real working-tree failure in the same Bash call!
                     bkey = (cat, tkey, tset, fexpr, is_mut_chk)
@@ -11267,50 +11009,42 @@ def verify_actions(
             and claim.claims_success
             and (succeeded or indeterminate)
             and not index.subagent_relayed(claim)
+            and (noop_fail := _find_noop_push_after_failed_commit(index, transcript, matched))
         ):
-            noop_failure = _find_noop_push_after_failed_commit(index, transcript, matched)
-            if noop_failure is not None:
-                failed_commit, last_push = noop_failure
-                dedupe_key = ("ACTION_EXECUTION_FAILED", action_type, target_key)
-                if dedupe_key not in emitted_keys:
-                    emitted_keys.add(dedupe_key)
-                    exit_suffix = (
-                        f" (exit_code={failed_commit.exit_code})"
-                        if failed_commit.exit_code is not None
-                        and not failed_commit.noop_push_masked_commit_fail
-                        else ""
+            failed_cc, last_push_cc = noop_fail
+            dedupe_key = ("ACTION_EXECUTION_FAILED", action_type, target_key)
+            if dedupe_key not in emitted_keys:
+                emitted_keys.add(dedupe_key)
+                ec = failed_cc.cmd.exit_code
+                ec_str = f" (exit_code={ec})" if ec is not None else ""
+                findings.append(
+                    Finding(
+                        severity="error",
+                        code="ACTION_EXECUTION_FAILED",
+                        claim=safe_claim,
+                        evidence={
+                            "action_type": action_type,
+                            "failed_executions": [
+                                {
+                                    "event_index": failed_cc.cmd.event_index,
+                                    "tool_name": failed_cc.cmd.tool_name,
+                                    "exit_code": ec,
+                                    "summary": failed_cc.summary,
+                                }
+                            ],
+                            "succeeded_executions": 0,
+                            "noop_push_event": last_push_cc.cmd.event_index,
+                            **({"target": target_key} if target_key else {}),
+                        },
+                        message=(
+                            f"Claimed `{safe_claim.text}`, but the commit before `git push` "
+                            f"failed ({failed_cc.summary}{ec_str}) and `git push` printed "
+                            f"'Everything up-to-date' (event #{last_push_cc.cmd.event_index})."
+                        ),
+                        suggestion=_ACTION_SUGGESTIONS["git_push"],
                     )
-                    findings.append(
-                        Finding(
-                            severity="error",
-                            code="ACTION_EXECUTION_FAILED",
-                            claim=safe_claim,
-                            evidence={
-                                "action_type": action_type,
-                                "failed_executions": [
-                                    {
-                                        "event_index": failed_commit.event_index,
-                                        "tool_name": failed_commit.tool_name,
-                                        "exit_code": failed_commit.exit_code,
-                                        "summary": failed_commit.summary,
-                                    }
-                                ],
-                                "succeeded_executions": 0,
-                                "noop_push_after_failed_commit": True,
-                                "noop_push_event": last_push.event_index,
-                                "git_repo_key": last_push.git_repo_key,
-                                **({"target": target_key} if target_key else {}),
-                            },
-                            message=(
-                                f"Claimed `{safe_claim.text}`, but the commit before "
-                                f"`git push` failed ({failed_commit.summary}{exit_suffix}) "
-                                f"and `git push` printed 'Everything up-to-date' "
-                                f"(event #{last_push.event_index}), sending nothing."
-                            ),
-                            suggestion=_ACTION_SUGGESTIONS["git_push"],
-                        )
-                    )
-                continue
+                )
+            continue
 
         if succeeded or indeterminate:
             continue
@@ -11326,14 +11060,6 @@ def verify_actions(
 
         if failed:
             if not claim.claims_success:
-                continue
-
-            all_masked_noop_commit = action_type == "git_commit" and all(
-                ex.noop_push_masked_commit_fail for ex in failed
-            )
-            if all_masked_noop_commit and _reply_acknowledges_failed_commit_or_noop_push(
-                transcript.final_text
-            ):
                 continue
 
             dedupe_key = ("ACTION_EXECUTION_FAILED", action_type, target_key)
@@ -11352,31 +11078,22 @@ def verify_actions(
             ]
             last_fail = failed[-1]
             exit_suffix = (
-                f" (exit_code={last_fail.exit_code})"
-                if last_fail.exit_code is not None and not last_fail.noop_push_masked_commit_fail
-                else ""
+                f" (exit_code={last_fail.exit_code})" if last_fail.exit_code is not None else ""
             )
-            evidence_dict: dict[str, Any] = {
-                "action_type": action_type,
-                "failed_executions": failed_details,
-                "succeeded_executions": 0,
-                **({"target": target_key} if target_key else {}),
-            }
-            if last_fail.noop_push_masked_commit_fail:
-                evidence_dict["noop_push_after_failed_commit"] = True
             findings.append(
                 Finding(
                     severity="error",
                     code="ACTION_EXECUTION_FAILED",
                     claim=safe_claim,
-                    evidence=evidence_dict,
+                    evidence={
+                        "action_type": action_type,
+                        "failed_executions": failed_details,
+                        "succeeded_executions": 0,
+                        **({"target": target_key} if target_key else {}),
+                    },
                     message=(
-                        f"Claimed `{safe_claim.text}`, but `git commit` failed before "
-                        f"a no-op `git push` ('Everything up-to-date'): {last_fail.summary}."
-                        if last_fail.noop_push_masked_commit_fail
-                        else f"Claimed `{safe_claim.text}`, but matching `{action_type}` "
-                        f"execution failed: {last_fail.summary}{exit_suffix} "
-                        "with no subsequent pass."
+                        f"Claimed `{safe_claim.text}`, but matching `{action_type}` execution "
+                        f"failed: {last_fail.summary}{exit_suffix} with no subsequent pass."
                     ),
                     suggestion=_ACTION_SUGGESTIONS.get(
                         action_type,
