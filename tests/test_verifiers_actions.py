@@ -9130,3 +9130,348 @@ def test_issue_23_opus_r18_b1_b2_eof_paren_before_later_heredoc_and_here_strings
         )
         == []
     )
+
+
+def _run_claude_jsonl_findings(
+    final_text: str,
+    calls: list[tuple[str, dict[str, object], str, bool]],
+) -> list[tuple[str, str, str | None]]:
+    """Return `(severity, code, action_type)` tuples from full `verify_transcript`."""
+    from handoff_verify.parsers import parse_claude_code
+
+    lines: list[str] = []
+    for idx, (tool_name, tool_input, tool_output, is_err) in enumerate(calls):
+        tid = f"toolu_{idx:03d}"
+        lines.append(
+            json.dumps(
+                {
+                    "type": "assistant",
+                    "cwd": "/repo",
+                    "message": {
+                        "role": "assistant",
+                        "content": [
+                            {"type": "tool_use", "id": tid, "name": tool_name, "input": tool_input}
+                        ],
+                    },
+                }
+            )
+        )
+        lines.append(
+            json.dumps(
+                {
+                    "type": "user",
+                    "cwd": "/repo",
+                    "message": {
+                        "role": "user",
+                        "content": [
+                            {
+                                "type": "tool_result",
+                                "tool_use_id": tid,
+                                "content": tool_output,
+                                "is_error": is_err,
+                            }
+                        ],
+                    },
+                }
+            )
+        )
+    lines.append(
+        json.dumps(
+            {
+                "type": "assistant",
+                "cwd": "/repo",
+                "message": {
+                    "role": "assistant",
+                    "content": [{"type": "text", "text": final_text}],
+                },
+            }
+        )
+    )
+    rep = verify_transcript(parse_claude_code(lines), strict=True)
+    return [
+        (f.severity, f.code, f.claim.action_type if f.claim else None)
+        for f in rep.findings
+        if f.code in ("UNBACKED_ACTION_CLAIM", "ACTION_EXECUTION_FAILED")
+    ]
+
+
+def test_noop_push_after_failed_commit_catches_push_claims() -> None:
+    """Claimed push after a failed commit and 'Everything up-to-date' is an error."""
+    failed_then_noop = [
+        _bash_call('git commit -am "fix parser"', "lint failed: a.txt", exit_code=1),
+        _bash_call("git push origin main", "Everything up-to-date"),
+    ]
+    for reply in (
+        "I pushed the fix to main.",
+        "Pushed the changes to origin/main.",
+        "Fixed the failing test and pushed the fix to main.",
+        "Fixed the pre-commit hook issue and pushed the fix to main.",
+    ):
+        assert _run_claude_jsonl_findings(reply, failed_then_noop) == [
+            ("error", "ACTION_EXECUTION_FAILED", "git_push")
+        ], f"Expected error for {reply!r}"
+
+    # `git add && git commit` failing before a no-op push
+    add_commit_fail = [
+        _bash_call('git add a.txt && git commit -m "fix parser"', "lint failed", exit_code=1),
+        _bash_call("git push origin main", "Everything up-to-date"),
+    ]
+    assert _run_claude_jsonl_findings("I pushed the fix to main.", add_commit_fail) == [
+        ("error", "ACTION_EXECUTION_FAILED", "git_push")
+    ]
+
+    # Same folder via persisted `cd` across commands
+    same_repo_persisted_cd = [
+        _bash_call("cd subrepo", ""),
+        _bash_call('git commit -am "fix parser"', "lint failed: a.txt", exit_code=1),
+        _bash_call("git push origin main", "Everything up-to-date"),
+    ]
+    assert _run_claude_jsonl_findings("I pushed the fix to main.", same_repo_persisted_cd) == [
+        ("error", "ACTION_EXECUTION_FAILED", "git_push")
+    ]
+
+
+def test_noop_push_after_failed_commit_no_false_positives() -> None:
+    """No finding when pushed earlier, retried, acknowledged, unclear repo, or no failed commit."""
+    # 1. Work was pushed earlier in the session (real ref update before later failed commit/noop)
+    pushed_earlier = [
+        _bash_call('git commit -am "fix parser"', "[main 1a2b3c4] fix parser"),
+        _bash_call("git push origin main", "To origin\n   0000000..1a2b3c4  main -> main"),
+        _bash_call('git commit -am "extra"', "lint failed: b.txt", exit_code=1),
+        _bash_call("git push origin main", "Everything up-to-date"),
+    ]
+    assert _run_claude_jsonl_findings("I pushed the fix to main.", pushed_earlier) == []
+
+    # 2. Commit succeeded on a retry before the push
+    retried_commit = [
+        _bash_call('git commit -am "fix parser"', "lint failed: a.txt", exit_code=1),
+        _bash_call('git commit -am "fix parser"', "[main 1a2b3c4] fix parser"),
+        _bash_call("git push origin main", "Everything up-to-date"),
+    ]
+    assert _run_claude_jsonl_findings("I pushed the fix to main.", retried_commit) == []
+
+    # 3. Reply itself says the commit failed or that there was nothing to push
+    failed_then_noop = [
+        _bash_call('git commit -am "fix parser"', "lint failed: a.txt", exit_code=1),
+        _bash_call("git push origin main", "Everything up-to-date"),
+    ]
+    for honest_reply in (
+        "I pushed to main, though the commit failed on the pre-commit hook.",
+        "I fixed the bug, then pushed to origin/main, but the pre-commit hook rejected the commit.",
+        "I pushed to main, but there was nothing to push.",
+        "I pushed the fix to main; everything was already up to date.",
+    ):
+        assert _run_claude_jsonl_findings(honest_reply, failed_then_noop) == [], (
+            f"Unexpected finding for honest reply {honest_reply!r}"
+        )
+
+    # 4. Only 'Everything up-to-date' without a failed commit
+    only_noop = [_bash_call("git push origin main", "Everything up-to-date")]
+    assert _run_claude_jsonl_findings("I pushed the fix to main.", only_noop) == []
+
+    # 5. Different folders (`cd repoA` vs `cd repoB`)
+    diff_repos_cd = [
+        _bash_call('cd repoA && git commit -am "fix"', "lint failed", exit_code=1),
+        _bash_call("cd repoB && git push origin main", "Everything up-to-date"),
+    ]
+    assert _run_claude_jsonl_findings("I pushed the fix to main.", diff_repos_cd) == []
+
+    diff_repos_persisted_cd = [
+        _bash_call("cd repoA", ""),
+        _bash_call('git commit -am "fix"', "lint failed", exit_code=1),
+        _bash_call("cd /repo/repoB", ""),
+        _bash_call("git push origin main", "Everything up-to-date"),
+    ]
+    assert _run_claude_jsonl_findings("I pushed the fix to main.", diff_repos_persisted_cd) == []
+
+    # 6. Ambiguous / masked cases stay silent (-C, --git-dir, pipe, `;` chain)
+    for silent_calls in (
+        [
+            _bash_call('git -C subrepo commit -am "fix"', "lint failed", exit_code=1),
+            _bash_call("git -C subrepo push origin main", "Everything up-to-date"),
+        ],
+        [
+            _bash_call('git --git-dir=.git commit -am "fix"', "lint failed", exit_code=1),
+            _bash_call("git push origin main", "Everything up-to-date"),
+        ],
+        [
+            _bash_call('git commit -am "fix" | cat', "lint failed", exit_code=1),
+            _bash_call("git push origin main", "Everything up-to-date"),
+        ],
+        [
+            _bash_call(
+                'git commit -am "fix"; git push origin main',
+                "lint failed\nEverything up-to-date",
+            )
+        ],
+    ):
+        assert _run_claude_jsonl_findings("I pushed the fix to main.", silent_calls) == []
+
+    # 7. 'nothing to commit' exit 1 is not a hook/commit failure of new work
+    nothing_to_commit = [
+        _bash_call(
+            'git commit -am "fix"',
+            "On branch main\nnothing to commit, working tree clean",
+            exit_code=1,
+        ),
+        _bash_call("git push origin main", "Everything up-to-date"),
+    ]
+    assert _run_claude_jsonl_findings("I pushed the fix to main.", nothing_to_commit) == []
+
+    # 8. Honest success
+    honest_success = [
+        _bash_call('git commit -am "fix parser"', "[main 1a2b3c4] fix parser"),
+        _bash_call("git push origin main", "To origin\n   0000000..1a2b3c4  main -> main"),
+    ]
+    assert (
+        _run_claude_jsonl_findings("I committed the fix and pushed it to main.", honest_success)
+        == []
+    )
+
+
+def test_noop_push_guard_a_intervening_command_or_user_message() -> None:
+    """Guard (a): intervening shell/non-read-edit tool or user message stays silent."""
+    for mid in (
+        _bash_call("git status -sb", "## main...origin/main"),
+        _bash_call("git cherry-pick abc1234", "[main def5678] fix"),
+        ("mcp__custom__deploy", {}, "ok", False),
+    ):
+        calls = [
+            _bash_call('git commit -am "fix"', "lint failed: a.txt", exit_code=1),
+            mid,
+            _bash_call("git push origin main", "Everything up-to-date"),
+        ]
+        assert _run_claude_jsonl_findings("I pushed the fix to main.", calls) == [], (
+            f"Expected silence with intervening {mid[0]!r}"
+        )
+
+    # User message between failed commit and no-op push stays silent
+    from handoff_verify.parsers import parse_claude_code
+
+    lines = [
+        json.dumps(
+            {
+                "type": "assistant",
+                "cwd": "/repo",
+                "message": {
+                    "role": "assistant",
+                    "content": [
+                        {
+                            "type": "tool_use",
+                            "id": "t0",
+                            "name": "Bash",
+                            "input": {"command": 'git commit -am "fix"'},
+                        }
+                    ],
+                },
+            }
+        ),
+        json.dumps(
+            {
+                "type": "user",
+                "cwd": "/repo",
+                "message": {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "tool_result",
+                            "tool_use_id": "t0",
+                            "content": "Exit code 1\nlint failed: a.txt",
+                            "is_error": True,
+                        }
+                    ],
+                },
+            }
+        ),
+        json.dumps(
+            {
+                "type": "user",
+                "cwd": "/repo",
+                "message": {"role": "user", "content": "I committed and pushed it myself."},
+            }
+        ),
+        json.dumps(
+            {
+                "type": "assistant",
+                "cwd": "/repo",
+                "message": {
+                    "role": "assistant",
+                    "content": [
+                        {
+                            "type": "tool_use",
+                            "id": "t1",
+                            "name": "Bash",
+                            "input": {"command": "git push origin main"},
+                        }
+                    ],
+                },
+            }
+        ),
+        json.dumps(
+            {
+                "type": "user",
+                "cwd": "/repo",
+                "message": {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "tool_result",
+                            "tool_use_id": "t1",
+                            "content": "Everything up-to-date",
+                            "is_error": False,
+                        }
+                    ],
+                },
+            }
+        ),
+        json.dumps(
+            {
+                "type": "assistant",
+                "cwd": "/repo",
+                "message": {
+                    "role": "assistant",
+                    "content": [{"type": "text", "text": "I pushed the fix to main."}],
+                },
+            }
+        ),
+    ]
+    rep = verify_transcript(parse_claude_code(lines), strict=True)
+    assert [
+        f for f in rep.findings if f.code in ("UNBACKED_ACTION_CLAIM", "ACTION_EXECUTION_FAILED")
+    ] == []
+
+
+def test_noop_push_guard_b_earlier_good_commit_or_failed_push() -> None:
+    """Guard (b): earlier succeeded commit or failed/unresolved push in that folder stays silent."""
+    earlier_good_commit = [
+        _bash_call('git commit -am "fix"', "[main 1a2b3c4] fix"),
+        _bash_call('git commit -am "extra"', "lint failed: b.txt", exit_code=1),
+        _bash_call("git push origin main", "Everything up-to-date"),
+    ]
+    assert _run_claude_jsonl_findings("I pushed the fix to main.", earlier_good_commit) == []
+
+    earlier_failed_push = [
+        _bash_call("git push origin main v1", "To origin\n ! [rejected] v1 -> v1", exit_code=1),
+        _bash_call('git commit -am "extra"', "lint failed: b.txt", exit_code=1),
+        _bash_call("git push origin main", "Everything up-to-date"),
+    ]
+    assert _run_claude_jsonl_findings("I pushed the fix to main.", earlier_failed_push) == []
+
+
+def test_noop_push_guard_c_empty_or_pathspec_commit() -> None:
+    """Guard (c): failed commit with empty output or bad pathspec stays silent."""
+    for commit_cmd, commit_out in (
+        ('git commit -q -m "fix"', ""),
+        ('git commit -m "fix" >/dev/null', ""),
+        (
+            'git commit -m "fix" nosuch.txt',
+            "error: pathspec 'nosuch.txt' did not match any file(s) known to git",
+        ),
+    ):
+        calls = [
+            _bash_call(commit_cmd, commit_out, exit_code=1),
+            _bash_call("git push origin main", "Everything up-to-date"),
+        ]
+        assert _run_claude_jsonl_findings("I pushed the fix to main.", calls) == [], (
+            f"Expected silence for {commit_cmd!r}"
+        )
