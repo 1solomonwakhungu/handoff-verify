@@ -1147,8 +1147,9 @@ _GIT_REF_UPDATE_RE = re.compile(
     r"|\*[ \t]+\[new [^\]]+\]|-[ \t]+\[deleted\])[ \t]+\S+"
 )
 _GIT_NOTHING_TO_COMMIT_RE = re.compile(
-    r"nothing (?:added )?to commit|no changes added to commit", re.I
+    r"nothing (?:added )?to commit|no changes added to commit|did not match any file", re.I
 )
+_EXIT_CODE_LINE_RE = re.compile(r"(?im)^(?:exit code|process exited with code)\s+-?\d+\s*$")
 _COMMIT_FAIL_ACK_RE = re.compile(
     r"\b(?:(?:git\s+)?commit\b[^.!?\n]{0,60}\b(?:fail\w*|reject\w*|abort\w*|block\w*|errored|"
     r"(?:didn'?t|did\s+not)\s+(?:succeed|work|create)|was(?:n'?t|\s+not)\s+(?:created|made))"
@@ -1234,61 +1235,69 @@ def _find_noop_push_after_failed_commit(
             _COMMIT_FAIL_ACK_RE.search(cl) and not _ACK_FIXED_RE.search(cl)
         ):
             return None
-    if any(
-        ex.status in ("succeeded", "indeterminate") and ex.clause_index < 0 for ex in push_execs
+    if any(ex.clause_index < 0 for ex in push_execs) or any(
+        ex.clause_index < 0 and ex.status != "failed"
+        for ex in index.by_category.get("git_commit", [])
     ):
         return None
     pushes: list[tuple[str | None, bool, _CachedCommand]] = []
     commits: list[tuple[str | None, bool, _CachedCommand]] = []
     for cc in index.cached_commands:
-        if cc.status not in ("succeeded", "failed"):
-            continue
         for seg in cc.segments:
-            if "git_push" in seg.categories and cc.status == "succeeded":
+            if "git_push" in seg.categories:
                 rdir = _clean_git_cmd_dir(cc, seg, index.base_dirs)
                 ok_noop = bool(
-                    rdir is not None
+                    cc.status == "succeeded"
+                    and rdir is not None
                     and not cc.cmd.truncated
                     and _GIT_UP_TO_DATE_RE.search(cc.combined_output)
                     and not _GIT_REF_UPDATE_RE.search(cc.combined_output)
                 )
                 pushes.append((rdir, ok_noop, cc))
             if "git_commit" in seg.categories:
-                if cc.status == "failed" and _GIT_NOTHING_TO_COMMIT_RE.search(cc.combined_output):
-                    continue
+                if cc.status == "failed":
+                    clean_out = _EXIT_CODE_LINE_RE.sub("", cc.combined_output).strip()
+                    if not clean_out or _GIT_NOTHING_TO_COMMIT_RE.search(clean_out):
+                        continue
                 rdir = _clean_git_cmd_dir(cc, seg, index.base_dirs, allow_add=True)
                 commits.append((rdir, rdir is not None and cc.status == "failed", cc))
     if not pushes or not pushes[-1][1] or pushes[-1][0] is None:
         return None
     last_dir, _, last_push = pushes[-1]
+    push_ev = last_push.cmd.event_index
     if any(not ok and (d is None or d == last_dir) for d, ok, _ in pushes):
         return None
-    prior = [
-        (ok, cc)
-        for d, ok, cc in commits
-        if cc.cmd.event_index < last_push.cmd.event_index and (d is None or d == last_dir)
-    ]
-    if not prior or not prior[-1][0]:
+    if any(not is_fail and (d is None or d == last_dir) for d, is_fail, _ in commits):
         return None
-    failed_cc = prior[-1][1]
-    fail_ev = failed_cc.cmd.event_index
-    later_commit = any(
-        not is_fail and cc.cmd.event_index > fail_ev and (d is None or d == last_dir)
+    prior = [
+        cc
         for d, is_fail, cc in commits
-    ) or any(
-        ex.status in ("succeeded", "indeterminate")
-        and ex.clause_index < 0
-        and ex.event_index > fail_ev
-        for ex in index.by_category.get("git_commit", [])
-    )
-    later_sub = any(
-        e.event_index > fail_ev
+        if is_fail and d == last_dir and cc.cmd.event_index < push_ev
+    ]
+    if not prior:
+        return None
+    failed_cc = prior[-1]
+    fail_ev = failed_cc.cmd.event_index
+    if (
+        transcript.last_user_after_event_index is not None
+        and transcript.last_user_after_event_index >= fail_ev
+    ):
+        return None
+    if any(
+        fail_ev < e.event_index < push_ev
+        and not isinstance(e, (FileReadEvent, FileEditEvent, SearchEvent))
+        for e in transcript.events
+    ):
+        return None
+    if any(
+        e.event_index > push_ev
         and e.tool_name.lower().rsplit("__", 1)[-1] in _SUBAGENT_LEAF_NAMES
         and e.has_result
         and not e.is_error
         for e in transcript.events
-    )
-    return None if (later_commit or later_sub) else (failed_cc, last_push)
+    ):
+        return None
+    return failed_cc, last_push
 
 
 @dataclass(frozen=True)
