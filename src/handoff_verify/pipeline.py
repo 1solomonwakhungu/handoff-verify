@@ -262,6 +262,8 @@ def _is_conflict(finding: Finding, transcript: ParsedTranscript) -> bool:
     many = action in ("test_run", "build", "lint") and _MANY_PACKAGES_RE.search(script)
     if not chained and not many:
         return True
+    if finding.evidence.get("noop_push_after_failed_commit"):
+        return True
     # In a chain the exit status may belong to another part. Only a runner's own summary settles it.
     return finding.evidence.get("action_type") == "test_run" and _last_test_summary_failed(output)
 
