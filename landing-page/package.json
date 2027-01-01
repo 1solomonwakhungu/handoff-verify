@@ -10,18 +10,18 @@
   },
   "dependencies": {
     "clsx": "^2.1.1",
-    "lucide-react": "^1.79.0",
-    "next": "^16.5.0",
+    "lucide-react": "^1.96.0",
+    "next": "^16.5.3",
     "react": "^19.0.0",
     "react-dom": "^19.0.0",
-    "tailwind-merge": "^3.7.1"
+    "tailwind-merge": "^3.7.3"
   },
   "devDependencies": {
     "@tailwindcss/postcss": "^4.0.0",
-    "@types/node": "^26.6.7",
-    "@types/react": "^19.0.0",
+    "@types/node": "^26.6.12",
+    "@types/react": "^19.3.4",
     "@types/react-dom": "^19.0.0",
     "tailwindcss": "^4.0.0",
-    "typescript": "^7.0.2"
+    "typescript": "^7.1.2"
   }
 }
